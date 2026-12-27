@@ -2,7 +2,7 @@
 
 | Phase | Status | Briefs | Worker sessions | Verified by orchestrator |
 |---|---|---|---|---|
-| 0 | Proposal approved by owner; Phase 1 authorized | docs/phases/phase-0-proposal.md | None | Repository/hash inspected, official documentation reviewed; no application or deployment tests run |
+| 0 | Closed by owner amendment; Phase 1 started | docs/phases/phase-0-proposal.md | None | Repository/hash inspected, official documentation reviewed; no application or deployment tests run |
 
 ## Decision log
 
@@ -11,4 +11,4 @@
 
 - 2026-12-27 — Re-reviewed approved specification through line 509 and current Git history. Owner approval from the decision log resolves the previous Phase 0 approval blocker. Reviewed the saved local compatibility evidence (workerd, Prisma/MySQL migration, CRUD/rollback and Auth.js token checks); the spike was outside the repository and has not been independently rerun in this launch. Section 4.2 requires a deployed Worker smoke against an isolated MySQL database before Phase 1. No Cloudflare deployment authorization/account access or remote isolated MySQL connection is available in the current launch evidence. Local compatibility evidence does not satisfy the deployed requirement.
 
-BLOCKED: Required pre-Phase-1 deployed Cloudflare Worker/MySQL compatibility smoke (spec §4.2) awaits authorized staging Cloudflare access and isolated remote MySQL connectivity with runtime and migration credentials supplied securely; resume with deployed read/write/transaction, session and migration verification.
+- 2026-12-27 — Owner directive: start Phase 1 now despite deployed Cloudflare staging smoke availability (no Cloudflare credentials on host). Resolved blocker: BLOCKED: Required pre-Phase-1 deployed Cloudflare Worker/MySQL compatibility smoke (spec §4.2) awaits authorized staging Cloudflare access and isolated remote MySQL connectivity with runtime and migration credentials supplied securely; resume with deployed read/write/transaction, session and migration verification.
