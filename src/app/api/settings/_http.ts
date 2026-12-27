@@ -1,0 +1,48 @@
+import { NextResponse } from "next/server";
+import { ZodError } from "zod";
+import { jsonNoStore } from "@/server/auth/http";
+import { PermissionError } from "@/server/permissions";
+import { WorkspaceServiceError } from "@/server/services/workspace";
+
+export function handleWorkspaceError(error: unknown): NextResponse {
+  if (error instanceof PermissionError) {
+    return jsonNoStore(
+      {
+        error: error.message,
+        code: error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN",
+      },
+      { status: error.status },
+    );
+  }
+  if (error instanceof WorkspaceServiceError) {
+    return jsonNoStore(
+      { error: error.message, code: error.code, ...(error.details ?? {}) },
+      { status: error.status },
+    );
+  }
+  if (error instanceof ZodError) {
+    return jsonNoStore(
+      {
+        error: "Validation failed.",
+        code: "INVALID_INPUT",
+        issues: error.issues.map((issue) => ({
+          path: issue.path.join("."),
+          message: issue.message,
+        })),
+      },
+      { status: 400 },
+    );
+  }
+  return jsonNoStore(
+    { error: "Unable to complete the request.", code: "INTERNAL_ERROR" },
+    { status: 500 },
+  );
+}
+
+export async function readJsonBody(request: Request): Promise<unknown> {
+  try {
+    return await request.json();
+  } catch {
+    throw new WorkspaceServiceError(400, "INVALID_INPUT", "Invalid JSON request body.");
+  }
+}

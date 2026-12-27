@@ -35,12 +35,12 @@ export function SignOutButton() {
   }
 
   return (
-    <div className="flex flex-col items-end gap-1">
+    <div className="flex w-full flex-col items-stretch gap-1">
       <button
         type="button"
         onClick={handleSignOut}
         disabled={pending}
-        className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-60"
+        className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-left text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
         {pending ? "Signing out…" : "Sign out"}
       </button>

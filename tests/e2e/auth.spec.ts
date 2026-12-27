@@ -173,7 +173,7 @@ test("active synthetic member signs in, receives secure session cookie, accesses
     await page.getByRole("button", { name: "Sign in" }).click();
 
     await expect(page).toHaveURL(/\/$/);
-    await expect(page.getByRole("heading", { name: "Workspace ready" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
     await expect(page.getByText(active.email)).toBeVisible();
 
     const cookies = await context.cookies(baseURL);

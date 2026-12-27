@@ -1,37 +1,347 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getServerSession } from "@/server/auth/server";
 import { requireActiveAdmin } from "@/server/permissions";
+import { getPrismaClient } from "@/server/db";
+import {
+  clientStageLabel,
+  getHomeOverview,
+  type HomeActivityItem,
+  type HomeFollowUpItem,
+} from "@/server/services/workspace";
 
 export const dynamic = "force-dynamic";
 
-export default async function WorkspaceEntryPage() {
+const ACTIVITY_LABELS: Record<string, string> = {
+  "client.created": "created a client",
+  "client.updated": "updated a client",
+  "client.stage_changed": "moved a client stage",
+  "client.primary_contact_changed": "changed a primary contact",
+  "client.do_not_contact_changed": "updated do-not-contact",
+  "client.call_note_applied": "applied call note follow-up",
+  "client.last_contacted_changed": "updated last contacted",
+  "client.deleted": "moved a client to Trash",
+  "client.restored": "restored a client",
+  "contact.created": "added a contact",
+  "contact.updated": "updated a contact",
+  "contact.deleted": "removed a contact",
+  "contact.restored": "restored a contact",
+  "call_log.created": "logged a call note",
+  "call_log.deleted": "moved a call note to Trash",
+  "call_log.restored": "restored a call note",
+  "comment.created": "commented on a call note",
+  "comment.deleted": "removed a comment",
+  "comment.restored": "restored a comment",
+};
+
+function formatDateTime(iso: string | null, timeZone: string): string {
+  if (!iso) return "No date";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "No date";
+  return new Intl.DateTimeFormat("en-IN", {
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone,
+  }).format(date);
+}
+
+function activityLabel(item: HomeActivityItem): string {
+  if (ACTIVITY_LABELS[item.action]) return ACTIVITY_LABELS[item.action];
+  if (item.entityType === "Client") return item.action.replace(/[._]/g, " ");
+  if (item.entityType === "CallLog") return item.action.replace(/[._]/g, " ");
+  return item.action.replace(/[._]/g, " ");
+}
+
+function FollowUpList({
+  items,
+  timeZone,
+  emptyMessage,
+}: {
+  items: HomeFollowUpItem[];
+  timeZone: string;
+  emptyMessage: string;
+}) {
+  if (items.length === 0) {
+    return <p className="text-sm text-muted-foreground">{emptyMessage}</p>;
+  }
+  return (
+    <ul className="divide-y divide-border">
+      {items.map((item) => (
+        <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
+          <Link
+            href={`/clients/${item.id}`}
+            className="group flex items-start justify-between gap-3 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="min-w-0">
+              <span className="block truncate text-sm font-medium text-foreground group-hover:underline">
+                {item.brandName}
+              </span>
+              <span className="mt-0.5 block truncate text-xs text-muted-foreground">
+                {item.clientCode} · {clientStageLabel(item.stage)} · {item.ownerName}
+                {item.nextAction ? ` · ${item.nextAction}` : ""}
+              </span>
+            </span>
+            <span className="shrink-0 text-right text-xs whitespace-nowrap text-muted-foreground">
+              {formatDateTime(item.nextActionAt, timeZone)}
+            </span>
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export default async function WorkspaceHomePage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const session = await getServerSession();
   if (!session) redirect("/sign-in");
   const admin = requireActiveAdmin(session);
+  const params = await searchParams;
+  const scopeParam = Array.isArray(params.scope) ? params.scope[0] : params.scope;
+  const scope = scopeParam === "mine" ? "mine" : "shared";
+
+  const prisma = await getPrismaClient();
+  const overview = await getHomeOverview(
+    prisma,
+    { userId: admin.userId },
+    { scope, now: new Date() },
+  );
+
+  const stats: Array<{
+    label: string;
+    value: number;
+    hint: string;
+    href: string;
+    tone?: "danger";
+  }> = [
+    {
+      label: "Follow-ups today",
+      value: overview.counts.followUpsToday,
+      hint: "Open clients due today",
+      href: overview.links.today,
+    },
+    {
+      label: "Overdue",
+      value: overview.counts.overdue,
+      hint: "Open clients past due",
+      href: overview.links.overdue,
+      tone: overview.counts.overdue > 0 ? "danger" : undefined,
+    },
+    {
+      label: "Open leads",
+      value: overview.counts.openLeads,
+      hint: "Excludes won and lost",
+      href: overview.links.openLeads,
+    },
+    {
+      label: "Unread call notes",
+      value: overview.counts.unreadCallNotes,
+      hint: "Personal to your account",
+      href: overview.links.unreadCallNotes,
+    },
+    {
+      label: "Needs team input",
+      value: overview.counts.needsTeamInput,
+      hint: "Clients with a flagged note",
+      href: overview.links.needsTeamInput,
+    },
+  ];
 
   return (
-    <div className="space-y-6">
-      <div className="space-y-2">
-        <h1 className="text-3xl font-semibold tracking-tight">Workspace ready</h1>
-        <p className="text-muted-foreground">
-          Signed in as {admin.name} with equal administrator access. CRM workflows are added in
-          later Phase 1 slices.
-        </p>
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">Home</h1>
+          <p className="text-sm text-muted-foreground">
+            Actionable follow-ups, unread call notes and shared activity. Times shown in{" "}
+            {overview.timeZone}.
+          </p>
+        </div>
+        <nav
+          aria-label="Home assignment scope"
+          className="inline-flex rounded-md border border-border bg-card p-0.5"
+        >
+          <Link
+            href="/"
+            aria-current={scope === "shared" ? "page" : undefined}
+            className={`rounded px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              scope === "shared"
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            Shared
+          </Link>
+          <Link
+            href="/?scope=mine"
+            aria-current={scope === "mine" ? "page" : undefined}
+            className={`rounded px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              scope === "mine"
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            Assigned to me
+          </Link>
+        </nav>
       </div>
-      <dl className="grid gap-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-muted-foreground">Health check</dt>
-          <dd className="font-mono">
-            <a className="underline underline-offset-4" href="/api/health">
-              /api/health
-            </a>
-          </dd>
+
+      <section aria-label="Key counts">
+        <ul className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+          {stats.map((stat) => (
+            <li key={stat.label}>
+              <Link
+                href={stat.href}
+                className="flex h-full flex-col rounded-lg border border-border bg-card p-4 transition-colors hover:border-foreground/25 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="text-xs font-medium text-muted-foreground">{stat.label}</span>
+                <span
+                  className={`mt-1.5 text-2xl font-semibold tracking-tight tabular-nums ${
+                    stat.tone === "danger" && stat.value > 0
+                      ? "text-destructive"
+                      : "text-foreground"
+                  }`}
+                >
+                  {stat.value}
+                </span>
+                <span className="mt-1 text-xs text-muted-foreground">{stat.hint}</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </section>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <div className="space-y-6">
+          <section
+            aria-labelledby="today-heading"
+            className="rounded-lg border border-border bg-card p-5"
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h2 id="today-heading" className="text-sm font-semibold text-foreground">
+                Today&apos;s follow-ups
+              </h2>
+              <Link
+                href={overview.links.today}
+                className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                View today
+              </Link>
+            </div>
+            <FollowUpList
+              items={overview.todayItems}
+              timeZone={overview.timeZone}
+              emptyMessage={`No follow-ups due today in ${overview.timeZone}.`}
+            />
+          </section>
+
+          <section
+            aria-labelledby="overdue-heading"
+            className="rounded-lg border border-border bg-card p-5"
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h2 id="overdue-heading" className="text-sm font-semibold text-foreground">
+                Overdue
+              </h2>
+              <Link
+                href={overview.links.overdue}
+                className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                View overdue
+              </Link>
+            </div>
+            <FollowUpList
+              items={overview.overdueItems}
+              timeZone={overview.timeZone}
+              emptyMessage="No overdue follow-ups."
+            />
+          </section>
         </div>
-        <div>
-          <dt className="text-muted-foreground">Session</dt>
-          <dd>Server-verified each request · expires after 8 hours</dd>
+
+        <div className="space-y-6">
+          <section
+            aria-labelledby="stages-heading"
+            className="rounded-lg border border-border bg-card p-5"
+          >
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <h2 id="stages-heading" className="text-sm font-semibold text-foreground">
+                Stage snapshot
+              </h2>
+              <Link
+                href={overview.links.openLeads}
+                className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                View all clients
+              </Link>
+            </div>
+            <ul className="divide-y divide-border">
+              {overview.stageSnapshot.map((entry) => (
+                <li key={entry.stage}>
+                  <Link
+                    href={entry.href}
+                    className="flex items-center justify-between gap-3 rounded-md py-2 text-sm outline-none hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className={entry.count > 0 ? "text-foreground" : "text-muted-foreground"}>
+                      {entry.label}
+                    </span>
+                    <span
+                      className={`text-sm tabular-nums ${
+                        entry.count > 0
+                          ? "font-medium text-foreground"
+                          : "text-muted-foreground"
+                      }`}
+                    >
+                      {entry.count}
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section
+            aria-labelledby="activity-heading"
+            className="rounded-lg border border-border bg-card p-5"
+          >
+            <h2 id="activity-heading" className="mb-3 text-sm font-semibold text-foreground">
+              Recent shared activity
+            </h2>
+            {overview.recentActivity.length === 0 ? (
+              <p className="text-sm text-muted-foreground">No shared activity yet.</p>
+            ) : (
+              <ul className="divide-y divide-border">
+                {overview.recentActivity.map((item) => (
+                  <li key={item.id} className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
+                    <span className="min-w-0 text-sm">
+                      <span className="font-medium text-foreground">
+                        {item.actorName ?? "A team member"}
+                      </span>{" "}
+                      {item.href ? (
+                        <Link
+                          href={item.href}
+                          className="text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          {activityLabel(item)}
+                        </Link>
+                      ) : (
+                        <span className="text-muted-foreground">{activityLabel(item)}</span>
+                      )}
+                    </span>
+                    <span className="shrink-0 text-xs whitespace-nowrap text-muted-foreground">
+                      {formatDateTime(item.createdAt, overview.timeZone)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         </div>
-      </dl>
+      </div>
     </div>
   );
 }
