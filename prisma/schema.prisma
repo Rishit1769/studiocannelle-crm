@@ -35,6 +35,11 @@ enum UserState {
   INACTIVE
 }
 
+enum AuthTokenPurpose {
+  INVITE
+  RECOVERY
+}
+
 enum ClientStage {
   NEW
   CONTACTED
@@ -89,6 +94,7 @@ model User {
   role        UserRole  @default(ADMIN)
   state       UserState @default(PENDING)
   timezone    String    @default("Asia/Kolkata") @db.VarChar(64)
+  passwordHash String?  @db.VarChar(512)
   invitedAt   DateTime? @db.DateTime(3)
   activatedAt DateTime? @db.DateTime(3)
   createdAt   DateTime  @default(now()) @db.DateTime(3)
@@ -152,14 +158,26 @@ model Account {
 }
 
 model VerificationToken {
-  id         String    @id @default(cuid())
-  identifier String    @db.VarChar(320)
-  tokenHash  String    @unique @db.VarChar(128)
-  expiresAt  DateTime  @db.DateTime(3)
-  consumedAt DateTime? @db.DateTime(3)
-  createdAt  DateTime  @default(now()) @db.DateTime(3)
+  id         String           @id @default(cuid())
+  identifier String           @db.VarChar(320)
+  purpose    AuthTokenPurpose @default(INVITE)
+  tokenHash  String           @unique @db.VarChar(128)
+  expiresAt  DateTime         @db.DateTime(3)
+  consumedAt DateTime?        @db.DateTime(3)
+  createdAt  DateTime         @default(now()) @db.DateTime(3)
 
   @@index([identifier, expiresAt])
+  @@index([identifier, purpose, expiresAt])
+  @@index([purpose, expiresAt])
+}
+
+// Fixed-window authentication rate limit buckets. Keys are SHA-256 hashes so
+// raw emails/IPs are not stored; rows are intentionally non-authoritative.
+model AuthRateLimit {
+  key         String   @id @db.VarChar(128)
+  count       Int      @default(0)
+  windowStart DateTime @db.DateTime(3)
+  updatedAt   DateTime @updatedAt @db.DateTime(3)
 }
 
 model WorkspaceSetting {
