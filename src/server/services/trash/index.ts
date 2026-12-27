@@ -14,14 +14,17 @@ import {
   PERMANENT_DELETE_RATE_LIMIT,
   PERMANENT_DELETE_RATE_LIMIT_SCOPE,
   PERMANENT_DELETE_WARNING,
+  PURGE_PENDING_RESTORE_WARNING,
   isWithinTrashRetention,
   permanentDeleteConfirmationFor,
+  resolveTrashTimeZone,
   trashRestorableUntil,
   type ListTrashQuery,
   type PermanentDeleteInput,
   type TrashEntityType,
   type TrashTargetInput,
 } from "@/lib/validation/trash";
+import type { AttachmentStorage } from "@/server/storage/r2";
 
 // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
 // have nominally different generated types. Services accept both, just like
@@ -50,13 +53,13 @@ export class TrashServiceError extends Error {
 
 type DeletedBySummary = { id: string; name: string } | null;
 
-export type TrashRestoreBlockedReason = "EXPIRED" | "PARENT_DELETED" | null;
-
-export type TrashPermanentBlockedReason =
-  | "ATTACHMENT_DELETION_UNAVAILABLE"
-  | "CLIENT_HAS_ATTACHMENTS"
-  | "DEPENDENT_CALL_LOGS"
+export type TrashRestoreBlockedReason =
+  | "EXPIRED"
+  | "PARENT_DELETED"
+  | "PURGE_PENDING"
   | null;
+
+export type TrashPermanentBlockedReason = "CLIENT_HAS_ATTACHMENTS" | "DEPENDENT_CALL_LOGS" | null;
 
 export type TrashListItem = {
   entityType: TrashEntityType;
@@ -86,6 +89,8 @@ export type TrashListResponse = {
   pageSize: number;
   total: number;
   totalPages: number;
+  /** Signed-in user's selected IANA timezone for display formatting. */
+  timezone: string;
 };
 
 export type TrashMutationResponse = {
@@ -138,6 +143,7 @@ type CommentRow = {
 
 type AttachmentRow = {
   id: string;
+  storageKey: string;
   clientId: string;
   name: string;
   mimeType: string;
@@ -145,6 +151,7 @@ type AttachmentRow = {
   deletedAt: Date | null;
   deletedById: string | null;
   version: number;
+  storageState: string;
 };
 
 type DeletedRow = { deletedAt: Date | null; version: number };
@@ -235,15 +242,19 @@ async function writeAudit(
   });
 }
 
-async function assertActiveActor(db: TrashDb, actor: TrashActor): Promise<void> {
+async function assertActiveActor(
+  db: TrashDb,
+  actor: TrashActor,
+): Promise<{ timezone: string }> {
   const user = (await db.user.findUnique({
     where: { id: actor.userId },
-    select: { state: true, role: true },
-  })) as { state: string; role: string } | null;
+    select: { state: true, role: true, timezone: true },
+  })) as { state: string; role: string; timezone: string | null } | null;
   if (!user) throw new PermissionError("Authentication required.", 401);
   if (user.state !== "ACTIVE" || user.role !== "ADMIN") {
     throw new PermissionError("Access denied.", 403);
   }
+  return { timezone: resolveTrashTimeZone(user.timezone) };
 }
 
 /**
@@ -403,7 +414,7 @@ export async function listTrash(
   query: ListTrashQuery,
   options: { now?: Date } = {},
 ): Promise<TrashListResponse> {
-  await assertActiveActor(db, actor);
+  const actorInfo = await assertActiveActor(db, actor);
   const now = options.now ?? new Date();
   const page = Math.max(1, query.page ?? 1);
   const pageSize = Math.min(
@@ -505,6 +516,7 @@ export async function listTrash(
     name: string;
     mimeType: string;
     sizeBytes: number;
+    storageState: string;
     deletedAt: Date | string;
     deletedBy: DeletedBySummary;
     version: number;
@@ -586,6 +598,7 @@ export async function listTrash(
               name: true,
               mimeType: true,
               sizeBytes: true,
+              storageState: true,
               deletedAt: true,
               version: true,
               deletedBy: deletedBySelect,
@@ -628,6 +641,7 @@ export async function listTrash(
     deletedBy: DeletedBySummary;
     version: number;
     parentDeleted: boolean;
+    purgePending?: boolean;
     permanentBlockedReason: TrashPermanentBlockedReason;
   }): TrashListItem => {
     const deletedAt = dateValue(input.deletedAt);
@@ -635,11 +649,13 @@ export async function listTrash(
     const parentDeleted = input.parentDeleted;
     const restoreBlockedReason: TrashRestoreBlockedReason = !within
       ? "EXPIRED"
-      : parentDeleted
-        ? "PARENT_DELETED"
-        : null;
+      : input.purgePending
+        ? "PURGE_PENDING"
+        : parentDeleted
+          ? "PARENT_DELETED"
+          : null;
     const permanentWarning =
-      input.permanentBlockedReason === "ATTACHMENT_DELETION_UNAVAILABLE"
+      input.entityType === "Attachment"
         ? ATTACHMENT_PERMANENT_DELETE_WARNING
         : input.permanentBlockedReason === "CLIENT_HAS_ATTACHMENTS"
           ? CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING
@@ -664,7 +680,9 @@ export async function listTrash(
           ? EXPIRED_RESTORE_WARNING
           : restoreBlockedReason === "PARENT_DELETED"
             ? PARENT_DELETED_RESTORE_WARNING
-            : null,
+            : restoreBlockedReason === "PURGE_PENDING"
+              ? PURGE_PENDING_RESTORE_WARNING
+              : null,
       permanentDeletion: {
         eligible: input.permanentBlockedReason === null,
         blockedReason: input.permanentBlockedReason,
@@ -754,7 +772,8 @@ export async function listTrash(
         deletedBy: row.deletedBy ?? null,
         version: row.version,
         parentDeleted: Boolean(row.client?.deletedAt),
-        permanentBlockedReason: "ATTACHMENT_DELETION_UNAVAILABLE",
+        purgePending: row.storageState === "PURGE_PENDING",
+        permanentBlockedReason: null,
       }),
     );
   }
@@ -771,6 +790,7 @@ export async function listTrash(
     pageSize,
     total,
     totalPages: Math.ceil(total / pageSize),
+    timezone: actorInfo.timezone,
   };
 }
 
@@ -911,6 +931,20 @@ export async function softDeleteRecord(
         if (!row) throw notFound();
         if (row.deletedAt) throw alreadyDeletedError(Number(row.version));
         if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+        if (row.storageState === "PURGE_PENDING") {
+          throw new TrashServiceError(
+            409,
+            "PURGE_PENDING",
+            "This attachment is awaiting permanent deletion and cannot be changed.",
+          );
+        }
+        if (row.storageState === "PENDING") {
+          throw new TrashServiceError(
+            409,
+            "ATTACHMENT_NOT_READY",
+            "This attachment upload has not completed.",
+          );
+        }
         const updated = await tx.attachment.updateMany({
           where: { id: row.id, deletedAt: null, version: input.expectedVersion },
           data: {
@@ -1126,6 +1160,20 @@ export async function restoreRecord(
           where: { id: input.entityId },
         })) as AttachmentRow | null;
         if (!row) throw notFound();
+        if (row.storageState === "PURGE_PENDING") {
+          throw new TrashServiceError(
+            409,
+            "PURGE_PENDING",
+            "This attachment is awaiting permanent deletion and cannot be restored.",
+          );
+        }
+        if (row.storageState === "PENDING") {
+          throw new TrashServiceError(
+            409,
+            "ATTACHMENT_NOT_READY",
+            "This attachment upload has not completed.",
+          );
+        }
         const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
         const client = (await tx.client.findUnique({
           where: { id: row.clientId },
@@ -1167,11 +1215,150 @@ export async function restoreRecord(
   };
 }
 
+async function lockAndVerifyActor(
+  tx: TrashDb,
+  actorId: string,
+  verifiedPasswordHash: string,
+  verifiedUserVersion: number,
+): Promise<void> {
+  const actorRows = await tx.$queryRaw`
+    SELECT id FROM \`User\` WHERE id = ${actorId} FOR UPDATE
+  `;
+  if (!Array.isArray(actorRows) || actorRows.length === 0) {
+    throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+  }
+  const currentActor = (await tx.user.findUnique({
+    where: { id: actorId },
+    select: { role: true, state: true, passwordHash: true, version: true },
+  })) as {
+    role: string;
+    state: string;
+    passwordHash: string | null;
+    version: number;
+  } | null;
+  if (
+    !currentActor ||
+    currentActor.role !== "ADMIN" ||
+    currentActor.state !== "ACTIVE" ||
+    currentActor.passwordHash !== verifiedPasswordHash ||
+    Number(currentActor.version) !== verifiedUserVersion
+  ) {
+    throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+  }
+}
+
+async function permanentlyDeleteAttachment(
+  db: TrashDb,
+  actor: TrashActor,
+  input: PermanentDeleteInput,
+  context: {
+    storage: AttachmentStorage;
+    rootClientId: string;
+    verifiedPasswordHash: string;
+    verifiedUserVersion: number;
+  },
+): Promise<TrashMutationResponse> {
+  // Phase 1 persists durable PURGE_PENDING intent before external storage I/O.
+  // The version is intentionally left unchanged so a client can retry the
+  // exact same confirmed request after an interrupted object deletion.
+  const phaseOne = (await db.$transaction(async (tx: TrashDb) => {
+    await lockClientRow(tx, context.rootClientId);
+    await lockAndVerifyActor(
+      tx,
+      actor.userId,
+      context.verifiedPasswordHash,
+      context.verifiedUserVersion,
+    );
+    const row = (await tx.attachment.findUnique({
+      where: { id: input.entityId },
+    })) as AttachmentRow | null;
+    if (!row) throw notFound();
+    if (!row.deletedAt) throw notDeletedError();
+    if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+    if (row.storageState !== "PURGE_PENDING") {
+      const updated = await tx.attachment.updateMany({
+        where: {
+          id: row.id,
+          deletedAt: { not: null },
+          storageState: row.storageState,
+          version: input.expectedVersion,
+        },
+        data: { storageState: "PURGE_PENDING" },
+      });
+      if (updated.count !== 1) throw staleError();
+    }
+    return { storageKey: row.storageKey };
+  })) as { storageKey: string };
+
+  // Phase 2: remove the private object outside the database transaction.
+  // R2 delete is idempotent, so retries after partial failure are safe.
+  try {
+    await context.storage.delete(phaseOne.storageKey);
+  } catch {
+    throw new TrashServiceError(
+      503,
+      "ATTACHMENT_PURGE_RETRY",
+      "The private stored file could not be removed yet. The attachment remains in Trash with permanent deletion pending; retry permanent deletion to finish.",
+      { retryable: true },
+    );
+  }
+
+  // Phase 3: only after object removal, delete metadata and write minimal audit
+  // in one transaction. If this transaction fails, the durable PURGE_PENDING
+  // row remains and a retry safely deletes the already-absent object again.
+  await db.$transaction(async (tx: TrashDb) => {
+    await lockClientRow(tx, context.rootClientId);
+    await lockAndVerifyActor(
+      tx,
+      actor.userId,
+      context.verifiedPasswordHash,
+      context.verifiedUserVersion,
+    );
+    const row = (await tx.attachment.findUnique({
+      where: { id: input.entityId },
+    })) as AttachmentRow | null;
+    if (!row) throw notFound();
+    if (!row.deletedAt) throw notDeletedError();
+    if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+    if (row.storageState !== "PURGE_PENDING") {
+      throw new TrashServiceError(
+        409,
+        "STALE_VERSION",
+        "This record was changed by someone else. Reload and try again.",
+        { currentVersion: Number(row.version) },
+      );
+    }
+    const deleted = await tx.attachment.deleteMany({
+      where: {
+        id: row.id,
+        deletedAt: { not: null },
+        storageState: "PURGE_PENDING",
+        version: input.expectedVersion,
+      },
+    });
+    if (deleted.count !== 1) throw staleError();
+    await writeAudit(tx, {
+      actorId: actor.userId,
+      entityType: "Attachment",
+      entityId: row.id,
+      action: "trash.permanently_deleted",
+      metadata: { entityType: "Attachment", counts: { attachments: 1 } },
+    });
+  });
+
+  return {
+    ok: true,
+    entityType: "Attachment",
+    entityId: input.entityId,
+    counts: { attachments: 1 },
+  };
+}
+
 export async function permanentlyDeleteRecord(
   db: TrashDb,
   actor: TrashActor,
   input: PermanentDeleteInput,
-  options: { now?: Date } = {},
+  options: { now?: Date; storage?: AttachmentStorage } = {},
 ): Promise<TrashMutationResponse> {
   await assertActiveActor(db, actor);
   const now = options.now ?? new Date();
@@ -1224,6 +1411,22 @@ export async function permanentlyDeleteRecord(
     throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
   }
   const rootClientId = await resolveRootClientId(db, input);
+
+  if (input.entityType === "Attachment") {
+    if (!options.storage) {
+      throw new TrashServiceError(
+        503,
+        "STORAGE_UNAVAILABLE",
+        "Private attachment storage is not available.",
+      );
+    }
+    return permanentlyDeleteAttachment(db, actor, input, {
+      storage: options.storage,
+      rootClientId,
+      verifiedPasswordHash,
+      verifiedUserVersion,
+    });
+  }
 
   let counts: Record<string, number> = {};
 
@@ -1478,16 +1681,12 @@ export async function permanentlyDeleteRecord(
         return;
       }
       case "Attachment": {
-        const row = (await tx.attachment.findUnique({
-          where: { id: input.entityId },
-        })) as AttachmentRow | null;
-        if (!row) throw notFound();
-        if (!row.deletedAt) throw notDeletedError();
-        if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+        // Handled before the shared transaction by permanentlyDeleteAttachment,
+        // which persists PURGE_PENDING before external object deletion.
         throw new TrashServiceError(
-          409,
-          "ATTACHMENT_DELETION_UNAVAILABLE",
-          ATTACHMENT_PERMANENT_DELETE_WARNING,
+          500,
+          "INTERNAL_ERROR",
+          "Unable to complete the request.",
         );
       }
     }

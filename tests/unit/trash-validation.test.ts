@@ -8,11 +8,13 @@ import {
   PERMANENT_DELETE_WARNING,
   TRASH_ENTITY_TYPES,
   TRASH_RETENTION_DAYS,
+  formatDateTimeInTimeZone,
   isTrashEntityType,
   isWithinTrashRetention,
   listTrashQuerySchema,
   permanentDeleteConfirmationFor,
   permanentDeleteSchema,
+  resolveTrashTimeZone,
   trashRestorableUntil,
   trashTargetSchema,
 } from "@/lib/validation/trash";
@@ -115,9 +117,29 @@ describe("trash validation", () => {
 
   it("keeps clear warning copy and a strict password rate limit", () => {
     expect(PERMANENT_DELETE_WARNING).toMatch(/cannot be undone/i);
-    expect(ATTACHMENT_PERMANENT_DELETE_WARNING).toMatch(/private-object deletion/i);
+    expect(ATTACHMENT_PERMANENT_DELETE_WARNING).toMatch(/private stored file/i);
     expect(EXPIRED_RESTORE_WARNING).toMatch(/30-day restore window/i);
     expect(PERMANENT_DELETE_RATE_LIMIT.limit).toBeGreaterThan(0);
     expect(PERMANENT_DELETE_RATE_LIMIT.windowMs).toBeGreaterThan(0);
+  });
+
+  it("formats Trash dates in the selected user IANA timezone with safe fallback", () => {
+    const iso = "2026-12-27T10:00:00.000Z";
+    const kolkata = formatDateTimeInTimeZone(iso, "Asia/Kolkata");
+    expect(kolkata).toContain("Dec 27, 2026");
+    expect(kolkata).toContain("15:30");
+
+    const newYorkSummer = formatDateTimeInTimeZone("2026-07-01T12:00:00.000Z", "America/New_York");
+    expect(newYorkSummer).toContain("Jul 01, 2026");
+    expect(newYorkSummer).toContain("08:00");
+
+    const newYorkWinter = formatDateTimeInTimeZone("2026-12-27T12:00:00.000Z", "America/New_York");
+    expect(newYorkWinter).toContain("07:00");
+
+    expect(resolveTrashTimeZone("America/Los_Angeles")).toBe("America/Los_Angeles");
+    expect(resolveTrashTimeZone("Not/AZone")).toBe("Asia/Kolkata");
+    expect(resolveTrashTimeZone(null)).toBe("Asia/Kolkata");
+    expect(formatDateTimeInTimeZone(iso, "Not/AZone")).toContain("15:30");
+    expect(formatDateTimeInTimeZone("not-a-date", "Asia/Kolkata")).toBe("not-a-date");
   });
 });

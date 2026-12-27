@@ -924,9 +924,8 @@ describe("permanent deletion, dependency guards, password proof and audit", () =
       { now: FIXED_NOW },
     ).catch((error: unknown) => error);
     expect(attachmentReject).toBeInstanceOf(TrashServiceError);
-    expect((attachmentReject as TrashServiceError).code).toBe(
-      "ATTACHMENT_DELETION_UNAVAILABLE",
-    );
+    expect((attachmentReject as TrashServiceError).status).toBe(503);
+    expect((attachmentReject as TrashServiceError).code).toBe("STORAGE_UNAVAILABLE");
     expect(await prisma.attachment.count({ where: { id: attachment.id } })).toBe(1);
 
     await softDeleteRecord(
@@ -982,10 +981,8 @@ describe("permanent deletion, dependency guards, password proof and audit", () =
     const attachmentItem = list.items.find(
       (item) => item.entityType === "Attachment" && item.id === attachment.id,
     );
-    expect(attachmentItem?.permanentDeletion.eligible).toBe(false);
-    expect(attachmentItem?.permanentDeletion.blockedReason).toBe(
-      "ATTACHMENT_DELETION_UNAVAILABLE",
-    );
+    expect(attachmentItem?.permanentDeletion.eligible).toBe(true);
+    expect(attachmentItem?.permanentDeletion.blockedReason).toBeNull();
     const clientItem = list.items.find(
       (item) => item.entityType === "Client" && item.id === clientWithAttachment.id,
     );

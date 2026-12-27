@@ -16,5 +16,17 @@
       "binding": "HYPERDRIVE",
       "id": "00000000000000000000000000000000"
     }
+  ],
+  // Private attachment object storage binding. The bucket stays private and is
+  // accessed only through the server-side storage adapter. Local preview/dev
+  // emulates this binding under .wrangler/state; staging and production must
+  // each configure their own distinct bucket (never share one bucket between
+  // environments and never commit bucket credentials). No buckets are created
+  // or deployed from this repository.
+  "r2_buckets": [
+    {
+      "binding": "ATTACHMENTS",
+      "bucket_name": "studiocanelle-attachments-local"
+    }
   ]
 }

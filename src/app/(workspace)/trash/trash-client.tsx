@@ -1,6 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import {
+  formatDateTimeInTimeZone,
+  resolveTrashTimeZone,
+} from "@/lib/validation/trash/constants";
 
 type TrashEntityType = "Client" | "Contact" | "CallLog" | "Comment" | "Attachment";
 
@@ -15,7 +19,7 @@ type TrashItem = {
   expired: boolean;
   parentDeleted: boolean;
   restorable: boolean;
-  restoreBlockedReason: "EXPIRED" | "PARENT_DELETED" | null;
+  restoreBlockedReason: "EXPIRED" | "PARENT_DELETED" | "PURGE_PENDING" | null;
   restoreWarning: string | null;
   permanentDeletion: {
     eligible: boolean;
@@ -31,6 +35,7 @@ type TrashListResponse = {
   pageSize: number;
   total: number;
   totalPages: number;
+  timezone?: string;
 };
 
 type ApiError = { error?: unknown; code?: unknown };
@@ -43,10 +48,8 @@ const ENTITY_TYPES: TrashEntityType[] = [
   "Attachment",
 ];
 
-function formatDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return date.toLocaleString();
+function formatDate(value: string, timeZone: string): string {
+  return formatDateTimeInTimeZone(value, timeZone);
 }
 
 function errorMessage(data: ApiError, fallback: string): string {
@@ -60,6 +63,7 @@ export function TrashClient() {
   const [typeFilter, setTypeFilter] = useState<"" | TrashEntityType>("");
   const [totalPages, setTotalPages] = useState(0);
   const [total, setTotal] = useState(0);
+  const [timeZone, setTimeZone] = useState("Asia/Kolkata");
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -89,6 +93,9 @@ export function TrashClient() {
       setItems(Array.isArray(data.items) ? data.items : []);
       setTotal(Number(data.total ?? 0));
       setTotalPages(Number(data.totalPages ?? 0));
+      if (typeof data.timezone === "string") {
+        setTimeZone(resolveTrashTimeZone(data.timezone));
+      }
     } catch {
       setListError("Unable to load Trash right now.");
     } finally {
@@ -155,12 +162,16 @@ export function TrashClient() {
     });
     setPendingKey(null);
     setPassword("");
-    if (ok) {
-      setPurgeKey(null);
-      setConfirmationText("");
-      setActionNotice(`${item.entityType} permanently deleted.`);
+    if (!ok) {
+      // A failed attachment purge may have durably transitioned to
+      // PURGE_PENDING; reload so the retry state and version are fresh.
       await load();
+      return;
     }
+    setPurgeKey(null);
+    setConfirmationText("");
+    setActionNotice(`${item.entityType} permanently deleted.`);
+    await load();
   }
 
   return (
@@ -232,14 +243,14 @@ export function TrashClient() {
                       {item.label}
                     </p>
                     <p className="text-muted-foreground text-xs">
-                      Deleted {formatDate(item.deletedAt)}
+                      Deleted {formatDate(item.deletedAt, timeZone)}
                       {item.deletedBy ? ` by ${item.deletedBy.name}` : ""} · Restorable until{" "}
-                      {formatDate(item.restorableUntil)}
+                      {formatDate(item.restorableUntil, timeZone)}
                     </p>
                     {item.expired ? (
                       <p className="text-destructive text-xs">{item.restoreWarning}</p>
                     ) : null}
-                    {!item.expired && item.parentDeleted ? (
+                    {!item.expired && item.restoreWarning ? (
                       <p className="text-xs text-amber-700 dark:text-amber-400">
                         {item.restoreWarning}
                       </p>

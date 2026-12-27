@@ -83,6 +83,16 @@ enum ImportState {
   FAILED
 }
 
+// Attachment private-object lifecycle. The metadata row is created as PENDING
+// before the object is stored, becomes READY only after the object is written
+// and the parent Client is still visible, and becomes PURGE_PENDING before the
+// private object is removed during permanent deletion.
+enum AttachmentStorageState {
+  PENDING
+  READY
+  PURGE_PENDING
+}
+
 // ---------------------------------------------------------------------------
 // Migration 1: identity, sessions, workspace settings
 // ---------------------------------------------------------------------------
@@ -470,18 +480,22 @@ model ImportBatch {
 }
 
 model Attachment {
-  id           String    @id @default(cuid())
-  storageKey   String    @unique @db.VarChar(512)
-  name         String    @db.VarChar(255)
-  mimeType     String    @db.VarChar(127)
+  id           String                  @id @default(cuid())
+  storageKey   String                  @unique @db.VarChar(512)
+  name         String                  @db.VarChar(255)
+  mimeType     String                  @db.VarChar(127)
   sizeBytes    Int
   clientId     String
   uploadedById String
-  deletedAt    DateTime? @db.DateTime(3)
+  storageState AttachmentStorageState @default(READY)
+  /// Durable lease for an in-flight PENDING upload. Null for READY rows and
+  /// legacy rows; cleanup of an expired PENDING row is safe and idempotent.
+  uploadLeaseExpiresAt DateTime? @db.DateTime(3)
+  deletedAt    DateTime?               @db.DateTime(3)
   deletedById  String?
-  version      Int       @default(0)
-  createdAt    DateTime  @default(now()) @db.DateTime(3)
-  updatedAt    DateTime  @updatedAt @db.DateTime(3)
+  version      Int                     @default(0)
+  createdAt    DateTime                @default(now()) @db.DateTime(3)
+  updatedAt    DateTime                @updatedAt @db.DateTime(3)
 
   client     Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   uploadedBy User   @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -490,4 +504,5 @@ model Attachment {
   @@index([clientId])
   @@index([uploadedById])
   @@index([deletedAt])
+  @@index([storageState])
 }

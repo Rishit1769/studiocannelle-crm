@@ -3,6 +3,7 @@ import { ZodError } from "zod";
 import { jsonNoStore } from "@/server/auth/http";
 import { PermissionError } from "@/server/permissions";
 import { TrashServiceError } from "@/server/services/trash";
+import { StorageUnavailableError } from "@/server/storage/r2";
 
 export function handleTrashError(error: unknown): NextResponse {
   if (error instanceof PermissionError) {
@@ -22,6 +23,12 @@ export function handleTrashError(error: unknown): NextResponse {
         ...(error.details ?? {}),
       },
       { status: error.status },
+    );
+  }
+  if (error instanceof StorageUnavailableError) {
+    return jsonNoStore(
+      { error: "Private attachment storage is not available.", code: "STORAGE_UNAVAILABLE" },
+      { status: 503 },
     );
   }
   if (error instanceof ZodError) {

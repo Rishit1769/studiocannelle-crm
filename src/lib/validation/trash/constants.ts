@@ -23,10 +23,13 @@ export const PERMANENT_DELETE_WARNING =
   "Permanent deletion cannot be undone. The record and any cascaded dependencies are removed from the database; only minimal audit metadata (type, id and counts) is kept.";
 
 export const ATTACHMENT_PERMANENT_DELETE_WARNING =
-  "Attachments cannot be permanently deleted yet because private-object deletion is not implemented. Soft deletion remains available until the 30-day window ends.";
+  "Permanent deletion removes this attachment record and its private stored file. This cannot be undone; only minimal audit metadata (type, id and counts) is kept.";
 
 export const CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING =
-  "This client has attachment records. Permanent deletion is blocked until private-object deletion is implemented.";
+  "This client has attachment records. Permanently delete each attachment from Trash first; the client remains blocked until every attachment has been independently purged with its private stored file.";
+
+export const PURGE_PENDING_RESTORE_WARNING =
+  "Permanent deletion was requested for this attachment but the private stored file could not be removed yet. Restore and download are blocked; retry permanent deletion to finish.";
 
 export const CONTACT_CALL_DEPENDENCY_WARNING =
   "This contact has dependent call logs. Remove or resolve those dependencies before permanent deletion.";
@@ -61,4 +64,42 @@ export function trashRestorableUntil(deletedAt: Date): Date {
  */
 export function isWithinTrashRetention(deletedAt: Date, now: Date): boolean {
   return now.getTime() <= trashRestorableUntil(deletedAt).getTime();
+}
+
+export const DEFAULT_TRASH_TIMEZONE = "Asia/Kolkata";
+
+export function isValidTrashTimeZone(timeZone: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveTrashTimeZone(raw: string | null | undefined): string {
+  const candidate = raw?.trim();
+  if (candidate && isValidTrashTimeZone(candidate)) return candidate;
+  return DEFAULT_TRASH_TIMEZONE;
+}
+
+/**
+ * Format a Trash timestamp in the signed-in user's selected IANA timezone
+ * rather than the browser/runtime default. Invalid values fall back to the
+ * approved default `Asia/Kolkata`.
+ */
+export function formatDateTimeInTimeZone(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const tz = resolveTrashTimeZone(timeZone);
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "short",
+  }).format(date);
 }
