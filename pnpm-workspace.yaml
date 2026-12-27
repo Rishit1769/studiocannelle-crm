@@ -1,0 +1,8 @@
+minimumReleaseAgeExclude:
+  - '@radix-ui/react-slot@1.5.6'
+  - '@radix-ui/utils@0.0.8'
+allowBuilds:
+  '@prisma/engines': true
+  esbuild: true
+  prisma: true
+  workerd: true

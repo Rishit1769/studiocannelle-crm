@@ -1,0 +1,27 @@
+node_modules/
+.pnpm-store/
+.next/
+out/
+dist/
+coverage/
+playwright-report/
+test-results/
+blob-report/
+.open-next/
+.wrangler/
+.wrangler-v3/
+.turbo/
+
+# Generated Prisma clients (recreated by `prisma generate` / postinstall)
+/src/generated/
+
+# Environment files (keys are documented in .env.example)
+.env
+.env.*
+!.env.example
+
+# Local logs and OS artifacts
+*.log
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts

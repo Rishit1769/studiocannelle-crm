@@ -1,0 +1,475 @@
+// Studio CRM — Phase 1 foundation schema (MySQL 8.4, InnoDB, utf8mb4).
+// Migration order follows docs/phases/phase-0-proposal.md:
+//   1. identity/session and workspace settings
+//   2. core sequence/client/contact/service/calls/comments/history/audit/import/attachments
+// Later-phase tables (tasks, events, proposals, projects, notifications, outbox)
+// are intentionally deferred; see docs/runbooks/foundation-setup.md.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  runtime      = "cloudflare"
+  moduleFormat = "esm"
+}
+
+// Node-only client used by controlled runners (integration tests, scripts).
+// The Worker runtime always uses the cloudflare generator above.
+generator client_node {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma-node"
+  runtime      = "nodejs"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum UserRole {
+  ADMIN
+}
+
+enum UserState {
+  PENDING
+  ACTIVE
+  INACTIVE
+}
+
+enum ClientStage {
+  NEW
+  CONTACTED
+  INTERESTED
+  DISCOVERY_SCHEDULED
+  PROPOSAL_SENT
+  NEGOTIATION
+  WON
+  LOST
+  NURTURE
+}
+
+enum Priority {
+  HOT
+  WARM
+  COLD
+}
+
+enum LostReason {
+  BUDGET
+  TIMING
+  CHOSE_ANOTHER
+  NO_RESPONSE
+  NOT_A_FIT
+  OTHER
+}
+
+enum CallOutcome {
+  NO_ANSWER
+  CALL_BACK
+  INTERESTED
+  MEETING_BOOKED
+  NOT_INTERESTED
+  WRONG_NUMBER
+}
+
+enum ImportState {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+// ---------------------------------------------------------------------------
+// Migration 1: identity, sessions, workspace settings
+// ---------------------------------------------------------------------------
+
+model User {
+  id          String    @id @default(cuid())
+  email       String    @unique @db.VarChar(320)
+  name        String    @db.VarChar(200)
+  role        UserRole  @default(ADMIN)
+  state       UserState @default(PENDING)
+  timezone    String    @default("Asia/Kolkata") @db.VarChar(64)
+  invitedAt   DateTime? @db.DateTime(3)
+  activatedAt DateTime? @db.DateTime(3)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+  version     Int       @default(0)
+
+  sessions      Session[]
+  accounts      Account[]
+
+  ownedClients   Client[] @relation("ClientOwner")
+  createdClients Client[] @relation("ClientCreatedBy")
+  updatedClients Client[] @relation("ClientUpdatedBy")
+  deletedClients Client[] @relation("ClientDeletedBy")
+
+  callLogs               CallLog[]         @relation("CallLogAuthor")
+  deletedCallLogs        CallLog[]         @relation("CallLogDeletedBy")
+  callDrafts             CallDraft[]
+  noteReads              NoteRead[]
+  comments               Comment[]         @relation("CommentAuthor")
+  deletedComments        Comment[]         @relation("CommentDeletedBy")
+  mentions               Mention[]
+  stageHistory           StageHistory[]
+  savedViews             SavedView[]
+  workspaceSettingsEdits WorkspaceSetting[] @relation("WorkspaceSettingUpdatedBy")
+  activityLogs           ActivityLog[]
+  importBatches          ImportBatch[]
+  uploadedAttachments    Attachment[]      @relation("AttachmentUploadedBy")
+  deletedAttachments     Attachment[]      @relation("AttachmentDeletedBy")
+  deletedContacts        Contact[]         @relation("ContactDeletedBy")
+
+  @@index([state])
+}
+
+model Session {
+  id        String    @id @default(cuid())
+  userId    String
+  tokenHash String    @unique @db.VarChar(128)
+  expiresAt DateTime  @db.DateTime(3)
+  revokedAt DateTime? @db.DateTime(3)
+  createdAt DateTime  @default(now()) @db.DateTime(3)
+  updatedAt DateTime  @updatedAt @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Account {
+  id                String   @id @default(cuid())
+  userId            String
+  provider          String   @db.VarChar(64)
+  providerAccountId String   @db.VarChar(191)
+  createdAt         DateTime @default(now()) @db.DateTime(3)
+  updatedAt         DateTime @updatedAt @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model VerificationToken {
+  id         String    @id @default(cuid())
+  identifier String    @db.VarChar(320)
+  tokenHash  String    @unique @db.VarChar(128)
+  expiresAt  DateTime  @db.DateTime(3)
+  consumedAt DateTime? @db.DateTime(3)
+  createdAt  DateTime  @default(now()) @db.DateTime(3)
+
+  @@index([identifier, expiresAt])
+}
+
+model WorkspaceSetting {
+  key         String   @id @db.VarChar(100)
+  value       Json
+  updatedById String?
+  createdAt   DateTime @default(now()) @db.DateTime(3)
+  updatedAt   DateTime @updatedAt @db.DateTime(3)
+  version     Int      @default(0)
+
+  updatedBy User? @relation("WorkspaceSettingUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+}
+
+// ---------------------------------------------------------------------------
+// Migration 2: core CRM records
+// ---------------------------------------------------------------------------
+
+model ClientCodeSequence {
+  id        String   @id @default("client")
+  lastValue Int      @default(0)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+}
+
+model Client {
+  id                 String      @id @default(cuid())
+  clientCode         String      @unique @db.VarChar(16)
+  brandName          String      @db.VarChar(200)
+  normalizedBrandName String     @db.VarChar(200)
+  website            String?     @db.VarChar(500)
+  socialLinks        Json?
+  industry           String?     @db.VarChar(120)
+  city               String?     @db.VarChar(120)
+  source             String?     @db.VarChar(120)
+  stage              ClientStage @default(NEW)
+  priority           Priority    @default(WARM)
+  ownerId            String
+  estimatedValue     Decimal?    @db.Decimal(19, 4)
+  currency           String      @default("INR") @db.Char(3)
+  expectedCloseMonth String?     @db.VarChar(7)
+  nextAction         String?     @db.Text
+  nextActionAt       DateTime?   @db.DateTime(3)
+  lastContactedAt    DateTime?   @db.DateTime(3)
+  lostReason         LostReason?
+  lostReasonDetail   String?     @db.Text
+  doNotContact       Boolean     @default(false)
+  doNotContactReason String?     @db.Text
+  primaryContactId   String?     @unique
+  createdById        String?
+  updatedById        String?
+  deletedAt          DateTime?   @db.DateTime(3)
+  deletedById        String?
+  version            Int         @default(0)
+  createdAt          DateTime    @default(now()) @db.DateTime(3)
+  updatedAt          DateTime    @updatedAt @db.DateTime(3)
+
+  owner          User     @relation("ClientOwner", fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  createdBy      User?    @relation("ClientCreatedBy", fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  updatedBy      User?    @relation("ClientUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  deletedBy      User?    @relation("ClientDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  primaryContact Contact? @relation("ClientPrimaryContact", fields: [primaryContactId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  contacts        Contact[]
+  clientServices  ClientService[]
+  callLogs        CallLog[]
+  callDrafts      CallDraft[]
+  stageHistory    StageHistory[]
+  attachments     Attachment[]
+
+  @@index([stage])
+  @@index([ownerId])
+  @@index([priority])
+  @@index([normalizedBrandName])
+  @@index([nextActionAt])
+  @@index([deletedAt])
+}
+
+model Contact {
+  id              String    @id @default(cuid())
+  clientId        String
+  name            String    @db.VarChar(200)
+  title           String?   @db.VarChar(120)
+  phone           String?   @db.VarChar(40)
+  normalizedPhone String?   @db.VarChar(40)
+  email           String?   @db.VarChar(320)
+  normalizedEmail String?   @db.VarChar(320)
+  deletedAt       DateTime? @db.DateTime(3)
+  deletedById     String?
+  version         Int       @default(0)
+  createdAt       DateTime  @default(now()) @db.DateTime(3)
+  updatedAt       DateTime  @updatedAt @db.DateTime(3)
+
+  client          Client   @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy       User?    @relation("ContactDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  primaryForClient Client?  @relation("ClientPrimaryContact")
+  callLogs        CallLog[]
+
+  @@index([clientId])
+  @@index([normalizedPhone])
+  @@index([normalizedEmail])
+  @@index([deletedAt])
+}
+
+model Service {
+  id          String   @id @default(cuid())
+  key         String   @unique @db.VarChar(64)
+  name        String   @db.VarChar(120)
+  description String?  @db.Text
+  active      Boolean  @default(true)
+  position    Int      @default(0)
+  createdAt   DateTime @default(now()) @db.DateTime(3)
+  updatedAt   DateTime @updatedAt @db.DateTime(3)
+
+  clientServices ClientService[]
+}
+
+model ClientService {
+  clientId    String
+  serviceId   String
+  otherDetail String?  @db.Text
+  createdAt   DateTime @default(now()) @db.DateTime(3)
+
+  client  Client  @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([clientId, serviceId])
+  @@index([serviceId])
+}
+
+model CallLog {
+  id              String      @id @default(cuid())
+  clientId        String
+  contactId       String
+  authorId        String
+  calledAt        DateTime    @db.DateTime(3)
+  outcome         CallOutcome
+  businessInfo    String?     @db.Text
+  discussion      String?     @db.Text
+  needs           String?     @db.Text
+  budgetTimeline  String?     @db.Text
+  objections      String?     @db.Text
+  nextAction      String?     @db.Text
+  nextActionAt    DateTime?   @db.DateTime(3)
+  needsTeamInput  Boolean     @default(false)
+  deletedAt       DateTime?   @db.DateTime(3)
+  deletedById     String?
+  version         Int         @default(0)
+  createdAt       DateTime    @default(now()) @db.DateTime(3)
+  updatedAt       DateTime    @updatedAt @db.DateTime(3)
+
+  client    Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  contact   Contact @relation(fields: [contactId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  author    User   @relation("CallLogAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy User?  @relation("CallLogDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  comments Comment[]
+  noteReads NoteRead[]
+
+  @@index([clientId, calledAt])
+  @@index([authorId, calledAt])
+  @@index([nextActionAt])
+  @@index([deletedAt])
+}
+
+model CallDraft {
+  id        String   @id @default(cuid())
+  authorId  String
+  clientId  String
+  payload   Json
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+
+  author User   @relation(fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  client Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([authorId, clientId])
+  @@index([authorId])
+}
+
+model NoteRead {
+  id        String   @id @default(cuid())
+  callLogId String
+  userId    String
+  readAt    DateTime @default(now()) @db.DateTime(3)
+  createdAt DateTime @default(now()) @db.DateTime(3)
+
+  callLog CallLog @relation(fields: [callLogId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([callLogId, userId])
+  @@index([userId, readAt])
+}
+
+model Comment {
+  id          String    @id @default(cuid())
+  authorId    String
+  callLogId   String
+  body        String    @db.Text
+  deletedAt   DateTime? @db.DateTime(3)
+  deletedById String?
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+
+  author    User    @relation("CommentAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy User?   @relation("CommentDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  callLog   CallLog @relation(fields: [callLogId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  mentions  Mention[]
+
+  @@index([callLogId])
+  @@index([authorId])
+  @@index([deletedAt])
+}
+
+model Mention {
+  id        String   @id @default(cuid())
+  commentId String
+  userId    String
+  createdAt DateTime @default(now()) @db.DateTime(3)
+
+  comment Comment @relation(fields: [commentId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([commentId, userId])
+  @@index([userId])
+}
+
+model StageHistory {
+  id          String       @id @default(cuid())
+  clientId    String
+  fromStage   ClientStage?
+  toStage     ClientStage
+  changedById String
+  changedAt   DateTime     @default(now()) @db.DateTime(3)
+  reason      String?      @db.Text
+
+  client    Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  changedBy User   @relation(fields: [changedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([clientId, changedAt])
+}
+
+model SavedView {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String   @db.VarChar(120)
+  filters   Json
+  columns   Json
+  order     Json
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@unique([userId, name])
+}
+
+model ActivityLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  entityType String   @db.VarChar(64)
+  entityId   String   @db.VarChar(191)
+  action     String   @db.VarChar(64)
+  metadata   Json?
+  createdAt  DateTime @default(now()) @db.DateTime(3)
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@index([entityType, entityId, createdAt])
+  @@index([actorId, createdAt])
+}
+
+model ImportBatch {
+  id             String      @id @default(cuid())
+  actorId        String
+  sourceName     String?     @db.VarChar(200)
+  sourceMetadata Json?
+  state          ImportState @default(PENDING)
+  totalRows      Int         @default(0)
+  processedRows  Int         @default(0)
+  failedRows     Int         @default(0)
+  errors         Json?
+  completedAt    DateTime?   @db.DateTime(3)
+  createdAt      DateTime    @default(now()) @db.DateTime(3)
+  updatedAt      DateTime    @updatedAt @db.DateTime(3)
+
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([actorId, createdAt])
+  @@index([state])
+}
+
+model Attachment {
+  id           String    @id @default(cuid())
+  storageKey   String    @unique @db.VarChar(512)
+  name         String    @db.VarChar(255)
+  mimeType     String    @db.VarChar(127)
+  sizeBytes    Int
+  clientId     String
+  uploadedById String
+  deletedAt    DateTime? @db.DateTime(3)
+  deletedById  String?
+  version      Int       @default(0)
+  createdAt    DateTime  @default(now()) @db.DateTime(3)
+  updatedAt    DateTime  @updatedAt @db.DateTime(3)
+
+  client     Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  uploadedBy User   @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy  User?  @relation("AttachmentDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@index([clientId])
+  @@index([uploadedById])
+  @@index([deletedAt])
+}
