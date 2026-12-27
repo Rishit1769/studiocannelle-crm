@@ -56,6 +56,7 @@ export type CallComment = {
   body: string;
   renderedText: string;
   mentions: Array<{ userId: string; name: string }>;
+  version: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -71,6 +72,16 @@ export type CallCommentList = {
 export type CallMembers = {
   members: Array<{ id: string; name: string }>;
   viewer: { id: string; name: string; timezone: string };
+};
+
+export type CallSettingsResponse = {
+  workspace: {
+    introCallScript: string;
+    discoveryChecklist: string[];
+    version: number;
+    updatedAt: string | null;
+    updatedBy: { id: string; name: string } | null;
+  };
 };
 
 export type CallContext = {

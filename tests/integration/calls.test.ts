@@ -636,6 +636,7 @@ describe("call notes integration", () => {
       mentionUserIds: [mentioned.id],
     });
     expect(created.comment.mentions).toEqual([{ userId: mentioned.id, name: "Mentioned Admin" }]);
+    expect(created.comment.version).toBe(0);
     expect(created.comment.renderedText).toContain("&lt;script&gt;");
     expect(created.comment.renderedText).not.toContain("<script>");
     expect(created.comment.renderedText).toContain("&quot;x&quot;");

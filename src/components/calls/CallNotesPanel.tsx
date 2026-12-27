@@ -65,7 +65,7 @@ export function CallNotesPanel({
             Loading call notes…
           </p>
         </div>
-      ) : notes.error && !notes.data ? (
+      ) : notes.stopped ? null : notes.error && !notes.data ? (
         <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
           <p>{notes.error}</p>
           <button

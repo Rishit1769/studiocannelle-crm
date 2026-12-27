@@ -120,7 +120,11 @@ function pad(value: number): string {
 
 /**
  * Converts a `datetime-local` wall-clock value interpreted in the viewer's IANA
- * time zone into a UTC ISO instant. Returns null for invalid input.
+ * time zone into a UTC ISO instant. Returns null for invalid input and for
+ * nonexistent local wall-clock values (the DST spring-forward gap), which are
+ * verified by round-tripping the computed instant back to local wall-clock
+ * parts. Ambiguous fall-back wall-clock values are deterministic: the earlier
+ * (first-occurring, pre-transition offset) instant is selected.
  */
 export function zonedLocalInputToUtcIso(localValue: string, timeZone: string): string | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(localValue.trim());
@@ -144,14 +148,30 @@ export function zonedLocalInputToUtcIso(localValue: string, timeZone: string): s
   }
   const tz = resolveTimeZone(timeZone);
   const target = calendar.getTime();
-  let guess = target;
-  for (let i = 0; i < 4; i += 1) {
-    const offset = timeZoneOffsetMs(new Date(guess), tz);
-    const next = target - offset;
-    if (next === guess) break;
-    guess = next;
+  // Probe offsets around the target so both offsets of a DST fold (and either
+  // side of any transition) are considered; a single fixed-point guess can
+  // settle on the post-transition offset and miss the earlier fold instant.
+  const offsets = new Set<number>();
+  for (const hours of [-48, -24, -12, 0, 12, 24, 48]) {
+    offsets.add(timeZoneOffsetMs(new Date(target + hours * 60 * 60 * 1000), tz));
   }
-  return new Date(guess).toISOString();
+  const matches: number[] = [];
+  for (const offset of offsets) {
+    const candidate = target - offset;
+    const roundTrip = getZonedParts(new Date(candidate), tz);
+    if (
+      roundTrip.year === year &&
+      roundTrip.month === month &&
+      roundTrip.day === day &&
+      roundTrip.hour === hour &&
+      roundTrip.minute === minute &&
+      roundTrip.second === second
+    ) {
+      matches.push(candidate);
+    }
+  }
+  if (matches.length === 0) return null;
+  return new Date(Math.min(...matches)).toISOString();
 }
 
 /**

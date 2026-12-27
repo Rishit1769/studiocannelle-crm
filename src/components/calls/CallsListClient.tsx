@@ -199,9 +199,11 @@ export function CallsListClient({
       {list.stopped ? (
         <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/5 p-4 text-sm">
           <p>{list.error ?? "Your session is no longer active."}</p>
-          <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
-            Go to sign in
-          </Link>
+          {list.authStopped ? (
+            <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+              Go to sign in
+            </Link>
+          ) : null}
         </div>
       ) : null}
 
@@ -227,7 +229,7 @@ export function CallsListClient({
             Loading call notes…
           </p>
         </div>
-      ) : list.error && !list.data ? (
+      ) : list.stopped ? null : list.error && !list.data ? (
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{list.error}</p>
           <button

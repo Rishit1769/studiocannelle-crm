@@ -7,6 +7,7 @@ type PollingState<T> = {
   data: T | null;
   error: string | null;
   stopped: boolean;
+  authStopped: boolean;
 };
 
 export type PollingResult<T> = {
@@ -14,6 +15,7 @@ export type PollingResult<T> = {
   error: string | null;
   loading: boolean;
   stopped: boolean;
+  authStopped: boolean;
   refresh: () => void;
 };
 
@@ -23,11 +25,22 @@ function messageFromStatus(status: number): string {
     : "Unable to refresh this view.";
 }
 
+async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await response.json()) as { error?: unknown } | null;
+    if (payload && typeof payload.error === "string" && payload.error) return payload.error;
+  } catch {
+    // Ignore non-JSON error bodies.
+  }
+  return fallback;
+}
+
 /**
  * Visible-page polling fallback for approved realtime slice. Polls every few
- * seconds while the tab is visible, refreshes on focus/online/reconnect, keeps
- * previous data while refreshing (no UI jump), cancels on unmount and stops
- * permanently on 401/403 responses.
+ * seconds while the tab is visible, pauses on hidden tabs, refreshes on
+ * focus/visibility/online/reconnect, keeps previous data while refreshing (no
+ * UI jump), cancels on unmount, stops permanently and clears cached protected
+ * data on 401/403, and clears deleted records on 404.
  */
 export function usePolling<T>(
   url: string | null,
@@ -40,6 +53,7 @@ export function usePolling<T>(
     data: null,
     error: null,
     stopped: false,
+    authStopped: false,
   });
   const runRef = useRef<((silent: boolean) => void) | null>(null);
 
@@ -63,14 +77,18 @@ export function usePolling<T>(
 
     const schedule = () => {
       if (cancelled || stopped) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       clearTimer();
       timer = window.setTimeout(() => {
+        if (cancelled || stopped) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         void run(true);
       }, intervalMs);
     };
 
     const run = async (silent: boolean) => {
       if (cancelled || stopped || inFlight) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       inFlight = true;
       clearTimer();
       controller = new AbortController();
@@ -85,12 +103,27 @@ export function usePolling<T>(
         if (cancelled) return;
         if (response.status === 401 || response.status === 403) {
           stopped = true;
-          setState((previous) => ({
+          // Clear cached protected data immediately so it cannot remain on screen.
+          setState({
             url,
-            data: previous.url === url ? previous.data : null,
+            data: null,
             error: messageFromStatus(response.status),
             stopped: true,
-          }));
+            authStopped: true,
+          });
+          return;
+        }
+        if (response.status === 404) {
+          stopped = true;
+          const message = await readErrorMessage(response, "This record is no longer available.");
+          if (cancelled) return;
+          setState({
+            url,
+            data: null,
+            error: message,
+            stopped: true,
+            authStopped: false,
+          });
           return;
         }
         if (!response.ok) {
@@ -98,16 +131,17 @@ export function usePolling<T>(
         }
         const payload = (await response.json()) as T;
         if (cancelled) return;
-        setState({ url, data: payload, error: null, stopped: false });
+        setState({ url, data: payload, error: null, stopped: false, authStopped: false });
       } catch (error) {
         if (cancelled) return;
         if (error instanceof DOMException && error.name === "AbortError") return;
         // Keep previously loaded data visible; surface a non-blocking warning.
         setState((previous) => ({
           url,
-          data: previous.url === url ? previous.data : null,
+          data: previous.url === url && !previous.stopped ? previous.data : null,
           error: silent ? "Could not refresh. Showing the last loaded data." : "Unable to load this view. Try again.",
           stopped: false,
+          authStopped: false,
         }));
       } finally {
         inFlight = false;
@@ -127,17 +161,23 @@ export function usePolling<T>(
       if (document.visibilityState === "visible") void run(true);
     };
     const onVisibility = () => {
-      if (document.visibilityState === "visible") void run(true);
+      if (document.visibilityState === "visible") {
+        void run(true);
+      } else {
+        clearTimer();
+      }
     };
     const onOnline = () => {
-      void run(true);
+      if (document.visibilityState === "visible") void run(true);
     };
 
     window.addEventListener("focus", onFocus);
     window.addEventListener("online", onOnline);
     document.addEventListener("visibilitychange", onVisibility);
 
-    void run(false);
+    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
+      void run(false);
+    }
 
     return () => {
       cancelled = true;
@@ -157,7 +197,7 @@ export function usePolling<T>(
   const current =
     state.url === url
       ? state
-      : { url, data: null, error: null, stopped: false };
+      : { url, data: null, error: null, stopped: false, authStopped: false };
   const loading = Boolean(url) && enabled && current.data === null && current.error === null && !current.stopped;
 
   return {
@@ -165,6 +205,7 @@ export function usePolling<T>(
     error: current.error,
     loading,
     stopped: current.stopped,
+    authStopped: current.authStopped,
     refresh,
   };
 }

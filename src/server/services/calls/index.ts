@@ -145,6 +145,7 @@ export type CommentResponse = {
   body: string;
   renderedText: string;
   mentions: CommentMentionResponse[];
+  version: number;
   createdAt: string;
   updatedAt: string;
 };
@@ -1005,6 +1006,7 @@ function mapComment(
     id: string;
     callLogId: string;
     body: string;
+    version?: number;
     createdAt: Date;
     updatedAt: Date;
     author: { id: string; name: string };
@@ -1021,6 +1023,7 @@ function mapComment(
       userId: mention.user.id,
       name: mention.user.name,
     })),
+    version: Number(row.version ?? 0),
     createdAt: toIso(row.createdAt) as string,
     updatedAt: toIso(row.updatedAt) as string,
   };

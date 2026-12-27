@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiMutation, describeApiError } from "./api";
 import { OutcomeBadge, ReadStatus, TeamInputBadge } from "./CallNoteCard";
 import {
@@ -12,7 +12,7 @@ import {
   stageLabel,
 } from "./format";
 import { usePolling } from "./usePolling";
-import type { CallCommentList, CallMembers, CallNote } from "./types";
+import type { CallComment, CallCommentList, CallMembers, CallNote } from "./types";
 
 function Field({ label, value }: { label: string; value: string | null }) {
   if (!value) return null;
@@ -32,18 +32,59 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
   const [commentBusy, setCommentBusy] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [commentNotice, setCommentNotice] = useState<string | null>(null);
+  const [noteTrashed, setNoteTrashed] = useState(false);
+  const [noteTrashBusy, setNoteTrashBusy] = useState(false);
+  const [noteTrashError, setNoteTrashError] = useState<string | null>(null);
+  const [commentTrashBusyId, setCommentTrashBusyId] = useState<string | null>(null);
+  const [commentTrashError, setCommentTrashError] = useState<string | null>(null);
+  const autoMarkAttemptedRef = useRef(false);
+  const explicitUnreadRef = useRef(false);
 
   const notePoll = usePolling<{ note: CallNote }>(`/api/calls/${encodeURIComponent(noteId)}`, {
     intervalMs: 4000,
+    enabled: !noteTrashed,
   });
   const commentsPoll = usePolling<CallCommentList>(
     `/api/calls/${encodeURIComponent(noteId)}/comments?page=1&pageSize=50`,
-    { intervalMs: 4000 },
+    { intervalMs: 4000, enabled: !noteTrashed },
   );
   const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
 
   const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
   const note = notePoll.data?.note ?? null;
+
+  // A note becomes read only for the authenticated viewer once the visible
+  // detail view loads successfully. Lists and previews never call this. An
+  // explicit mark-unread suppresses auto-marking for this mount; a new mount
+  // (revisiting the detail page) marks read again.
+  useEffect(() => {
+    if (!note || note.isRead || noteTrashed) return;
+    if (autoMarkAttemptedRef.current || explicitUnreadRef.current) return;
+    let cancelled = false;
+    const attempt = () => {
+      if (cancelled || autoMarkAttemptedRef.current || explicitUnreadRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      autoMarkAttemptedRef.current = true;
+      void apiMutation(`/api/calls/${encodeURIComponent(noteId)}/read`, "POST", {})
+        .then(() => {
+          if (!cancelled) notePoll.refresh();
+        })
+        .catch((error) => {
+          if (!cancelled) setActionError(describeApiError(error));
+        });
+    };
+    attempt();
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      document.addEventListener("visibilitychange", attempt);
+      return () => {
+        cancelled = true;
+        document.removeEventListener("visibilitychange", attempt);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [note, noteId, notePoll.refresh, noteTrashed]);
 
   const toggleMention = (memberId: string, name: string) => {
     setSelectedMentions((current) => {
@@ -80,6 +121,10 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
 
   const setReadState = async (read: boolean) => {
     if (actionBusy) return;
+    if (!read) {
+      explicitUnreadRef.current = true;
+      autoMarkAttemptedRef.current = true;
+    }
     setActionBusy(true);
     setActionError(null);
     try {
@@ -90,9 +135,62 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
       );
       notePoll.refresh();
     } catch (error) {
+      if (!read) explicitUnreadRef.current = false;
       setActionError(describeApiError(error));
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const moveNoteToTrash = async () => {
+    if (!note || noteTrashBusy || noteTrashed) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm("Move this call note to Trash? It can be restored within 30 days.")
+    ) {
+      return;
+    }
+    setNoteTrashBusy(true);
+    setNoteTrashError(null);
+    try {
+      await apiMutation("/api/trash/soft-delete", "POST", {
+        entityType: "CallLog",
+        entityId: note.id,
+        expectedVersion: note.version,
+      });
+      setNoteTrashed(true);
+      setActionError(null);
+    } catch (error) {
+      setNoteTrashError(describeApiError(error));
+    } finally {
+      setNoteTrashBusy(false);
+    }
+  };
+
+  const moveCommentToTrash = async (comment: CallComment) => {
+    if (commentTrashBusyId) return;
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm("Move this comment to Trash? It can be restored within 30 days.")
+    ) {
+      return;
+    }
+    setCommentTrashBusyId(comment.id);
+    setCommentTrashError(null);
+    setCommentNotice(null);
+    try {
+      await apiMutation("/api/trash/soft-delete", "POST", {
+        entityType: "Comment",
+        entityId: comment.id,
+        expectedVersion: comment.version,
+      });
+      setCommentNotice("Comment moved to Trash.");
+      commentsPoll.refresh();
+      notePoll.refresh();
+    } catch (error) {
+      setCommentTrashError(describeApiError(error));
+    } finally {
+      setCommentTrashBusyId(null);
     }
   };
 
@@ -117,9 +215,29 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
       {notePoll.stopped ? (
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{notePoll.error ?? "Your session is no longer active."}</p>
-          <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
-            Go to sign in
+          {notePoll.authStopped ? (
+            <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+              Go to sign in
+            </Link>
+          ) : (
+            <Link href="/calls" className="mt-2 inline-block font-medium underline underline-offset-4">
+              Back to call notes
+            </Link>
+          )}
+        </div>
+      ) : null}
+
+      {noteTrashed ? (
+        <div role="status" className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-4 text-sm">
+          <p>Call note moved to Trash. It can be restored within 30 days.</p>
+          <Link href="/calls" className="mt-2 inline-block font-medium underline underline-offset-4">
+            Back to call notes
           </Link>
+        </div>
+      ) : null}
+      {noteTrashError ? (
+        <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
+          <p>{noteTrashError}</p>
         </div>
       ) : null}
 
@@ -131,7 +249,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
             Loading call note…
           </p>
         </div>
-      ) : notePoll.error && !note ? (
+      ) : notePoll.stopped ? null : notePoll.error && !note ? (
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{notePoll.error}</p>
           <button
@@ -185,7 +303,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
-                {note.isRead ? (
+                {!noteTrashed && note.isRead ? (
                   <button
                     type="button"
                     onClick={() => void setReadState(false)}
@@ -194,7 +312,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                   >
                     {actionBusy ? "Updating…" : "Mark unread"}
                   </button>
-                ) : (
+                ) : !noteTrashed ? (
                   <button
                     type="button"
                     onClick={() => void setReadState(true)}
@@ -203,7 +321,17 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                   >
                     {actionBusy ? "Updating…" : "Mark as read"}
                   </button>
-                )}
+                ) : null}
+                {!noteTrashed ? (
+                  <button
+                    type="button"
+                    onClick={() => void moveNoteToTrash()}
+                    disabled={noteTrashBusy}
+                    className="min-h-10 rounded-md border border-red-500/40 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
+                  >
+                    {noteTrashBusy ? "Moving to Trash…" : "Move to Trash"}
+                  </button>
+                ) : null}
               </div>
             </div>
             {actionError ? (
@@ -263,6 +391,17 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               </p>
             ) : null}
 
+            {commentTrashError ? (
+              <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+                <p>{commentTrashError}</p>
+              </div>
+            ) : null}
+            {commentNotice ? (
+              <p role="status" className="rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3 text-sm">
+                {commentNotice}
+              </p>
+            ) : null}
+
             {commentsPoll.loading ? (
               <div className="space-y-2" aria-busy="true">
                 <div className="h-16 animate-pulse rounded bg-muted/50" />
@@ -287,12 +426,24 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               <ul className="space-y-3" aria-label="Comment list">
                 {commentsPoll.data.items.map((comment) => (
                   <li key={comment.id} className="rounded-md border p-3">
-                    <p className="text-sm font-medium">
-                      {comment.author.name}{" "}
-                      <span className="font-normal text-muted-foreground">
-                        · {formatInTimeZone(comment.createdAt, timeZone)}
-                      </span>
-                    </p>
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <p className="text-sm font-medium">
+                        {comment.author.name}{" "}
+                        <span className="font-normal text-muted-foreground">
+                          · {formatInTimeZone(comment.createdAt, timeZone)}
+                        </span>
+                      </p>
+                      {!noteTrashed ? (
+                        <button
+                          type="button"
+                          onClick={() => void moveCommentToTrash(comment)}
+                          disabled={commentTrashBusyId === comment.id}
+                          className="min-h-9 rounded-md border border-red-500/40 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
+                        >
+                          {commentTrashBusyId === comment.id ? "Moving to Trash…" : "Move to Trash"}
+                        </button>
+                      ) : null}
+                    </div>
                     {/* Rendered as React text only; HTML is never interpreted. */}
                     <p className="mt-2 whitespace-pre-wrap break-words text-sm">{comment.body}</p>
                     {comment.mentions.length > 0 ? (
@@ -306,6 +457,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               </ul>
             ) : null}
 
+            {!noteTrashed ? (
             <form onSubmit={submitComment} className="space-y-3 border-t pt-4">
               <div className="space-y-1">
                 <label htmlFor="call-comment-body" className="block text-sm font-medium">
@@ -360,11 +512,6 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                   </button>
                 </div>
               ) : null}
-              {commentNotice ? (
-                <p role="status" className="text-sm">
-                  {commentNotice}
-                </p>
-              ) : null}
               <button
                 type="submit"
                 disabled={commentBusy || !commentBody.trim()}
@@ -373,6 +520,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                 {commentBusy ? "Posting…" : "Post comment"}
               </button>
             </form>
+            ) : null}
           </section>
           <p className="text-xs text-muted-foreground">
             Note and comments refresh automatically while this tab is visible. Outcome:{" "}

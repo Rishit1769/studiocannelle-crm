@@ -6,5 +6,7 @@ type RouteParams = Promise<{ id: string }>;
 
 export default async function CallNoteDetailPage({ params }: { params: RouteParams }) {
   const { id } = await params;
-  return <CallNoteDetailClient noteId={decodeURIComponent(id)} />;
+  return (
+    <CallNoteDetailClient key={decodeURIComponent(id)} noteId={decodeURIComponent(id)} />
+  );
 }

@@ -19,6 +19,7 @@ import type {
   CallDraftResponse,
   CallMembers,
   CallOutcome,
+  CallSettingsResponse,
   ClientSearchResponse,
   PublishCallResult,
 } from "./types";
@@ -81,6 +82,34 @@ function primaryContactId(context: CallContext | null): string {
   );
 }
 
+/**
+ * Stable fresh form values: current local wall-clock time for the call and the
+ * client's current next action when present. Using the server context time (or
+ * an explicit now) keeps the prefill from drifting between renders.
+ */
+function freshFormState(
+  context: CallContext | null,
+  timeZone: string,
+  now: Date = new Date(),
+): CallFormState {
+  if (!context) return { ...EMPTY_FORM };
+  return {
+    ...EMPTY_FORM,
+    contactId: primaryContactId(context),
+    calledAtLocal: currentLocalInput(timeZone, now),
+    nextAction: context.client.nextAction ?? "",
+    nextActionAtLocal: context.client.nextActionAt
+      ? utcIsoToZonedLocalInput(context.client.nextActionAt, timeZone)
+      : "",
+  };
+}
+
+type DraftSnapshot = {
+  clientId: string;
+  generation: number;
+  payload: Record<string, unknown>;
+};
+
 export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: string }) {
   const [clientId, setClientId] = useState(initialClientId);
   const [clientSearch, setClientSearch] = useState("");
@@ -108,9 +137,127 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
   const [published, setPublished] = useState(false);
   const skipAutosaveRef = useRef(false);
 
+  const clientIdRef = useRef(clientId);
+  const generationRef = useRef(0);
+  const saveTimerRef = useRef<number | null>(null);
+  const saveSnapshotRef = useRef<DraftSnapshot | null>(null);
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
+  const autosaveSuppressedRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    clientIdRef.current = clientId;
+  }, [clientId]);
+
   const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
   const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
   const membersReady = membersPoll.data !== null || membersPoll.error !== null || membersPoll.stopped;
+  const settingsPoll = usePolling<CallSettingsResponse>("/api/settings", {
+    intervalMs: 60000,
+    enabled: Boolean(clientId),
+  });
+
+  function clearSaveTimer() {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+  }
+
+  async function saveDraftSnapshot(snapshot: DraftSnapshot): Promise<boolean> {
+    const isCurrentAtStart = () =>
+      snapshot.generation === generationRef.current && snapshot.clientId === clientIdRef.current;
+    if (isCurrentAtStart()) {
+      setDraftStatus("saving");
+      setDraftError(null);
+    }
+    try {
+      const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
+        "/api/calls/drafts",
+        "PUT",
+        { clientId: snapshot.clientId, payload: snapshot.payload },
+      );
+      if (!mountedRef.current) return true;
+      if (isCurrentAtStart() && saveSnapshotRef.current === null) {
+        setDraftStatus("saved");
+        setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
+        setDraftError(null);
+      }
+      return true;
+    } catch (error) {
+      if (!mountedRef.current) return false;
+      if (isCurrentAtStart()) {
+        setDraftStatus("error");
+        setDraftError(describeApiError(error));
+      }
+      return false;
+    }
+  }
+
+  function startDraftSaveLoop(): Promise<void> {
+    if (saveInFlightRef.current) return saveInFlightRef.current;
+    const loopPromise = (async () => {
+      while (true) {
+        if (!mountedRef.current || autosaveSuppressedRef.current) break;
+        const snapshot = saveSnapshotRef.current;
+        if (!snapshot) break;
+        saveSnapshotRef.current = null;
+        const ok = await saveDraftSnapshot(snapshot);
+        if (!ok) break;
+      }
+    })();
+    saveInFlightRef.current = loopPromise;
+    void loopPromise.finally(() => {
+      if (saveInFlightRef.current === loopPromise) {
+        saveInFlightRef.current = null;
+        if (mountedRef.current && !autosaveSuppressedRef.current && saveSnapshotRef.current) {
+          void startDraftSaveLoop();
+        }
+      }
+    });
+    return loopPromise;
+  }
+
+  async function suspendAutosave() {
+    autosaveSuppressedRef.current = true;
+    clearSaveTimer();
+    saveSnapshotRef.current = null;
+    while (saveInFlightRef.current) {
+      try {
+        await saveInFlightRef.current;
+      } catch {
+        // Save errors are already surfaced through draft state.
+      }
+    }
+  }
+
+  function requeueCurrentDraft(delayMs: number) {
+    if (!clientIdRef.current || !hydrated || published || submitting) return;
+    saveSnapshotRef.current = {
+      clientId: clientIdRef.current,
+      generation: generationRef.current,
+      payload: buildDraftPayload(form, timeZone, form.contactId),
+    };
+    clearSaveTimer();
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void startDraftSaveLoop();
+    }, delayMs);
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      autosaveSuppressedRef.current = true;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      saveSnapshotRef.current = null;
+      generationRef.current += 1;
+    };
+  }, []);
 
   // Client search for quick-add when no client is selected.
   useEffect(() => {
@@ -153,13 +300,14 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
   useEffect(() => {
     if (!clientId || hydrated || !membersReady) return;
     let cancelled = false;
+    const generation = generationRef.current;
     const load = async () => {
       try {
         const [nextContext, draftResponse] = await Promise.all([
           apiGet<CallContext>(`/api/calls/context?clientId=${encodeURIComponent(clientId)}`),
           apiGet<CallDraftResponse>(`/api/calls/drafts?clientId=${encodeURIComponent(clientId)}`),
         ]);
-        if (cancelled) return;
+        if (cancelled || generation !== generationRef.current) return;
         setContext(nextContext);
         const draft = draftResponse.draft;
         if (draft && draft.payload) {
@@ -175,7 +323,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
             calledAtLocal:
               typeof payload.calledAt === "string" && payload.calledAt
                 ? utcIsoToZonedLocalInput(payload.calledAt, timeZone)
-                : "",
+                : currentLocalInput(timeZone, new Date(nextContext.serverNow)),
             outcome:
               typeof payload.outcome === "string" ? (payload.outcome as CallOutcome) : "",
             discussion: typeof payload.discussion === "string" ? payload.discussion : "",
@@ -198,12 +346,12 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
           setDraftSavedAt(draft.updatedAt);
         } else {
           skipAutosaveRef.current = true;
-          setForm({ ...EMPTY_FORM, contactId: primaryContactId(nextContext) });
+          setForm(freshFormState(nextContext, timeZone, new Date(nextContext.serverNow)));
         }
         setLoadError(null);
         setHydrated(true);
       } catch (error) {
-        if (cancelled) return;
+        if (cancelled || generation !== generationRef.current) return;
         setLoadError(describeApiError(error));
       }
     };
@@ -213,34 +361,50 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
     };
   }, [clientId, hydrated, membersReady, timeZone]);
 
-  // Debounced private draft autosave.
+  // Debounced private draft autosave, serialized so the newest edit wins.
   useEffect(() => {
     if (!clientId || !hydrated || published || submitting) return;
     if (skipAutosaveRef.current) {
       skipAutosaveRef.current = false;
       return;
     }
-    const timer = window.setTimeout(async () => {
-      setDraftStatus("saving");
-      setDraftError(null);
-      try {
-        const payload = buildDraftPayload(form, timeZone, form.contactId);
-        const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
-          "/api/calls/drafts",
-          "PUT",
-          { clientId, payload },
-        );
-        setDraftStatus("saved");
-        setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
-      } catch (error) {
-        setDraftStatus("error");
-        setDraftError(describeApiError(error));
-      }
+    if (autosaveSuppressedRef.current) return;
+    saveSnapshotRef.current = {
+      clientId,
+      generation: generationRef.current,
+      payload: buildDraftPayload(form, timeZone, form.contactId),
+    };
+    clearSaveTimer();
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void startDraftSaveLoop();
     }, 800);
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
   }, [clientId, form, hydrated, published, submitting, timeZone]);
 
   const changeClient = (nextClientId: string) => {
+    // Flush any pending edit for the previous client before switching, while
+    // ignoring its late state updates against the new client's generation.
+    if (
+      saveSnapshotRef.current &&
+      saveSnapshotRef.current.clientId === clientIdRef.current &&
+      !autosaveSuppressedRef.current
+    ) {
+      clearSaveTimer();
+      void startDraftSaveLoop();
+    } else {
+      clearSaveTimer();
+    }
+    clientIdRef.current = nextClientId;
+    generationRef.current += 1;
+    saveSnapshotRef.current = null;
+    autosaveSuppressedRef.current = false;
+    skipAutosaveRef.current = false;
     setClientId(nextClientId);
     setClientSearch("");
     setClientResults([]);
@@ -257,6 +421,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
     setSubmitting(false);
     setSubmitError(null);
     setStaleVersion(null);
+    setRefreshingContext(false);
     setResult(null);
     setPublished(false);
   };
@@ -267,9 +432,11 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
 
   const effectiveCalledAtLocal = form.calledAtLocal || currentLocalInput(timeZone);
   const effectiveCalledAtIso = zonedLocalInputToUtcIso(effectiveCalledAtLocal, timeZone);
+  const calledAtInvalid = Boolean(form.calledAtLocal) && effectiveCalledAtIso === null;
   const nextActionAtIso = form.nextActionAtLocal
     ? zonedLocalInputToUtcIso(form.nextActionAtLocal, timeZone)
     : null;
+  const nextActionAtInvalid = Boolean(form.nextActionAtLocal) && nextActionAtIso === null;
   const existingDecision = Boolean(context?.client.nextAction || context?.client.nextActionAt);
   const isLate =
     Boolean(context && existingDecision && effectiveCalledAtIso) &&
@@ -280,21 +447,14 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
 
   const retryDraftSave = async () => {
     if (!clientId) return;
-    setDraftStatus("saving");
-    setDraftError(null);
-    try {
-      const payload = buildDraftPayload(form, timeZone, form.contactId);
-      const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
-        "/api/calls/drafts",
-        "PUT",
-        { clientId, payload },
-      );
-      setDraftStatus("saved");
-      setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
-    } catch (error) {
-      setDraftStatus("error");
-      setDraftError(describeApiError(error));
-    }
+    autosaveSuppressedRef.current = false;
+    saveSnapshotRef.current = {
+      clientId,
+      generation: generationRef.current,
+      payload: buildDraftPayload(form, timeZone, form.contactId),
+    };
+    clearSaveTimer();
+    await startDraftSaveLoop();
   };
 
   const discardDraft = async () => {
@@ -302,35 +462,56 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
     if (typeof window !== "undefined" && !window.confirm("Discard the saved draft for this client?")) {
       return;
     }
+    const generation = generationRef.current;
+    await suspendAutosave();
     try {
       await apiMutation(`/api/calls/drafts`, "DELETE", { clientId });
+      if (generation !== generationRef.current || clientId !== clientIdRef.current) {
+        autosaveSuppressedRef.current = false;
+        return;
+      }
+      generationRef.current += 1;
+      saveSnapshotRef.current = null;
       skipAutosaveRef.current = true;
-      setForm({ ...EMPTY_FORM, contactId: primaryContactId(context) });
+      setForm(freshFormState(context, timeZone));
       setDraftRestoredNotice(null);
       setDraftStatus("idle");
       setDraftSavedAt(null);
       setDraftError(null);
       setOverrideConfirmed(false);
+      autosaveSuppressedRef.current = false;
     } catch (error) {
+      if (generation !== generationRef.current || clientId !== clientIdRef.current) {
+        autosaveSuppressedRef.current = false;
+        return;
+      }
       setDraftStatus("error");
       setDraftError(describeApiError(error));
+      autosaveSuppressedRef.current = false;
+      requeueCurrentDraft(800);
     }
   };
 
   const refreshContext = async () => {
     if (!clientId) return;
+    const generation = generationRef.current;
+    const targetClientId = clientId;
     setRefreshingContext(true);
     try {
       const next = await apiGet<CallContext>(
         `/api/calls/context?clientId=${encodeURIComponent(clientId)}`,
       );
+      if (generation !== generationRef.current || targetClientId !== clientIdRef.current) return;
       setContext(next);
       setStaleVersion(null);
       setSubmitError(null);
     } catch (error) {
+      if (generation !== generationRef.current || targetClientId !== clientIdRef.current) return;
       setSubmitError(describeApiError(error));
     } finally {
-      setRefreshingContext(false);
+      if (generation === generationRef.current && targetClientId === clientIdRef.current) {
+        setRefreshingContext(false);
+      }
     }
   };
 
@@ -346,7 +527,11 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
       return;
     }
     if (!effectiveCalledAtIso) {
-      setSubmitError("Enter a valid call date and time.");
+      setSubmitError(
+        form.calledAtLocal
+          ? `The call date and time does not exist in ${timeZone} (daylight saving transition). Choose another local time.`
+          : "Enter a valid call date and time.",
+      );
       return;
     }
     if (form.outcome !== "NO_ANSWER" && !form.discussion.trim()) {
@@ -360,16 +545,22 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
       return;
     }
     if (hasNextActionAt && !nextActionAtIso) {
-      setSubmitError("Enter a valid next action date and time.");
+      setSubmitError(
+        `The next action date and time does not exist in ${timeZone} (daylight saving transition). Choose another local time.`,
+      );
       return;
     }
     if (context.nextActionRequired && (!hasNextAction || !hasNextActionAt)) {
       setSubmitError("Next action and date are required for open leads.");
       return;
     }
+    const requestGeneration = generationRef.current;
+    const requestClientId = clientId;
     setSubmitting(true);
     setSubmitError(null);
     setStaleVersion(null);
+    let succeeded = false;
+    await suspendAutosave();
     try {
       const payload = {
         clientId,
@@ -388,25 +579,41 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
         confirmNextActionOverride: isLate && overrideConfirmed,
       };
       const response = await apiMutation<PublishCallResult>("/api/calls", "POST", payload);
+      if (requestGeneration !== generationRef.current || requestClientId !== clientIdRef.current) {
+        return;
+      }
+      succeeded = true;
+      saveSnapshotRef.current = null;
       setResult(response);
       setPublished(true);
       setDraftRestoredNotice(null);
       setDraftStatus("idle");
+      setDraftSavedAt(null);
+      setDraftError(null);
     } catch (error) {
+      if (requestGeneration !== generationRef.current || requestClientId !== clientIdRef.current) {
+        return;
+      }
       setSubmitError(describeApiError(error));
       if (error instanceof ApiError && error.code === "STALE_VERSION") {
         const payload = error.payload as { currentVersion?: unknown } | null;
         setStaleVersion(typeof payload?.currentVersion === "number" ? payload.currentVersion : -1);
       }
     } finally {
-      setSubmitting(false);
+      if (requestGeneration === generationRef.current && requestClientId === clientIdRef.current) {
+        setSubmitting(false);
+        if (!succeeded) {
+          autosaveSuppressedRef.current = false;
+          requeueCurrentDraft(800);
+        }
+      }
     }
   };
 
   const startAnotherCall = () => {
     if (!context) return;
     const nextVersion = result?.client.version ?? context.client.version;
-    setContext({
+    const nextContext: CallContext = {
       ...context,
       client: {
         ...context.client,
@@ -416,9 +623,14 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
         lastContactedAt: result?.client.lastContactedAt ?? context.client.lastContactedAt,
       },
       latestCalledAt: result?.status.latestCalledAt ?? context.latestCalledAt,
-    });
+    };
+    clearSaveTimer();
+    generationRef.current += 1;
+    saveSnapshotRef.current = null;
+    autosaveSuppressedRef.current = false;
+    setContext(nextContext);
     skipAutosaveRef.current = true;
-    setForm({ ...EMPTY_FORM, contactId: primaryContactId(context) });
+    setForm(freshFormState(nextContext, timeZone));
     setOverrideConfirmed(false);
     setResult(null);
     setPublished(false);
@@ -426,6 +638,8 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
     setStaleVersion(null);
     setDraftRestoredNotice(null);
     setDraftStatus("idle");
+    setDraftSavedAt(null);
+    setDraftError(null);
   };
 
   const showClientSearch = !clientId;
@@ -747,11 +961,19 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       value={effectiveCalledAtLocal}
                       onChange={(event) => updateForm("calledAtLocal", event.target.value)}
                       required
+                      aria-invalid={calledAtInvalid}
                       className="min-h-11 w-full rounded-md border bg-background px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
                     />
-                    <p className="text-xs text-muted-foreground">
-                      Stored as {effectiveCalledAtIso ?? "—"} (UTC)
-                    </p>
+                    {calledAtInvalid ? (
+                      <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                        This local time does not exist in {timeZone} (daylight saving transition).
+                        Choose another time.
+                      </p>
+                    ) : (
+                      <p className="text-xs text-muted-foreground">
+                        Stored as {effectiveCalledAtIso ?? "—"} (UTC)
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-1">
@@ -832,9 +1054,15 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       value={form.nextActionAtLocal}
                       onChange={(event) => updateForm("nextActionAtLocal", event.target.value)}
                       required={context.nextActionRequired}
+                      aria-invalid={nextActionAtInvalid}
                       className="min-h-11 w-full rounded-md border bg-background px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
                     />
-                    {nextActionAtIso ? (
+                    {nextActionAtInvalid ? (
+                      <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                        This local time does not exist in {timeZone} (daylight saving transition).
+                        Choose another time.
+                      </p>
+                    ) : nextActionAtIso ? (
                       <p className="text-xs text-muted-foreground">
                         Stored as {nextActionAtIso} (UTC)
                       </p>
@@ -932,6 +1160,51 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                         className="w-full rounded-md border bg-background px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
                       />
                     </div>
+                  </div>
+                </details>
+
+                <details className="rounded-md border p-3">
+                  <summary className="cursor-pointer text-sm font-medium">
+                    Intro-call script and discovery checklist
+                  </summary>
+                  <div className="mt-4 space-y-4 text-sm">
+                    {settingsPoll.loading ? (
+                      <p className="text-muted-foreground" role="status">
+                        Loading call playbook…
+                      </p>
+                    ) : settingsPoll.stopped ? (
+                      <p role="alert" className="text-red-600 dark:text-red-400">
+                        {settingsPoll.error ?? "Unable to load the call playbook."}
+                      </p>
+                    ) : settingsPoll.data ? (
+                      <>
+                        <div className="space-y-1">
+                          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                            Intro-call script
+                          </h3>
+                          <p className="whitespace-pre-wrap break-words">
+                            {settingsPoll.data.workspace.introCallScript ||
+                              "No intro-call script configured."}
+                          </p>
+                        </div>
+                        <div className="space-y-1">
+                          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                            Discovery checklist
+                          </h3>
+                          {settingsPoll.data.workspace.discoveryChecklist.length > 0 ? (
+                            <ul className="list-disc space-y-1 pl-5">
+                              {settingsPoll.data.workspace.discoveryChecklist.map((item, index) => (
+                                <li key={`${index}-${item}`}>{item}</li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="text-muted-foreground">No checklist items configured.</p>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-muted-foreground">No call playbook available.</p>
+                    )}
                   </div>
                 </details>
               </fieldset>

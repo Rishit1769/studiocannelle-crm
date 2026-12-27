@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createNodePrismaClient } from "../../../src/server/db/node-client";
 import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
 import { generateOpaqueToken, hashAuthToken } from "../../../src/server/auth/tokens";
@@ -94,19 +95,170 @@ async function main(): Promise<unknown> {
           : 0;
         return { count };
       }
+      case "create-client": {
+        const ownerId = requireString(payload, "ownerId");
+        const brandName =
+          typeof payload.brandName === "string" && payload.brandName.trim()
+            ? payload.brandName.trim()
+            : `Synthetic Calls Brand ${randomUUID().slice(0, 6)}`;
+        const contactName =
+          typeof payload.contactName === "string" && payload.contactName.trim()
+            ? payload.contactName.trim()
+            : "Synthetic Calls Contact";
+        const phone = "+91 90000 00000";
+        const clientCode = `E2E-${randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+        const stage = (typeof payload.stage === "string" ? payload.stage : "NEW") as
+          | "NEW"
+          | "CONTACTED"
+          | "INTERESTED"
+          | "DISCOVERY_SCHEDULED"
+          | "PROPOSAL_SENT"
+          | "NEGOTIATION"
+          | "WON"
+          | "LOST"
+          | "NURTURE";
+        const client = await prisma.client.create({
+          data: {
+            clientCode,
+            brandName,
+            normalizedBrandName: brandName.toLowerCase(),
+            ownerId,
+            createdById: ownerId,
+            updatedById: ownerId,
+            stage,
+          },
+        });
+        const contact = await prisma.contact.create({
+          data: {
+            clientId: client.id,
+            name: contactName,
+            phone,
+            normalizedPhone: "919000000000",
+          },
+        });
+        await prisma.client.update({
+          where: { id: client.id },
+          data: { primaryContactId: contact.id },
+        });
+        return {
+          clientId: client.id,
+          contactId: contact.id,
+          clientCode,
+          brandName,
+        };
+      }
       case "cleanup": {
         const userIds = Array.isArray(payload.userIds) ? (payload.userIds as string[]) : [];
         const emails = Array.isArray(payload.emails) ? (payload.emails as string[]) : [];
         const rateKeys = Array.isArray(payload.rateKeys) ? (payload.rateKeys as string[]) : [];
+        const clientIds = Array.isArray(payload.clientIds) ? (payload.clientIds as string[]) : [];
+        const explicitCallLogIds = Array.isArray(payload.callLogIds)
+          ? (payload.callLogIds as string[])
+          : [];
+
+        let callLogIds = [...explicitCallLogIds];
+        if (clientIds.length || userIds.length) {
+          const logs = await prisma.callLog.findMany({
+            where: {
+              OR: [
+                ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+                ...(userIds.length ? [{ authorId: { in: userIds } }] : []),
+              ],
+            },
+            select: { id: true },
+          });
+          callLogIds = [...new Set([...callLogIds, ...logs.map((log) => log.id)])];
+        }
+        let commentIds: string[] = [];
+        if (callLogIds.length || userIds.length) {
+          const comments = await prisma.comment.findMany({
+            where: {
+              OR: [
+                ...(callLogIds.length ? [{ callLogId: { in: callLogIds } }] : []),
+                ...(userIds.length ? [{ authorId: { in: userIds } }] : []),
+              ],
+            },
+            select: { id: true },
+          });
+          commentIds = comments.map((comment) => comment.id);
+        }
+
+        // FK-safe explicit cleanup order (children before parents).
+        if (commentIds.length || userIds.length) {
+          await prisma.mention.deleteMany({
+            where: {
+              OR: [
+                ...(commentIds.length ? [{ commentId: { in: commentIds } }] : []),
+                ...(userIds.length ? [{ userId: { in: userIds } }] : []),
+              ],
+            },
+          });
+        }
+        if (commentIds.length) {
+          await prisma.comment.deleteMany({ where: { id: { in: commentIds } } });
+        }
+        if (callLogIds.length || userIds.length) {
+          await prisma.noteRead.deleteMany({
+            where: {
+              OR: [
+                ...(callLogIds.length ? [{ callLogId: { in: callLogIds } }] : []),
+                ...(userIds.length ? [{ userId: { in: userIds } }] : []),
+              ],
+            },
+          });
+        }
+        if (clientIds.length || userIds.length) {
+          await prisma.callDraft.deleteMany({
+            where: {
+              OR: [
+                ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+                ...(userIds.length ? [{ authorId: { in: userIds } }] : []),
+              ],
+            },
+          });
+        }
+        if (callLogIds.length) {
+          await prisma.callLog.deleteMany({ where: { id: { in: callLogIds } } });
+        }
+        if (clientIds.length || userIds.length) {
+          await prisma.stageHistory.deleteMany({
+            where: {
+              OR: [
+                ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+                ...(userIds.length ? [{ changedById: { in: userIds } }] : []),
+              ],
+            },
+          });
+        }
+        if (clientIds.length) {
+          await prisma.clientService.deleteMany({ where: { clientId: { in: clientIds } } });
+          await prisma.attachment.deleteMany({ where: { clientId: { in: clientIds } } });
+          await prisma.client.updateMany({
+            where: { id: { in: clientIds } },
+            data: { primaryContactId: null },
+          });
+          await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+          await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
+        }
+
+        const entityIds = [
+          ...new Set([...userIds, ...emails, ...clientIds, ...callLogIds, ...commentIds]),
+        ];
+        if (userIds.length || entityIds.length) {
+          await prisma.activityLog.deleteMany({
+            where: {
+              OR: [
+                ...(userIds.length ? [{ actorId: { in: userIds } }] : []),
+                ...(entityIds.length ? [{ entityId: { in: entityIds } }] : []),
+              ],
+            },
+          });
+        }
         if (userIds.length) {
           await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
-          await prisma.activityLog.deleteMany({
-            where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: userIds } }] },
-          });
         }
         if (emails.length) {
           await prisma.verificationToken.deleteMany({ where: { identifier: { in: emails } } });
-          await prisma.activityLog.deleteMany({ where: { entityId: { in: emails } } });
         }
         if (rateKeys.length) {
           await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
