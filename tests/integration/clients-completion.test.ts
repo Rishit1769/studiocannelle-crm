@@ -661,6 +661,18 @@ describe("CSV export", () => {
     expect(wonCsv).toContain(`Export Won ${tag}`);
     expect(wonCsv).not.toContain(`Export Active ${tag}`);
 
+    const openOnly = await exportRoute(
+      jsonRequest(
+        `/api/clients/export?scope=filtered&view=open&search=${encodeURIComponent(tag)}`,
+        { cookie },
+      ),
+    );
+    expect(openOnly.status).toBe(200);
+    const openCsv = await openOnly.text();
+    expect(openCsv).toContain(`Export Active ${tag}`);
+    expect(openCsv).not.toContain(`Export Won ${tag}`);
+    expect(openCsv).not.toContain(`Export Deleted ${tag}`);
+
     const selected = await exportRoute(
       jsonRequest(
         `/api/clients/export?scope=selected&ids=${encodeURIComponent(`${active.client.id},${deleted.client.id}`)}`,
@@ -691,7 +703,7 @@ describe("CSV export", () => {
       where: { actorId: actor.id, action: "clients.exported", entityType: "Export" },
       orderBy: { createdAt: "asc" },
     });
-    expect(audits.length).toBe(4);
+    expect(audits.length).toBe(5);
     expect(audits[0]?.metadata).toMatchObject({ scope: "filtered", sort: "createdAt" });
     expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("Export Active");
     expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("export@example.test");

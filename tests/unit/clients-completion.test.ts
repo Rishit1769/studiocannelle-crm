@@ -7,6 +7,7 @@ import {
   importPreviewSchema,
   isHttpUrl,
   isValidIsoDateString,
+  listClientsQuerySchema,
   updateClientSchema,
   updateSavedViewSchema,
 } from "@/lib/validation/clients";
@@ -134,6 +135,21 @@ describe("saved view validation", () => {
     ).toBe(false);
     expect(updateSavedViewSchema.safeParse({}).success).toBe(false);
     expect(updateSavedViewSchema.safeParse({ columns: validView.columns }).success).toBe(true);
+  });
+});
+
+describe("open view filter validation", () => {
+  it("accepts view=open for list, export and saved view filters", () => {
+    expect(listClientsQuerySchema.parse({ view: "open" }).view).toBe("open");
+    expect(exportClientsQuerySchema.parse({ view: "open" }).view).toBe("open");
+    expect(
+      createSavedViewSchema.parse({
+        name: "Open leads",
+        filters: { view: "open" },
+        columns: [{ key: "brandName", visible: true }],
+        sort: { by: "nextActionAt", order: "asc" },
+      }).filters.view,
+    ).toBe("open");
   });
 });
 

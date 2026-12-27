@@ -1364,7 +1364,9 @@ export async function buildClientListWhere(
   if (query.ownerId) and.push({ ownerId: query.ownerId });
   if (query.priority) and.push({ priority: query.priority });
 
-  if (view === "today") {
+  if (view === "open") {
+    and.push({ stage: { notIn: ["WON", "LOST"] } });
+  } else if (view === "today") {
     and.push({
       stage: { notIn: ["WON", "LOST"] },
       nextActionAt: { gte: todayStart, lt: todayEnd },

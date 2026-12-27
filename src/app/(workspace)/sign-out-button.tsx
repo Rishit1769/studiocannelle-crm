@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { clearClientDrafts } from "@/components/clients/draft";
 
 export function SignOutButton() {
   const router = useRouter();
@@ -26,6 +27,7 @@ export function SignOutButton() {
         setPending(false);
         return;
       }
+      clearClientDrafts();
       router.push("/sign-in");
       router.refresh();
     } catch {

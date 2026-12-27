@@ -608,6 +608,19 @@ describe("stage transitions, stale edits, DNC and list views", () => {
     );
     expect(hot.items.map((item) => item.id)).toEqual([closedLost.client.id]);
 
+    const openOnly = await listClients(
+      prisma,
+      { userId: actor.id },
+      listClientsQuerySchema.parse({ ...baseQuery, view: "open", sort: "brandName", order: "asc" }),
+      { now: FIXED_NOW },
+    );
+    expect(openOnly.items.map((item) => item.id)).toEqual([
+      openOverdue.client.id,
+      openToday.client.id,
+      openTomorrow.client.id,
+    ]);
+    expect(openOnly.items.some((item) => item.id === closedLost.client.id)).toBe(false);
+
     const all = await listClients(
       prisma,
       { userId: actor.id },

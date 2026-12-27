@@ -1,0 +1,475 @@
+import { randomUUID } from "node:crypto";
+import { test, expect, type BrowserContext, type Page } from "@playwright/test";
+import { fixture } from "./helpers/db";
+import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+
+async function signIn(page: Page, origin: string, email: string, password: string) {
+  await page.goto(`${origin}/sign-in`);
+  await page.getByLabel("Email").fill(email);
+  await page.getByLabel("Password").fill(password);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page).not.toHaveURL(/\/sign-in$/);
+}
+
+test("client pages redirect unauthenticated visitors to sign-in", async ({ page }) => {
+  for (const path of ["/clients", "/clients/new", "/clients/import", "/clients/synthetic-id"]) {
+    await page.goto(path);
+    await expect(page).toHaveURL(/\/sign-in$/);
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+  }
+});
+
+test("client API endpoints deny unauthenticated access without leaking data", async ({ request }) => {
+  for (const path of [
+    "/api/clients",
+    "/api/clients?view=open",
+    "/api/clients/saved-views",
+    "/api/clients/export?scope=workspace",
+    "/api/clients/members",
+    "/api/clients/services",
+  ]) {
+    const response = await request.get(path);
+    expect(response.status()).toBe(401);
+    expect(response.headers()["cache-control"]).toContain("no-store");
+  }
+
+  const mutation = await request.post("/api/clients", {
+    headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3100" },
+    data: {},
+  });
+  expect(mutation.status()).toBe(401);
+  expect(mutation.headers()["cache-control"]).toContain("no-store");
+});
+
+test("mobile lead add under 60s, list/detail verification, second admin edit and Trash cleanup", async ({
+  browser,
+  baseURL,
+}) => {
+  const origin = baseURL ?? "http://127.0.0.1:3100";
+  const tag = randomUUID().slice(0, 8);
+  const userA = {
+    email: `e2e-clients-a-${tag}@example.test`,
+    ip: `e2e-clients-a-ip-${tag}`,
+    name: `Synthetic Clients Owner A ${tag}`,
+  };
+  const userB = {
+    email: `e2e-clients-b-${tag}@example.test`,
+    ip: `e2e-clients-b-ip-${tag}`,
+    name: `Synthetic Clients Admin B ${tag}`,
+  };
+  const password = "E2E-Clients-Password-42!";
+  const rateKeys = [
+    await hashRateLimitKey("sign-in-email", userA.email),
+    await hashRateLimitKey("sign-in-ip", userA.ip),
+    await hashRateLimitKey("sign-in-email", userB.email),
+    await hashRateLimitKey("sign-in-ip", userB.ip),
+  ];
+  const createdA = fixture<{ id: string }>("create-user", {
+    email: userA.email,
+    name: userA.name,
+    state: "ACTIVE",
+    password,
+  });
+  const createdB = fixture<{ id: string }>("create-user", {
+    email: userB.email,
+    name: userB.name,
+    state: "ACTIVE",
+    password,
+  });
+
+  const brandName = `Synthetic UI Lead ${tag}`;
+  const contactName = `Synthetic UI Contact ${tag}`;
+  const contactEmail = `ui-contact-${tag}@example.test`;
+  const nextAction = `Send UI proposal ${tag}`;
+  const updatedAction = `Updated by admin B ${tag}`;
+  const futureLocal = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 16);
+
+  let clientId: string | null = null;
+  let contextA: BrowserContext | null = null;
+  let contextB: BrowserContext | null = null;
+
+  try {
+    contextA = await browser.newContext({
+      baseURL: origin,
+      viewport: { width: 390, height: 844 },
+    });
+    contextB = await browser.newContext({
+      baseURL: origin,
+      viewport: { width: 1280, height: 900 },
+    });
+    await contextA.setExtraHTTPHeaders({ "x-forwarded-for": userA.ip });
+    await contextB.setExtraHTTPHeaders({ "x-forwarded-for": userB.ip });
+
+    const pageA = await contextA.newPage();
+    await signIn(pageA, origin, userA.email, password);
+
+    await pageA.goto(`${origin}/clients`);
+    await expect(pageA.getByRole("heading", { name: "Clients", level: 1 })).toBeVisible();
+    await expect(pageA.getByRole("link", { name: "New lead" })).toBeVisible();
+
+    await pageA.goto(`${origin}/clients/new`);
+    await expect(pageA.getByRole("heading", { name: "New lead", level: 1 })).toBeVisible();
+    await expect(pageA.getByLabel("Brand name")).toBeVisible();
+    const formReadyAt = Date.now();
+
+    await pageA.getByLabel("Brand name").fill(brandName);
+    await pageA.getByLabel("Contact name").fill(contactName);
+    await pageA.getByLabel("Contact phone").fill("+91 90000 12345");
+    await pageA.getByLabel("Contact email").fill(contactEmail);
+    await pageA.getByLabel("All of the above").check();
+    await pageA.getByLabel("Owner", { exact: true }).selectOption(createdA.id);
+    await pageA.getByLabel("Priority", { exact: true }).selectOption("HOT");
+    await pageA.getByLabel("Next action", { exact: true }).fill(nextAction);
+    await pageA.getByLabel(/Next action date/).fill(futureLocal);
+    await pageA.getByRole("button", { name: "Save lead" }).click();
+
+    await expect
+      .poll(() => new URL(pageA.url()).pathname, { timeout: 20000 })
+      .not.toBe("/clients/new");
+    clientId = new URL(pageA.url()).pathname.split("/").pop() ?? null;
+    expect(clientId).toBeTruthy();
+    const elapsedMs = Date.now() - formReadyAt;
+    expect(elapsedMs).toBeLessThan(60000);
+
+    await expect(pageA.getByRole("heading", { name: brandName, level: 1 })).toBeVisible();
+    await expect(pageA.getByText(contactName).first()).toBeVisible();
+    await expect(pageA.getByText("Brand Identity").first()).toBeVisible();
+    await expect(pageA.getByRole("link", { name: "Log call" })).toBeVisible();
+    const storedDraftKeys = await pageA.evaluate(() =>
+      Object.keys(window.sessionStorage).filter((key) => key.startsWith("sc:clients:")),
+    );
+    expect(storedDraftKeys).toEqual([]);
+
+    // List verification: search, open view from Home query state, and mobile card.
+    await pageA.goto(`${origin}/clients?view=open&search=${encodeURIComponent(brandName)}`);
+    await expect(pageA.getByRole("heading", { name: "Clients", level: 1 })).toBeVisible();
+    await expect(pageA.getByRole("link", { name: brandName })).toBeVisible({ timeout: 15000 });
+    await expect(pageA).toHaveURL(/view=open/);
+
+    // Second admin edits the client detail and a contact on desktop.
+    const pageB = await contextB.newPage();
+    await signIn(pageB, origin, userB.email, password);
+    await pageB.goto(`${origin}/clients/${encodeURIComponent(clientId ?? "")}`);
+    await expect(pageB.getByRole("heading", { name: brandName, level: 1 })).toBeVisible();
+    await pageB.getByLabel("Next action", { exact: true }).fill(updatedAction);
+    await pageB.getByLabel("Priority", { exact: true }).selectOption("WARM");
+    await pageB.getByRole("button", { name: "Save changes" }).click();
+    await expect(pageB.getByText("Client details saved.")).toBeVisible({ timeout: 15000 });
+    await expect(pageB.getByText(updatedAction).first()).toBeVisible();
+
+    await pageB.getByRole("button", { name: "Edit contact" }).first().click();
+    await pageB.locator('input[id^="contact-edit-"][id$="-title"]').fill("Creative Director");
+    await pageB.getByRole("button", { name: "Save contact" }).click();
+    await expect(pageB.getByText("Contact updated.")).toBeVisible({ timeout: 15000 });
+    await expect(pageB.getByText("Creative Director")).toBeVisible();
+
+    // First admin reloads and sees the edits.
+    await pageA.goto(`${origin}/clients/${encodeURIComponent(clientId ?? "")}`);
+    await expect(pageA.getByRole("heading", { name: brandName, level: 1 })).toBeVisible();
+    await expect(pageA.getByText(updatedAction).first()).toBeVisible();
+    await expect(pageA.getByText("Creative Director")).toBeVisible();
+
+    // Move to Trash with confirmation and verify restore link.
+    await pageB.getByRole("button", { name: "Move to Trash" }).click();
+    await pageB.getByRole("button", { name: "Confirm move to Trash" }).click();
+    await expect(pageB.getByRole("heading", { name: "Client moved to Trash" })).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(pageB.getByRole("link", { name: "Open Trash to restore" })).toHaveAttribute(
+      "href",
+      "/trash",
+    );
+  } finally {
+    if (contextA) await contextA.close();
+    if (contextB) await contextB.close();
+    const cleanup = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
+      userIds: [createdA.id, createdB.id],
+      emails: [userA.email, userB.email],
+      rateKeys,
+      ...(clientId ? { clientIds: [clientId] } : {}),
+    });
+    expect(cleanup.ok).toBe(true);
+    expect(cleanup.remainingRateKeys).toBe(0);
+  }
+});
+
+test("desktop quick edit, saved views CRUD and do-not-contact guard", async ({
+  browser,
+  baseURL,
+}) => {
+  const origin = baseURL ?? "http://127.0.0.1:3100";
+  const tag = randomUUID().slice(0, 8);
+  const email = `e2e-clients-edit-${tag}@example.test`;
+  const ip = `e2e-clients-edit-ip-${tag}`;
+  const password = "E2E-Clients-Password-42!";
+  const rateKeys = [
+    await hashRateLimitKey("sign-in-email", email),
+    await hashRateLimitKey("sign-in-ip", ip),
+  ];
+  const created = fixture<{ id: string }>("create-user", {
+    email,
+    name: `Synthetic Clients Editor ${tag}`,
+    state: "ACTIVE",
+    password,
+  });
+  const brandName = `Synthetic Edit Brand ${tag}`;
+  const clientFixture = fixture<{ clientId: string; contactId: string; clientCode: string }>(
+    "create-client",
+    {
+      ownerId: created.id,
+      brandName,
+      contactName: "Synthetic Edit Contact",
+    },
+  );
+  const { clientId } = clientFixture;
+  const viewName = `Hot view ${tag}`;
+  const renamedView = `Hot view renamed ${tag}`;
+  const futureLocal = new Date(Date.now() + 4 * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 16);
+
+  let context: BrowserContext | null = null;
+  try {
+    context = await browser.newContext({
+      baseURL: origin,
+      viewport: { width: 1280, height: 900 },
+    });
+    await context.setExtraHTTPHeaders({ "x-forwarded-for": ip });
+    const page = await context.newPage();
+    await signIn(page, origin, email, password);
+
+    await page.goto(`${origin}/clients?search=${encodeURIComponent(brandName)}`);
+    await expect(page.getByRole("link", { name: brandName }).first()).toBeVisible({
+      timeout: 15000,
+    });
+
+    // Inline quick edit updates stage-adjacent fields with expectedVersion.
+    await page.getByRole("button", { name: "Quick edit" }).first().click();
+    const editor = page.getByRole("form", { name: `Quick edit ${brandName}` });
+    await expect(editor).toBeVisible();
+    await editor.getByLabel("Priority").selectOption("HOT");
+    await editor.getByLabel("Next action", { exact: true }).fill(`Inline follow-up ${tag}`);
+    await editor.getByLabel(/Next action date/).fill(futureLocal);
+    await editor.getByRole("button", { name: "Save quick edit" }).click();
+    await expect(page.getByText(new RegExp(`${brandName} updated\\.`))).toBeVisible({
+      timeout: 15000,
+    });
+
+    // Saved view create, restore, optimistic update and delete.
+    await page
+      .getByRole("group", { name: "Default views" })
+      .getByRole("button", { name: "Hot leads" })
+      .click();
+    await page.getByLabel("Saved view name").fill(viewName);
+    await page.getByRole("button", { name: "Save as new view" }).click();
+    await expect(page.getByText(new RegExp(`Saved view "${viewName}" created\\.`))).toBeVisible();
+    await expect(page.getByRole("button", { name: viewName, exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page).toHaveURL(/view=hot/);
+
+    await page.getByLabel("Saved view name").fill(renamedView);
+    await page.getByRole("button", { name: "Update view" }).click();
+    await expect(
+      page.getByText(new RegExp(`Saved view "${renamedView}" updated\\.`)),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: renamedView, exact: true })).toBeVisible();
+
+    await page
+      .getByRole("group", { name: "Default views" })
+      .getByRole("button", { name: "All", exact: true })
+      .click();
+    await page.getByRole("button", { name: renamedView, exact: true }).click();
+    await expect(page.getByRole("button", { name: renamedView, exact: true })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await page.getByRole("button", { name: `Delete ${renamedView}`, exact: true }).click();
+    await page.getByRole("button", { name: "Confirm delete" }).click();
+    await expect(page.getByText("Saved view deleted.")).toBeVisible();
+    await expect(page.getByRole("button", { name: renamedView, exact: true })).toHaveCount(0);
+
+    // Do-not-contact requires reason + confirmation and blocks call initiation.
+    await page.goto(`${origin}/clients/${encodeURIComponent(clientId)}`);
+    await expect(page.getByRole("heading", { name: brandName, level: 1 })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Log call" })).toBeVisible();
+    await page.getByLabel(/Do not contact \(blocks call initiation/).check();
+    await page.getByLabel("Reason (required for any change)").fill("Requested no calls");
+    await page.getByLabel(/I confirm this do-not-contact change/).check();
+    await page.getByRole("button", { name: "Save do-not-contact change" }).click();
+    await expect(page.getByText("Do-not-contact updated and recorded.")).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(page.getByText("Calls blocked — do not contact")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Log call" })).toHaveCount(0);
+  } finally {
+    if (context) {
+      try {
+        const response = await context.request.get(`${origin}/api/clients/saved-views`);
+        if (response.ok()) {
+          const data = (await response.json()) as { views?: Array<{ id: string; name: string }> };
+          for (const view of data.views ?? []) {
+            if (view.name === viewName || view.name === renamedView) {
+              await context.request.delete(
+                `${origin}/api/clients/saved-views/${encodeURIComponent(view.id)}`,
+                {
+                  headers: { Origin: origin, "Content-Type": "application/json" },
+                  data: {},
+                },
+              );
+            }
+          }
+        }
+      } catch {
+        // Best-effort saved view cleanup; the fixture cleanup below still reports its own result.
+      }
+      await context.close();
+    }
+    const cleanup = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
+      userIds: [created.id],
+      emails: [email],
+      rateKeys,
+      clientIds: [clientId],
+    });
+    expect(cleanup.ok).toBe(true);
+    expect(cleanup.remainingRateKeys).toBe(0);
+  }
+});
+
+test("import CSV UI supports editable mapping, preview confirmation and commit result", async ({
+  browser,
+  baseURL,
+}) => {
+  const origin = baseURL ?? "http://127.0.0.1:3100";
+  const tag = randomUUID().slice(0, 8);
+  const email = `e2e-clients-import-${tag}@example.test`;
+  const ip = `e2e-clients-import-ip-${tag}`;
+  const password = "E2E-Clients-Password-42!";
+  const rateKeys = [
+    await hashRateLimitKey("sign-in-email", email),
+    await hashRateLimitKey("sign-in-ip", ip),
+  ];
+  const created = fixture<{ id: string }>("create-user", {
+    email,
+    name: `Synthetic Clients Import ${tag}`,
+    state: "ACTIVE",
+    password,
+  });
+  const brandName = `Synthetic Import Brand ${tag}`;
+  let context: BrowserContext | null = null;
+  try {
+    context = await browser.newContext({
+      baseURL: origin,
+      viewport: { width: 390, height: 844 },
+    });
+    await context.setExtraHTTPHeaders({ "x-forwarded-for": ip });
+    const page = await context.newPage();
+    await signIn(page, origin, email, password);
+
+    await page.route("**/api/clients/import/preview", async (route) => {
+      const body = route.request().postDataJSON() as {
+        csv?: string;
+        mapping?: Record<string, string | null>;
+      };
+      const mapped = body.mapping;
+      const mapping = mapped
+        ? {
+            Company: "brandName",
+            Contact: "contactName",
+            Phone: "contactPhone",
+            Owner: "ownerEmail",
+          }
+        : { Phone: "contactPhone", Owner: "ownerEmail" };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          batchId: `batch-mock-${tag}`,
+          sourceName: null,
+          headers: ["Company", "Contact", "Phone", "Owner"],
+          mapping,
+          rowCount: 1,
+          skippedBlankRows: 0,
+          validRowCount: mapped ? 1 : 0,
+          errorRowCount: mapped ? 0 : 1,
+          duplicateRowCount: 0,
+          rows: [
+            {
+              rowNumber: 2,
+              values: {
+                brandName,
+                contactName: "Imported Contact",
+                contactPhone: "+91 90000 55555",
+                ownerEmail: email,
+              },
+              errors: mapped
+                ? []
+                : [
+                    {
+                      rowNumber: 2,
+                      field: "brandName",
+                      code: "BRAND_NAME_REQUIRED",
+                      message: "Brand name is required.",
+                    },
+                  ],
+              duplicateWarnings: [],
+              valid: Boolean(mapped),
+            },
+          ],
+        }),
+      });
+    });
+    await page.route("**/api/clients/import/commit", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          batchId: `batch-mock-${tag}`,
+          state: "COMPLETED",
+          totalRows: 1,
+          processedRows: 1,
+          failedRows: 0,
+          importedClientIds: ["synthetic-imported-client"],
+          errors: [],
+          duplicateWarnings: [],
+          retried: false,
+        }),
+      });
+    });
+
+    await page.goto(`${origin}/clients/import`);
+    await expect(
+      page.getByRole("heading", { name: "Import clients CSV", level: 1 }),
+    ).toBeVisible();
+    const csv = `Company,Contact,Phone,Owner\n${brandName},Imported Contact,+91 90000 55555,${email}`;
+    await page.getByLabel("CSV content").fill(csv);
+    await page.getByRole("button", { name: "Preview CSV" }).click();
+    await expect(page.getByRole("heading", { name: "2. Column mapping" })).toBeVisible();
+    await page.getByLabel("Company").selectOption("brandName");
+    await page.getByLabel("Contact", { exact: true }).selectOption("contactName");
+    await expect(
+      page.getByText("Mapping changed. Apply the mapping to refresh the preview before committing."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Apply mapping & re-preview" }).click();
+    await expect(page.getByText(/1 valid · 0 with errors/)).toBeVisible();
+    await page.getByLabel(/I have reviewed the preview/).check();
+    await page.getByRole("button", { name: "Commit import" }).click();
+    await expect(page.getByText(/Import completed: 1 of 1 rows imported/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "Imported client 1" })).toHaveAttribute(
+      "href",
+      "/clients/synthetic-imported-client",
+    );
+  } finally {
+    if (context) await context.close();
+    const cleanup = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
+      userIds: [created.id],
+      emails: [email],
+      rateKeys,
+    });
+    expect(cleanup.ok).toBe(true);
+    expect(cleanup.remainingRateKeys).toBe(0);
+  }
+});
