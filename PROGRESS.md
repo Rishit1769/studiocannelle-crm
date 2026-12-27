@@ -3,6 +3,7 @@
 | Phase | Status | Briefs | Worker sessions | Verified by orchestrator |
 |---|---|---|---|---|
 | 0 | Closed by owner amendment; Phase 1 started | docs/phases/phase-0-proposal.md | None | Repository/hash inspected, official documentation reviewed; no application or deployment tests run |
+| 1 | In progress — runtime foundation verified | docs/review/briefs/foundation.md, foundation-correction.md | local-9c5e982f346b1405b0d8f1a59abfb2a7c2208059ff0b5b30858e0f7634ba2eb8 | 3d2c804; independent frozen install, schema, lint, typecheck, 11 unit, 5 MySQL integration, 2 Chromium E2E, Next and OpenNext build passed |
 
 ## Decision log
 
