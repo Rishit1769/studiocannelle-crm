@@ -10,6 +10,7 @@ import {
   getCallDraft,
   getCallNote,
   listCallComments,
+  listCallMembers,
   listCallNotes,
   markCallNoteRead,
   markCallNoteUnread,
@@ -794,5 +795,166 @@ describe("call notes integration", () => {
       }
     }
     expect(await prisma.callLog.count({ where: { clientId: client.id } })).toBe(0);
+  });
+
+  it("supports global shared note listing, client relation rows and global/per-client unread counts", async () => {
+    const author = await createSyntheticUser({ label: "global-a", name: "Global Author" });
+    const reader = await createSyntheticUser({ label: "global-b", name: "Global Reader" });
+    const clientOne = await createSyntheticClient(author.id);
+    const clientTwo = await createSyntheticClient(author.id);
+    const contactOne = await createSyntheticContact(clientOne.id);
+    const contactTwo = await createSyntheticContact(clientTwo.id);
+
+    const noteOne = await publishCallNote(
+      prisma,
+      { userId: author.id },
+      validPublishInput(clientOne.id, contactOne.id, 0, {
+        calledAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+    );
+    callLogIds.add(noteOne.note.id);
+    const noteTwo = await publishCallNote(
+      prisma,
+      { userId: author.id },
+      validPublishInput(clientTwo.id, contactTwo.id, 0, {
+        calledAt: new Date(Date.now() + 120_000).toISOString(),
+      }),
+    );
+    callLogIds.add(noteTwo.note.id);
+
+    // Global list includes both clients with embedded client relation and global unread count.
+    const globalList = await listCallNotes(prisma, { userId: reader.id }, { page: 1, pageSize: 20 });
+    expect(globalList.total).toBe(2);
+    expect(globalList.unreadCount).toBe(2);
+    expect(globalList.items.map((item) => item.id)).toEqual([noteTwo.note.id, noteOne.note.id]);
+    expect(globalList.items[0]?.client).toMatchObject({
+      id: clientTwo.id,
+      brandName: clientTwo.brandName,
+      clientCode: clientTwo.clientCode,
+      doNotContact: false,
+    });
+    expect(globalList.items[0]?.isRead).toBe(false);
+
+    // Author sees their own notes as read globally.
+    const authorGlobal = await listCallNotes(prisma, { userId: author.id }, { page: 1, pageSize: 20 });
+    expect(authorGlobal.unreadCount).toBe(0);
+    expect(authorGlobal.items.every((item) => item.isRead)).toBe(true);
+
+    // Scoped list only counts that client's unread notes.
+    const scopedOne = await listCallNotes(
+      prisma,
+      { userId: reader.id },
+      { clientId: clientOne.id, page: 1, pageSize: 20 },
+    );
+    expect(scopedOne.total).toBe(1);
+    expect(scopedOne.unreadCount).toBe(1);
+    expect(scopedOne.items[0]?.client.id).toBe(clientOne.id);
+
+    // Unseen global view filters to unread notes only.
+    await markCallNoteRead(prisma, { userId: reader.id }, noteTwo.note.id);
+    const unseenGlobal = await listCallNotes(
+      prisma,
+      { userId: reader.id },
+      { unseen: true, page: 1, pageSize: 20 },
+    );
+    expect(unseenGlobal.total).toBe(1);
+    expect(unseenGlobal.items[0]?.id).toBe(noteOne.note.id);
+    expect(unseenGlobal.unreadCount).toBe(1);
+
+    // Soft-deleted client notes are excluded from global listings and counts.
+    await prisma.client.update({
+      where: { id: clientOne.id },
+      data: { deletedAt: new Date(), deletedById: author.id },
+    });
+    const afterDelete = await listCallNotes(prisma, { userId: reader.id }, { page: 1, pageSize: 20 });
+    expect(afterDelete.total).toBe(1);
+    expect(afterDelete.unreadCount).toBe(0);
+    expect(afterDelete.items.every((item) => item.client.id !== clientOne.id)).toBe(true);
+    // Explicitly scoped list on a deleted client stays hidden.
+    await expectCallError(
+      listCallNotes(prisma, { userId: reader.id }, { clientId: clientOne.id, page: 1, pageSize: 20 }),
+      404,
+      "NOT_FOUND",
+    );
+  });
+
+  it("makes concurrent mark-read idempotent with one row and the first readAt preserved", async () => {
+    const author = await createSyntheticUser({ label: "concurrent-a" });
+    const reader = await createSyntheticUser({ label: "concurrent-b" });
+    const client = await createSyntheticClient(author.id);
+    const contact = await createSyntheticContact(client.id);
+    const published = await publishCallNote(
+      prisma,
+      { userId: author.id },
+      validPublishInput(client.id, contact.id, 0),
+    );
+    const noteId = published.note.id;
+    callLogIds.add(noteId);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        markCallNoteRead(prisma, { userId: reader.id }, noteId, { now: new Date() }),
+      ),
+    );
+    expect(results.every((result) => result.isRead)).toBe(true);
+    const rows = await prisma.noteRead.findMany({ where: { callLogId: noteId, userId: reader.id } });
+    expect(rows).toHaveLength(1);
+    const firstReadAt = rows[0]!.readAt.toISOString();
+    expect(results.every((result) => result.readAt === firstReadAt)).toBe(true);
+
+    // A later explicit mark preserves the original first read timestamp.
+    const later = await markCallNoteRead(prisma, { userId: reader.id }, noteId, {
+      now: new Date(Date.now() + 60_000),
+    });
+    expect(later.readAt).toBe(firstReadAt);
+    expect(
+      await prisma.noteRead.count({ where: { callLogId: noteId, userId: reader.id } }),
+    ).toBe(1);
+  });
+
+  it("round-trips draft date strings through MySQL JSON storage", async () => {
+    const author = await createSyntheticUser({ label: "draft-date" });
+    const client = await createSyntheticClient(author.id);
+    const saved = await upsertCallDraft(
+      prisma,
+      { userId: author.id },
+      {
+        clientId: client.id,
+        payload: {
+          outcome: "CALL_BACK",
+          calledAt: "2026-12-27T15:30:00+05:30",
+          nextActionAt: "2026-12-28T09:15:00.000Z",
+          discussion: "date roundtrip",
+        },
+      },
+    );
+    expect(saved.draft?.payload).toMatchObject({
+      outcome: "CALL_BACK",
+      calledAt: "2026-12-27T10:00:00.000Z",
+      nextActionAt: "2026-12-28T09:15:00.000Z",
+      discussion: "date roundtrip",
+    });
+    const fetched = await getCallDraft(prisma, { userId: author.id }, client.id);
+    const payload = fetched.draft?.payload as Record<string, unknown>;
+    expect(typeof payload.calledAt).toBe("string");
+    expect(typeof payload.nextActionAt).toBe("string");
+    expect(payload.calledAt).toBe("2026-12-27T10:00:00.000Z");
+    expect(payload.nextActionAt).toBe("2026-12-28T09:15:00.000Z");
+    const raw = await prisma.callDraft.findFirstOrThrow({ where: { clientId: client.id } });
+    expect(raw.payload).toMatchObject({
+      calledAt: "2026-12-27T10:00:00.000Z",
+      nextActionAt: "2026-12-28T09:15:00.000Z",
+    });
+  });
+
+  it("lists active admin members and resolves the viewer timezone for UI prefill and mentions", async () => {
+    const active = await createSyntheticUser({ label: "member-active", name: "Active Member" });
+    const inactive = await createSyntheticUser({ label: "member-inactive", name: "Inactive Member", state: "INACTIVE" });
+    await prisma.user.update({ where: { id: active.id }, data: { timezone: "America/New_York" } });
+    const result = await listCallMembers(prisma, { userId: active.id });
+    expect(result.viewer).toEqual({ id: active.id, name: "Active Member", timezone: "America/New_York" });
+    expect(result.members.some((member) => member.id === active.id)).toBe(true);
+    expect(result.members.some((member) => member.id === inactive.id)).toBe(false);
+    expect(result.members.every((member) => typeof member.name === "string")).toBe(true);
   });
 });

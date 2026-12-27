@@ -6,6 +6,7 @@ import {
   discardCallDraftSchema,
   listCallNotesQuerySchema,
   listCommentsQuerySchema,
+  parseIsoDateTime,
   publishCallNoteSchema,
   renderCommentText,
   upsertCallDraftSchema,
@@ -97,16 +98,36 @@ describe("call note validation schemas", () => {
     ).toBe(false);
   });
 
+  it("rejects impossible calendar dates and times", () => {
+    expect(parseIsoDateTime("2026-02-30T10:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-02-29T10:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2028-02-29T10:00:00.000Z")).not.toBeNull();
+    expect(parseIsoDateTime("2026-04-31T10:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-13-01T10:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-00-10T10:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-12-27T24:00:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-12-27T10:60:00.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-12-27T10:00:60.000Z")).toBeNull();
+    expect(parseIsoDateTime("2026-12-27T10:00:00+25:00")).toBeNull();
+    expect(parseIsoDateTime("2026-12-27T10:00:00+05:60")).toBeNull();
+    expect(publishCallNoteSchema.safeParse(publishPayload({ calledAt: "2026-02-30T10:00:00.000Z" })).success).toBe(false);
+    expect(callDraftPayloadSchema.safeParse({ calledAt: "2026-02-30T10:00:00.000Z" }).success).toBe(false);
+  });
+
   it("validates partial private draft payloads", () => {
     expect(callDraftPayloadSchema.parse({}).calledAt).toBeUndefined();
     const parsed = callDraftPayloadSchema.parse({
       outcome: "CALL_BACK",
-      calledAt: CALLED_AT,
+      calledAt: "2026-12-27T15:30:00+05:30",
       nextActionAt: NEXT_AT,
       discussion: "partial",
     });
     expect(parsed.outcome).toBe("CALL_BACK");
-    expect(parsed.calledAt?.toISOString()).toBe(CALLED_AT);
+    // Draft dates persist as normalized UTC ISO strings for JSON round-trip.
+    expect(typeof parsed.calledAt).toBe("string");
+    expect(parsed.calledAt).toBe(CALLED_AT);
+    expect(typeof parsed.nextActionAt).toBe("string");
+    expect(parsed.nextActionAt).toBe(NEXT_AT);
     expect(callDraftPayloadSchema.safeParse({ calledAt: "bad" }).success).toBe(false);
     expect(callDraftPayloadSchema.safeParse({ outcome: "BOGUS" }).success).toBe(false);
     expect(callDraftPayloadSchema.safeParse({ extra: true }).success).toBe(false);
@@ -130,7 +151,11 @@ describe("call note validation schemas", () => {
     expect(listCallNotesQuerySchema.safeParse({ clientId: "c1", unseen: "maybe" }).success).toBe(
       false,
     );
-    expect(listCallNotesQuerySchema.safeParse({}).success).toBe(false);
+    // Global list omits clientId; empty query value is treated as global.
+    const global = listCallNotesQuerySchema.parse({});
+    expect(global.clientId).toBeUndefined();
+    expect(listCallNotesQuerySchema.parse({ clientId: "" }).clientId).toBeUndefined();
+    expect(listCallNotesQuerySchema.parse({ unseen: "true" }).unseen).toBe(true);
     expect(listCommentsQuerySchema.parse({}).pageSize).toBe(50);
   });
 });

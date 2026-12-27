@@ -20,9 +20,48 @@ function nullableTrimmed(max: number) {
     .transform((value) => (value === null || value.length === 0 ? null : value));
 }
 
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  const lengths = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return lengths[month - 1] ?? 0;
+}
+
+/**
+ * Strict ISO-8601 date-time parser. Rejects impossible calendar values such as
+ * 2026-02-30 or 2026-13-01 that `new Date()` would otherwise silently roll over.
+ */
 export function parseIsoDateTime(value: string): Date | null {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):(\d{2}))$/.exec(
+      value,
+    );
+  if (!match) return null;
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const hour = Number.parseInt(match[4]!, 10);
+  const minute = Number.parseInt(match[5]!, 10);
+  const second = match[6] === undefined ? 0 : Number.parseInt(match[6], 10);
+  const millisecond = match[7] === undefined ? 0 : Number.parseInt(match[7].padEnd(3, "0"), 10);
+  const offsetHour = match[10] === undefined ? 0 : Number.parseInt(match[10], 10);
+  const offsetMinute = match[11] === undefined ? 0 : Number.parseInt(match[11], 10);
+  if (month < 1 || month > 12) return null;
+  if (day < 1 || day > daysInMonth(year, month)) return null;
+  if (hour < 0 || hour > 23) return null;
+  if (minute < 0 || minute > 59) return null;
+  if (second < 0 || second > 59) return null;
+  if (offsetHour > 23 || offsetMinute > 59) return null;
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millisecond));
   if (
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day ||
+    calendarCheck.getUTCHours() !== hour ||
+    calendarCheck.getUTCMinutes() !== minute ||
+    calendarCheck.getUTCSeconds() !== second
   ) {
     return null;
   }
@@ -49,6 +88,25 @@ const nullableIsoDateTimeSchema = z
       return z.NEVER;
     }
     return parsed;
+  });
+
+/**
+ * Draft payloads are stored as JSON, so date fields are kept as normalized
+ * UTC ISO strings (rather than Date instances) to guarantee a lossless
+ * string round-trip through MySQL JSON.
+ */
+const nullableIsoDateTimeTextSchema = z
+  .string()
+  .trim()
+  .nullable()
+  .transform((value, ctx) => {
+    if (value === null || value.length === 0) return null;
+    const parsed = parseIsoDateTime(value);
+    if (!parsed) {
+      ctx.addIssue({ code: "custom", message: "Enter a valid ISO-8601 UTC date-time." });
+      return z.NEVER;
+    }
+    return parsed.toISOString();
   });
 
 const optionalBooleanQuery = z.preprocess((value) => {
@@ -111,10 +169,17 @@ export type PublishCallNoteInput = z.infer<typeof publishCallNoteSchema>;
 
 export const callDraftPayloadSchema = z
   .object({
-    contactId: z.string().trim().max(191).nullable().optional(),
-    calledAt: nullableIsoDateTimeSchema.optional(),
+    contactId: z
+      .string()
+      .trim()
+      .max(191)
+      .nullable()
+      .transform((value) => (value === null || value.length === 0 ? null : value))
+      .optional(),
+    calledAt: nullableIsoDateTimeTextSchema.optional(),
     outcome: z.enum(CALL_OUTCOMES).nullable().optional(),
     ...noteContentFields,
+    nextActionAt: nullableIsoDateTimeTextSchema.optional(),
   })
   .strict();
 export type CallDraftPayload = z.infer<typeof callDraftPayloadSchema>;
@@ -136,7 +201,7 @@ export type DiscardCallDraftInput = z.infer<typeof discardCallDraftSchema>;
 
 export const listCallNotesQuerySchema = z
   .object({
-    clientId: z.string().trim().min(1).max(191),
+    clientId: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(191).optional()),
     page: z.coerce.number().int().min(1).default(1),
     pageSize: z.coerce
       .number()

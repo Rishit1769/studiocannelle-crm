@@ -5,7 +5,9 @@ import {
   isOpenStage,
   type ClientStageValue,
 } from "@/lib/validation/clients";
+import { resolveTimeZone } from "@/lib/validation/clients/dates";
 import {
+  callDraftPayloadSchema,
   CONNECTED_CALL_OUTCOMES,
   renderCommentText,
   type CallDraftPayload,
@@ -168,6 +170,7 @@ export type CallContextResponse = {
     nextActionAt: string | null;
     lastContactedAt: string | null;
     primaryContactId: string | null;
+    updatedAt: string;
   };
   contacts: Array<{
     id: string;
@@ -182,6 +185,11 @@ export type CallContextResponse = {
   nextActionRequired: boolean;
   latestCalledAt: string | null;
   serverNow: string;
+};
+
+export type CallMembersResponse = {
+  members: Array<{ id: string; name: string }>;
+  viewer: { id: string; name: string; timezone: string };
 };
 
 type ClientRow = {
@@ -395,20 +403,29 @@ export async function listCallNotes(
   query: ListCallNotesQuery,
 ): Promise<CallNoteListResponse> {
   await assertActiveActor(db, actor);
-  const client = await findActiveClient(db, query.clientId);
+  const scopedClient = query.clientId
+    ? await findActiveClient(db, query.clientId)
+    : null;
 
   const page = Math.max(1, query.page);
   const pageSize = Math.min(Math.max(1, query.pageSize), 100);
-  const where: Record<string, unknown> = {
-    clientId: client.id,
+  const baseWhere: Record<string, unknown> = {
     deletedAt: null,
     client: { deletedAt: null },
   };
+  if (scopedClient) baseWhere.clientId = scopedClient.id;
+
+  const where: Record<string, unknown> = { ...baseWhere };
   if (query.outcome) where.outcome = query.outcome;
   if (query.updatedSince) where.updatedAt = { gte: query.updatedSince };
   if (query.unseen === true) {
     where.noteReads = { none: { userId: actor.userId } };
   }
+
+  const unreadWhere: Record<string, unknown> = {
+    ...baseWhere,
+    noteReads: { none: { userId: actor.userId } },
+  };
 
   const [total, rows, unreadCount] = await Promise.all([
     db.callLog.count({ where }),
@@ -418,23 +435,30 @@ export async function listCallNotes(
       skip: (page - 1) * pageSize,
       take: pageSize,
       include: {
+        client: {
+          select: {
+            id: true,
+            clientCode: true,
+            brandName: true,
+            stage: true,
+            version: true,
+            doNotContact: true,
+          },
+        },
         contact: { select: { id: true, name: true, title: true } },
         author: { select: { id: true, name: true } },
         noteReads: { where: { userId: actor.userId }, take: 1, select: { readAt: true } },
       },
     }),
-    db.callLog.count({
-      where: {
-        clientId: client.id,
-        deletedAt: null,
-        client: { deletedAt: null },
-        noteReads: { none: { userId: actor.userId } },
-      },
-    }),
+    db.callLog.count({ where: unreadWhere }),
   ]);
 
   const noteRows = rows as Array<
     CallLogRow & {
+      client: Pick<
+        ClientRow,
+        "id" | "clientCode" | "brandName" | "stage" | "version" | "doNotContact"
+      >;
       contact: { id: string; name: string; title: string | null };
       author: CallAuthorSummary;
       noteReads: Array<{ readAt: Date }>;
@@ -456,7 +480,7 @@ export async function listCallNotes(
   const items = noteRows.map((row) =>
     mapNote(
       row,
-      client,
+      row.client,
       row.contact,
       row.author,
       row.noteReads[0]?.readAt ?? null,
@@ -472,6 +496,34 @@ export async function listCallNotes(
     total: totalNumber,
     totalPages: Math.ceil(totalNumber / pageSize),
     unreadCount: Number(unreadCount ?? 0),
+  };
+}
+
+export async function listCallMembers(
+  db: CallsDb,
+  actor: CallActor,
+): Promise<CallMembersResponse> {
+  await assertActiveActor(db, actor);
+  const [members, viewer] = await Promise.all([
+    db.user.findMany({
+      where: { state: "ACTIVE", role: "ADMIN" },
+      orderBy: [{ name: "asc" }, { id: "asc" }],
+      select: { id: true, name: true },
+    }),
+    db.user.findUnique({
+      where: { id: actor.userId },
+      select: { id: true, name: true, timezone: true },
+    }),
+  ]);
+  const memberRows = members as Array<{ id: string; name: string }>;
+  const viewerRow = viewer as { id: string; name: string; timezone: string | null } | null;
+  return {
+    members: memberRows.map((member) => ({ id: member.id, name: member.name })),
+    viewer: {
+      id: viewerRow?.id ?? actor.userId,
+      name: viewerRow?.name ?? "",
+      timezone: resolveTimeZone(viewerRow?.timezone),
+    },
   };
 }
 
@@ -525,6 +577,7 @@ export async function getCallContext(
       nextActionAt: toIso(client.nextActionAt),
       lastContactedAt: toIso(client.lastContactedAt),
       primaryContactId: client.primaryContactId,
+      updatedAt: toIso(client.updatedAt) as string,
     },
     contacts: contactRows.map((contact) => ({
       id: contact.id,
@@ -834,18 +887,26 @@ export async function markCallNoteRead(
       select: { id: true },
     })) as { id: string } | null;
     if (!note) throw notFound("Call note not found.");
-    const existing = (await tx.noteRead.findUnique({
-      where: { callLogId_userId: { callLogId: noteId, userId: actor.userId } },
-      select: { readAt: true },
-    })) as { readAt: Date } | null;
-    if (existing) {
-      return { noteId, isRead: true as const, readAt: existing.readAt.toISOString() };
-    }
-    const created = (await tx.noteRead.create({
-      data: { callLogId: noteId, userId: actor.userId, readAt: now },
-      select: { readAt: true },
-    })) as { readAt: Date };
-    return { noteId, isRead: true as const, readAt: created.readAt.toISOString() };
+    // Atomic insert-or-keep: concurrent marks collapse to one row and the
+    // first read timestamp is preserved. The locking read bypasses snapshot
+    // visibility so every caller returns the committed first readAt.
+    await tx.$executeRaw`
+      INSERT INTO \`NoteRead\` (id, callLogId, userId, readAt, createdAt)
+      VALUES (${crypto.randomUUID()}, ${noteId}, ${actor.userId}, ${now}, CURRENT_TIMESTAMP(3))
+      ON DUPLICATE KEY UPDATE readAt = readAt
+    `;
+    const rows = (await tx.$queryRaw`
+      SELECT readAt FROM \`NoteRead\`
+      WHERE callLogId = ${noteId} AND userId = ${actor.userId}
+      FOR UPDATE
+    `) as Array<{ readAt: Date | string }>;
+    const readAt = rows[0]?.readAt;
+    if (!readAt) throw new CallServiceError(500, "INTERNAL_ERROR", "Unable to record read marker.");
+    return {
+      noteId,
+      isRead: true as const,
+      readAt: toIso(readAt as Date | string) as string,
+    };
   });
 }
 
@@ -899,7 +960,7 @@ export async function upsertCallDraft(
   return db.$transaction(async (tx: CallsDb) => {
     await assertActiveActor(tx, actor);
     const client = await lockActiveClient(tx, input.clientId);
-    const payload: CallDraftPayload = input.payload;
+    const payload: CallDraftPayload = callDraftPayloadSchema.parse(input.payload);
     if (payload.contactId) {
       const contact = (await tx.contact.findFirst({
         where: { id: payload.contactId, clientId: client.id, deletedAt: null },
