@@ -454,7 +454,7 @@ describe("stage transitions, stale edits, DNC and list views", () => {
     expect(lost.client.stageHistory[0]).toMatchObject({
       fromStage: "NURTURE",
       toStage: "LOST",
-      reason: "Budget decision",
+      reason: "OTHER: In-house team — Budget decision",
       changedBy: { id: actor.id },
     });
 
@@ -480,6 +480,8 @@ describe("stage transitions, stale edits, DNC and list views", () => {
     expect(closed.client.stage).toBe("WON");
     expect(closed.client.lostReason).toBeNull();
     expect(closed.client.nextAction).toBeNull();
+    const historicalLost = closed.client.stageHistory.find((entry) => entry.toStage === "LOST");
+    expect(historicalLost?.reason).toBe("OTHER: In-house team — Budget decision");
   });
 
   it("requires explicit DNC reason/confirmation, audits changes and never silently removes", async () => {

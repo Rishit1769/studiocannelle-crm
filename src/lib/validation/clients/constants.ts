@@ -61,3 +61,31 @@ export const DEFAULT_OWNER_EMAIL = "navleen.malhotra@studio.xyz";
 
 export const DEFAULT_PAGE_SIZE = 20;
 export const MAX_PAGE_SIZE = 100;
+
+export const CLIENT_TABLE_COLUMNS = [
+  "clientCode",
+  "brandName",
+  "primaryContact",
+  "services",
+  "stage",
+  "priority",
+  "owner",
+  "nextAction",
+  "nextActionAt",
+  "lastContactedAt",
+  "estimatedValue",
+  "expectedCloseMonth",
+  "doNotContact",
+] as const;
+export type ClientTableColumn = (typeof CLIENT_TABLE_COLUMNS)[number];
+
+export const MAX_SAVED_VIEW_NAME_LENGTH = 120;
+export const MAX_SAVED_VIEW_COLUMNS = 50;
+
+export const CSV_LIMITS = {
+  maxBytes: 512 * 1024,
+  maxRows: 500,
+} as const;
+
+export const MAX_EXPORT_ROWS = 10_000;
+export const MAX_EXPORT_SELECTED_IDS = 500;

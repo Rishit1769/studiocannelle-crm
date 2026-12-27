@@ -23,6 +23,9 @@ import {
   type UpdateClientInput,
 } from "@/lib/validation/clients";
 
+import { ClientServiceError } from "./errors";
+export { ClientServiceError } from "./errors";
+
 // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
 // have nominally different generated types. Services accept both, just like
 // the auth service boundary.
@@ -30,33 +33,23 @@ export type ClientsDb = AuthDb;
 
 export type ClientActor = { userId: string };
 
-export class ClientServiceError extends Error {
-  readonly status: number;
-  readonly code: string;
-  readonly details?: Record<string, unknown>;
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    details?: Record<string, unknown>,
-  ) {
-    super(message);
-    this.name = "ClientServiceError";
-    this.status = status;
-    this.code = code;
-    this.details = details;
-  }
-}
-
 export type DuplicateWarning = {
   type: "brand" | "phone" | "email";
   normalizedValue: string;
   clientId: string;
   clientCode: string;
   brandName: string;
+  sourceRowNumber?: number;
 };
 
 export type OwnerSummary = { id: string; name: string; email: string };
+
+export type ClientServiceSummary = {
+  serviceId: string;
+  key: string;
+  name: string;
+  otherDetail: string | null;
+};
 
 export type ContactResponse = {
   id: string;
@@ -79,6 +72,7 @@ export type ClientSummary = {
   priority: string;
   owner: OwnerSummary;
   primaryContact: { id: string; name: string; phone: string | null; email: string | null } | null;
+  services: ClientServiceSummary[];
   nextAction: string | null;
   nextActionAt: string | null;
   lastContactedAt: string | null;
@@ -106,12 +100,7 @@ export type ClientDetail = ClientSummary & {
   createdById: string | null;
   updatedById: string | null;
   contacts: ContactResponse[];
-  services: Array<{
-    serviceId: string;
-    key: string;
-    name: string;
-    otherDetail: string | null;
-  }>;
+  services: ClientServiceSummary[];
   stageHistory: Array<{
     id: string;
     fromStage: string | null;
@@ -216,6 +205,25 @@ function ruleError(issue: { code: string; field: string; message: string }): Cli
   return new ClientServiceError(400, issue.code, issue.message, { field: issue.field });
 }
 
+/**
+ * Historic stage history keeps the categorical Lost reason (plus Other detail)
+ * even after the client later moves to another stage and lostReason is cleared.
+ */
+export function formatLostHistoryReason(
+  lostReason: LostReasonValue | null,
+  lostReasonDetail: string | null,
+  stageReason: string | null,
+): string | null {
+  const parts: string[] = [];
+  if (lostReason) {
+    const detail = lostReasonDetail?.trim();
+    parts.push(lostReason === "OTHER" && detail ? `${lostReason}: ${detail}` : lostReason);
+  }
+  const note = stageReason?.trim();
+  if (note) parts.push(note);
+  return parts.length > 0 ? parts.join(" — ") : null;
+}
+
 function decimalToString(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value === "string") return value;
@@ -229,6 +237,49 @@ function toIso(value: Date | string | null | undefined): string | null {
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return null;
   return date.toISOString();
+}
+
+const SENSITIVE_METADATA_KEYS = new Set([
+  "body",
+  "comment",
+  "comments",
+  "discussion",
+  "businessinfo",
+  "needs",
+  "budgettimeline",
+  "objections",
+  "note",
+  "notes",
+  "password",
+  "passwordhash",
+  "token",
+  "secret",
+]);
+
+/**
+ * Activity metadata is displayed on client detail. Audit rows should already be
+ * redacted; defensively strip note/comment bodies and credential-like keys and
+ * bound size so accidental sensitive content is not echoed back.
+ */
+export function sanitizeActivityMetadata(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) return value ?? null;
+  if (typeof value === "string") {
+    return value.length > 500 ? `${value.slice(0, 500)}…` : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (depth >= 4) return null;
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((entry) => sanitizeActivityMetadata(entry, depth + 1));
+  }
+  if (typeof value === "object") {
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_METADATA_KEYS.has(key.toLowerCase())) continue;
+      result[key] = sanitizeActivityMetadata(entry, depth + 1);
+    }
+    return result;
+  }
+  return null;
 }
 
 function mapOwner(owner: { id: string; name: string; email: string }): OwnerSummary {
@@ -297,6 +348,32 @@ export async function listServices(db: ClientsDb): Promise<
   }));
 }
 
+export async function listActiveMembers(db: ClientsDb): Promise<{
+  members: Array<{ id: string; name: string; email: string }>;
+  defaultOwnerId: string | null;
+}> {
+  const [rows, defaultOwner] = await Promise.all([
+    db.user.findMany({
+      where: { state: "ACTIVE", role: "ADMIN" },
+      select: { id: true, name: true, email: true },
+      orderBy: [{ name: "asc" }, { id: "asc" }],
+      take: 200,
+    }),
+    db.user.findFirst({
+      where: { email: DEFAULT_OWNER_EMAIL, state: "ACTIVE", role: "ADMIN" },
+      select: { id: true },
+    }),
+  ]);
+  return {
+    members: (rows as Array<{ id: string; name: string; email: string }>).map((row) => ({
+      id: row.id,
+      name: row.name,
+      email: row.email,
+    })),
+    defaultOwnerId: (defaultOwner as { id: string } | null)?.id ?? null,
+  };
+}
+
 async function resolveExplicitOwner(db: ClientsDb, ownerId: string): Promise<string> {
   const owner = await db.user.findUnique({
     where: { id: ownerId },
@@ -360,7 +437,7 @@ async function lockActiveClient(tx: ClientsDb, clientId: string): Promise<Client
   return client as ClientRow;
 }
 
-async function findDuplicateWarnings(
+export async function findDuplicateWarnings(
   db: ClientsDb,
   input: {
     brandNormalized?: string;
@@ -522,20 +599,36 @@ async function resolveActorTimeZone(db: ClientsDb, actor: ClientActor): Promise<
   return resolveTimeZone(user?.timezone as string | null | undefined);
 }
 
-export async function createClient(
-  db: ClientsDb,
-  actor: ClientActor,
+export type ValidatedCreateClient = {
+  brandName: string;
+  normalizedBrandName: string;
+  stage: ClientStageValue;
+  priority: "HOT" | "WARM" | "COLD";
+  nextAction: string | null;
+  nextActionAt: Date | null;
+  lostReason: LostReasonValue | null;
+  lostReasonDetail: string | null;
+  doNotContact: boolean;
+  dncReason: string | null;
+  contacts: NonNullable<CreateClientInput["contacts"]>;
+  explicitPrimaryCount: number;
+};
+
+/**
+ * Pure request-rule validation shared by createClient and CSV preview so
+ * preview surfaces the same codes/messages without writing anything.
+ */
+export function validateCreateClientRules(
   input: CreateClientInput,
-  options: { now?: Date } = {},
-): Promise<ClientDetailResponse> {
-  const now = options.now ?? new Date();
+  now: Date = new Date(),
+): ValidatedCreateClient {
   const brandName = input.brandName.trim();
   const normalizedBrandName = normalizeBrandName(brandName);
-  const stage = input.stage ?? "NEW";
-  const priority = input.priority ?? "WARM";
+  const stage = (input.stage ?? "NEW") as ClientStageValue;
+  const priority = (input.priority ?? "WARM") as "HOT" | "WARM" | "COLD";
   const nextAction = input.nextAction ?? null;
   const nextActionAt = input.nextActionAt ?? null;
-  const lostReason = input.lostReason ?? null;
+  const lostReason = (input.lostReason ?? null) as LostReasonValue | null;
   const lostReasonDetail = input.lostReasonDetail ?? null;
   const issues = getStageInvariantIssues(
     { stage, nextAction, nextActionAt, lostReason, lostReasonDetail },
@@ -582,6 +675,44 @@ export async function createClient(
     );
   }
 
+  return {
+    brandName,
+    normalizedBrandName,
+    stage,
+    priority,
+    nextAction,
+    nextActionAt,
+    lostReason,
+    lostReasonDetail,
+    doNotContact,
+    dncReason,
+    contacts,
+    explicitPrimaryCount,
+  };
+}
+
+export async function createClientWithinTransaction(
+  tx: ClientsDb,
+  actor: ClientActor,
+  input: CreateClientInput,
+  options: { now?: Date } = {},
+): Promise<string> {
+  const now = options.now ?? new Date();
+  const {
+    brandName,
+    normalizedBrandName,
+    stage,
+    priority,
+    nextAction,
+    nextActionAt,
+    lostReason,
+    lostReasonDetail,
+    doNotContact,
+    dncReason,
+    contacts,
+    explicitPrimaryCount,
+  } = validateCreateClientRules(input, now);
+
   const phoneValues = contacts
     .map((contact) => (contact.phone ? normalizePhone(contact.phone) : ""))
     .filter(Boolean);
@@ -590,7 +721,7 @@ export async function createClient(
     .filter(Boolean);
 
   let createdId = "";
-  await db.$transaction(async (tx: ClientsDb) => {
+  {
     const ownerId = await resolveOwnerId(tx, input.ownerId);
     await ensureServiceCatalog(tx);
     const serviceRows = await resolveServiceSelections(tx, input.services ?? []);
@@ -724,8 +855,20 @@ export async function createClient(
         },
       });
     }
-  });
+  }
+  return createdId;
+}
 
+export async function createClient(
+  db: ClientsDb,
+  actor: ClientActor,
+  input: CreateClientInput,
+  options: { now?: Date } = {},
+): Promise<ClientDetailResponse> {
+  let createdId = "";
+  await db.$transaction(async (tx: ClientsDb) => {
+    createdId = await createClientWithinTransaction(tx, actor, input, options);
+  });
   return getClientDetail(db, createdId);
 }
 
@@ -936,6 +1079,11 @@ export async function updateClient(
     if (result.count !== 1) throw staleError();
 
     if (stage !== current.stage) {
+      const stageReason = input.stageReason?.trim() || null;
+      const historyReason =
+        stage === "LOST"
+          ? formatLostHistoryReason(lostReason, lostReasonDetail, stageReason)
+          : stageReason;
       await tx.stageHistory.create({
         data: {
           clientId,
@@ -943,7 +1091,7 @@ export async function updateClient(
           toStage: stage,
           changedById: actor.userId,
           changedAt: now,
-          reason: input.stageReason?.trim() || null,
+          reason: historyReason,
         },
       });
     }
@@ -1047,37 +1195,57 @@ export async function getClientDetail(
     client.primaryContactId && client.contacts.some((contact) => contact.id === client.primaryContactId)
       ? client.primaryContactId
       : null;
-  const contactIds = client.contacts.map((contact) => contact.id);
-  const activityWhere =
-    contactIds.length > 0
-      ? {
-          OR: [
-            { entityType: "Client", entityId: clientId },
-            { entityType: "Contact", entityId: { in: contactIds } },
-          ],
-        }
-      : { entityType: "Client", entityId: clientId };
-
-  const [activityRows, teamInputCall] = await Promise.all([
-    db.activityLog.findMany({
-      where: activityWhere,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-      take: 50,
-      select: {
-        id: true,
-        entityType: true,
-        entityId: true,
-        action: true,
-        metadata: true,
-        createdAt: true,
-        actor: { select: { id: true, name: true } },
-      },
-    }),
+  const activityContactIds = client.contacts.map((contact) => contact.id);
+  const [allContacts, callLogs, teamInputCall] = await Promise.all([
+    db.contact.findMany({ where: { clientId }, select: { id: true } }),
+    db.callLog.findMany({ where: { clientId }, select: { id: true } }),
     db.callLog.findFirst({
       where: { clientId, deletedAt: null, needsTeamInput: true },
       select: { id: true },
     }),
   ]);
+  const contactIds = [
+    ...new Set([
+      ...activityContactIds,
+      ...(allContacts as Array<{ id: string }>).map((contact) => contact.id),
+    ]),
+  ];
+  const callLogIds = (callLogs as Array<{ id: string }>).map((row) => row.id);
+  const commentIds =
+    callLogIds.length > 0
+      ? ((await db.comment.findMany({
+          where: { callLogId: { in: callLogIds } },
+          select: { id: true },
+        })) as Array<{ id: string }>).map((row) => row.id)
+      : [];
+
+  const activityOr: Record<string, unknown>[] = [
+    { entityType: "Client", entityId: clientId },
+  ];
+  if (contactIds.length > 0) {
+    activityOr.push({ entityType: "Contact", entityId: { in: contactIds } });
+  }
+  if (callLogIds.length > 0) {
+    activityOr.push({ entityType: "CallLog", entityId: { in: callLogIds } });
+  }
+  if (commentIds.length > 0) {
+    activityOr.push({ entityType: "Comment", entityId: { in: commentIds } });
+  }
+
+  const activityRows = await db.activityLog.findMany({
+    where: { OR: activityOr },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: 50,
+    select: {
+      id: true,
+      entityType: true,
+      entityId: true,
+      action: true,
+      metadata: true,
+      createdAt: true,
+      actor: { select: { id: true, name: true } },
+    },
+  });
 
   const contacts = client.contacts.map((contact) => mapContact(contact, allowPrimaryId));
   const services = [...client.clientServices]
@@ -1154,7 +1322,7 @@ export async function getClientDetail(
       entityId: row.entityId,
       action: row.action,
       actor: row.actor ? { id: row.actor.id, name: row.actor.name } : null,
-      metadata: row.metadata ?? null,
+      metadata: sanitizeActivityMetadata(row.metadata ?? null),
       createdAt: toIso(row.createdAt) as string,
     })),
   };
@@ -1162,18 +1330,32 @@ export async function getClientDetail(
   return { client: detail };
 }
 
-export async function listClients(
+export type ClientListFilterInput = {
+  search?: string;
+  stage?: string;
+  ownerId?: string;
+  priority?: string;
+  view?: string;
+  sort?: string;
+  order?: "asc" | "desc";
+  nextActionFrom?: Date;
+  nextActionTo?: Date;
+  createdFrom?: Date;
+  createdTo?: Date;
+};
+
+export async function buildClientListWhere(
   db: ClientsDb,
   actor: ClientActor,
-  query: ListClientsQuery,
-  options: { now?: Date } = {},
-): Promise<ClientListResponse> {
-  const now = options.now ?? new Date();
-  if (!CLIENT_SORTS.includes(query.sort)) {
+  query: ClientListFilterInput,
+  now: Date,
+): Promise<{ where: Record<string, unknown>; orderBy: Array<Record<string, string>> }> {
+  const sort = query.sort ?? "createdAt";
+  if (!CLIENT_SORTS.includes(sort as (typeof CLIENT_SORTS)[number])) {
     throw new ClientServiceError(400, "INVALID_SORT", "Unsupported sort field.");
   }
-  const page = Math.max(1, query.page);
-  const pageSize = Math.min(Math.max(1, query.pageSize), MAX_PAGE_SIZE);
+  const order = query.order ?? "desc";
+  const view = query.view ?? "all";
   const timeZone = await resolveActorTimeZone(db, actor);
   const { start: todayStart, end: todayEnd } = getCalendarDayBounds(now, timeZone);
 
@@ -1182,19 +1364,19 @@ export async function listClients(
   if (query.ownerId) and.push({ ownerId: query.ownerId });
   if (query.priority) and.push({ priority: query.priority });
 
-  if (query.view === "today") {
+  if (view === "today") {
     and.push({
       stage: { notIn: ["WON", "LOST"] },
       nextActionAt: { gte: todayStart, lt: todayEnd },
     });
-  } else if (query.view === "overdue") {
+  } else if (view === "overdue") {
     and.push({
       stage: { notIn: ["WON", "LOST"] },
       nextActionAt: { lt: todayStart },
     });
-  } else if (query.view === "hot") {
+  } else if (view === "hot") {
     and.push({ priority: "HOT" });
-  } else if (query.view === "team-input") {
+  } else if (view === "team-input") {
     and.push({ callLogs: { some: { deletedAt: null, needsTeamInput: true } } });
   }
 
@@ -1232,8 +1414,23 @@ export async function listClients(
 
   const where: Record<string, unknown> = { deletedAt: null };
   if (and.length > 0) where.AND = and;
+  const orderBy = [{ [sort]: order }, { id: "asc" }];
+  return { where, orderBy };
+}
 
-  const orderBy = [{ [query.sort]: query.order }, { id: "asc" }];
+export async function listClients(
+  db: ClientsDb,
+  actor: ClientActor,
+  query: ListClientsQuery,
+  options: { now?: Date } = {},
+): Promise<ClientListResponse> {
+  const now = options.now ?? new Date();
+  if (!CLIENT_SORTS.includes(query.sort)) {
+    throw new ClientServiceError(400, "INVALID_SORT", "Unsupported sort field.");
+  }
+  const page = Math.max(1, query.page);
+  const pageSize = Math.min(Math.max(1, query.pageSize), MAX_PAGE_SIZE);
+  const { where, orderBy } = await buildClientListWhere(db, actor, query, now);
   const [total, rows] = await Promise.all([
     db.client.count({ where }),
     db.client.findMany({
@@ -1253,13 +1450,42 @@ export async function listClients(
   const clientRows = rows as ClientRow[];
   const ids = clientRows.map((row) => row.id);
   let teamInputIds = new Set<string>();
+  const servicesByClient = new Map<string, ClientServiceSummary[]>();
   if (ids.length > 0) {
-    const teamRows = (await db.callLog.findMany({
-      where: { clientId: { in: ids }, deletedAt: null, needsTeamInput: true },
-      select: { clientId: true },
-      distinct: ["clientId"],
-    })) as Array<{ clientId: string }>;
+    const [teamRows, serviceRows] = await Promise.all([
+      db.callLog.findMany({
+        where: { clientId: { in: ids }, deletedAt: null, needsTeamInput: true },
+        select: { clientId: true },
+        distinct: ["clientId"],
+      }) as Promise<Array<{ clientId: string }>>,
+      db.clientService.findMany({
+        where: { clientId: { in: ids } },
+        include: {
+          service: { select: { id: true, key: true, name: true, position: true } },
+        },
+      }) as Promise<
+        Array<{
+          clientId: string;
+          serviceId: string;
+          otherDetail: string | null;
+          service: { id: string; key: string; name: string; position: number };
+        }>
+      >,
+    ]);
     teamInputIds = new Set(teamRows.map((row) => row.clientId));
+    for (const row of serviceRows) {
+      const list = servicesByClient.get(row.clientId) ?? [];
+      list.push({
+        serviceId: row.serviceId,
+        key: row.service.key,
+        name: row.service.name,
+        otherDetail: row.otherDetail,
+      });
+      servicesByClient.set(row.clientId, list);
+    }
+    for (const list of servicesByClient.values()) {
+      list.sort((a, b) => a.key.localeCompare(b.key));
+    }
   }
 
   const items: ClientSummary[] = clientRows.map((row) => {
@@ -1280,6 +1506,7 @@ export async function listClients(
       priority: row.priority,
       owner: mapOwner(row.owner),
       primaryContact: primary,
+      services: servicesByClient.get(row.id) ?? [],
       nextAction: row.nextAction,
       nextActionAt: toIso(row.nextActionAt),
       lastContactedAt: toIso(row.lastContactedAt),
@@ -1566,3 +1793,5 @@ export async function deleteContact(
     return { ok: true as const, primaryContactId, clientVersion };
   });
 }
+
+export * from "./saved-views";
