@@ -413,6 +413,7 @@ const editableSavedViewKeys = ["name", "filters", "columns", "sort"] as const;
 
 export const updateSavedViewSchema = z
   .object({
+    expectedUpdatedAt: isoDateStringSchema,
     name: savedViewNameSchema.optional(),
     filters: savedViewFiltersSchema.optional(),
     columns: savedViewColumnsSchema.optional(),
@@ -425,6 +426,13 @@ export const updateSavedViewSchema = z
     }
   });
 export type UpdateSavedViewInput = z.infer<typeof updateSavedViewSchema>;
+
+export const deleteSavedViewSchema = z
+  .object({
+    expectedUpdatedAt: isoDateStringSchema,
+  })
+  .strict();
+export type DeleteSavedViewInput = z.infer<typeof deleteSavedViewSchema>;
 
 export const exportClientsQuerySchema = z
   .object({

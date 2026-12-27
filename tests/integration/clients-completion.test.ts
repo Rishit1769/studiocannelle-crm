@@ -395,7 +395,7 @@ describe("saved views API", () => {
       jsonRequest(`/api/clients/saved-views/${viewB.id}`, {
         method: "PATCH",
         cookie: cookieA,
-        body: { name: "Hijack" },
+        body: { expectedUpdatedAt: viewB.updatedAt, name: "Hijack" },
       }),
       apiContext({ id: viewB.id }),
     );
@@ -405,16 +405,38 @@ describe("saved views API", () => {
       jsonRequest(`/api/clients/saved-views/${viewB.id}`, {
         method: "DELETE",
         cookie: cookieA,
+        body: { expectedUpdatedAt: viewB.updatedAt },
       }),
       apiContext({ id: viewB.id }),
     );
     expect(foreignDelete.status).toBe(404);
+
+    const missingToken = await savedViewUpdateRoute(
+      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+        method: "PATCH",
+        cookie: cookieA,
+        body: { name: "Missing token" },
+      }),
+      apiContext({ id: viewA.id }),
+    );
+    expect(missingToken.status).toBe(400);
+
+    const invalidToken = await savedViewUpdateRoute(
+      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+        method: "PATCH",
+        cookie: cookieA,
+        body: { expectedUpdatedAt: "not-a-date", name: "Invalid token" },
+      }),
+      apiContext({ id: viewA.id }),
+    );
+    expect(invalidToken.status).toBe(400);
 
     const updated = await savedViewUpdateRoute(
       jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
         method: "PATCH",
         cookie: cookieA,
         body: {
+          expectedUpdatedAt: viewA.updatedAt,
           columns: [
             { key: "brandName", visible: true },
             { key: "owner", visible: true },
@@ -429,11 +451,53 @@ describe("saved views API", () => {
     const updatedBody = await updated.json();
     expect(updatedBody.view.columns).toHaveLength(3);
     expect(updatedBody.view.sort).toEqual({ by: "brandName", order: "desc" });
+    expect(updatedBody.view.updatedAt).not.toBe(viewA.updatedAt);
+
+    const staleUpdate = await savedViewUpdateRoute(
+      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+        method: "PATCH",
+        cookie: cookieA,
+        body: { expectedUpdatedAt: viewA.updatedAt, name: "Stale write" },
+      }),
+      apiContext({ id: viewA.id }),
+    );
+    expect(staleUpdate.status).toBe(409);
+    expect((await staleUpdate.json()).code).toBe("STALE_VERSION");
+
+    const afterStale = await savedViewsRoute(
+      jsonRequest("/api/clients/saved-views", { cookie: cookieA }),
+    );
+    const afterStaleView = (await afterStale.json()).views.find(
+      (view: { id: string }) => view.id === viewA.id,
+    );
+    expect(afterStaleView.name).toBe("Today hot leads");
+
+    const missingDeleteToken = await savedViewDeleteRoute(
+      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+        method: "DELETE",
+        cookie: cookieA,
+        body: {},
+      }),
+      apiContext({ id: viewA.id }),
+    );
+    expect(missingDeleteToken.status).toBe(400);
+
+    const staleDelete = await savedViewDeleteRoute(
+      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+        method: "DELETE",
+        cookie: cookieA,
+        body: { expectedUpdatedAt: viewA.updatedAt },
+      }),
+      apiContext({ id: viewA.id }),
+    );
+    expect(staleDelete.status).toBe(409);
+    expect((await staleDelete.json()).code).toBe("STALE_VERSION");
 
     const deleted = await savedViewDeleteRoute(
       jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
         method: "DELETE",
         cookie: cookieA,
+        body: { expectedUpdatedAt: updatedBody.view.updatedAt },
       }),
       apiContext({ id: viewA.id }),
     );
@@ -443,6 +507,49 @@ describe("saved views API", () => {
       jsonRequest("/api/clients/saved-views", { cookie: cookieA }),
     );
     expect((await afterDelete.json()).views).toEqual([]);
+  });
+
+  it("accepts only one concurrent PATCH for the same updatedAt token", async () => {
+    const actor = await makeUser("views-race");
+    const cookie = await cookieFor(actor.id);
+    const created = await savedViewCreateRoute(
+      jsonRequest("/api/clients/saved-views", {
+        method: "POST",
+        cookie,
+        body: viewBody,
+      }),
+    );
+    expect(created.status).toBe(201);
+    const view = (await created.json()).view;
+
+    const first = savedViewUpdateRoute(
+      jsonRequest(`/api/clients/saved-views/${view.id}`, {
+        method: "PATCH",
+        cookie,
+        body: {
+          expectedUpdatedAt: view.updatedAt,
+          sort: { by: "brandName", order: "asc" },
+        },
+      }),
+      apiContext({ id: view.id }),
+    );
+    const second = savedViewUpdateRoute(
+      jsonRequest(`/api/clients/saved-views/${view.id}`, {
+        method: "PATCH",
+        cookie,
+        body: {
+          expectedUpdatedAt: view.updatedAt,
+          sort: { by: "nextActionAt", order: "desc" },
+        },
+      }),
+      apiContext({ id: view.id }),
+    );
+    const responses = await Promise.all([first, second]);
+    const statuses = responses.map((response) => response.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    const rejected = responses.find((response) => response.status === 409);
+    expect(rejected).toBeDefined();
+    expect((await rejected!.json()).code).toBe("STALE_VERSION");
   });
 });
 

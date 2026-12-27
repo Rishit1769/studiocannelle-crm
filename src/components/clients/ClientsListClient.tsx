@@ -26,9 +26,11 @@ import {
   stageLabel,
 } from "./format";
 import {
+  ClientApiError,
   clientGet,
   clientSend,
   describeClientApiError,
+  isStaleVersionError,
 } from "./api";
 import { ClientsTable } from "./ClientsTable";
 import { SavedViewsBar } from "./SavedViewsBar";
@@ -319,32 +321,21 @@ export function ClientsListClient({
       setSavedNotice("");
       return;
     }
+    const applied = savedViews.find((view) => view.id === appliedViewId);
+    if (!applied) {
+      setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+      setSavedNotice("");
+      return;
+    }
     setSavedBusy(true);
     setSavedError("");
     setSavedNotice("");
     try {
-      const latest = await clientGet<{ views: SavedViewResponse[] }>(
-        "/api/clients/saved-views",
-      );
-      const latestList = Array.isArray(latest.views) ? latest.views : [];
-      const current = latestList.find((view) => view.id === appliedViewId);
-      const applied = savedViews.find((view) => view.id === appliedViewId);
-      if (!current || !applied) {
-        setSavedViews(latestList);
-        setSavedError("This saved view no longer exists. Refresh saved views and try again.");
-        return;
-      }
-      if (current.updatedAt !== applied.updatedAt) {
-        setSavedViews(latestList);
-        setSavedError(
-          "This saved view was changed elsewhere. The latest saved views are loaded; review and update again.",
-        );
-        return;
-      }
       const res = await clientSend<{ view: SavedViewResponse }>(
         `/api/clients/saved-views/${encodeURIComponent(appliedViewId)}`,
         "PATCH",
         {
+          expectedUpdatedAt: applied.updatedAt,
           name,
           filters: buildViewFilters(),
           columns: buildViewColumns(),
@@ -359,7 +350,17 @@ export function ClientsListClient({
       setSavedName(res.view.name);
       setSavedNotice(`Saved view "${res.view.name}" updated.`);
     } catch (error) {
-      setSavedError(describeClientApiError(error));
+      if (isStaleVersionError(error)) {
+        await loadSavedViews();
+        setSavedError(
+          "This saved view was changed elsewhere. The latest saved views are loaded; review and update again.",
+        );
+      } else if (error instanceof ClientApiError && error.status === 404) {
+        await loadSavedViews();
+        setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+      } else {
+        setSavedError(describeClientApiError(error));
+      }
     } finally {
       setSavedBusy(false);
     }
@@ -367,6 +368,12 @@ export function ClientsListClient({
 
   async function handleDeleteSavedView() {
     if (!appliedViewId) return;
+    const applied = savedViews.find((view) => view.id === appliedViewId);
+    if (!applied) {
+      setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+      setSavedNotice("");
+      return;
+    }
     setSavedBusy(true);
     setSavedError("");
     setSavedNotice("");
@@ -374,13 +381,25 @@ export function ClientsListClient({
       await clientSend<{ ok: true }>(
         `/api/clients/saved-views/${encodeURIComponent(appliedViewId)}`,
         "DELETE",
+        { expectedUpdatedAt: applied.updatedAt },
       );
       setSavedViews((list) => list.filter((view) => view.id !== appliedViewId));
       setAppliedViewId(null);
       setSavedName("");
       setSavedNotice("Saved view deleted.");
     } catch (error) {
-      setSavedError(describeClientApiError(error));
+      if (isStaleVersionError(error)) {
+        await loadSavedViews();
+        setSavedError(
+          "This saved view was changed elsewhere. The latest saved views are loaded; review and delete again.",
+        );
+      } else if (error instanceof ClientApiError && error.status === 404) {
+        await loadSavedViews();
+        setAppliedViewId(null);
+        setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+      } else {
+        setSavedError(describeClientApiError(error));
+      }
     } finally {
       setSavedBusy(false);
     }

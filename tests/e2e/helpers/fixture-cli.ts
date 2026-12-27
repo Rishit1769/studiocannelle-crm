@@ -152,6 +152,9 @@ async function main(): Promise<unknown> {
         const emails = Array.isArray(payload.emails) ? (payload.emails as string[]) : [];
         const rateKeys = Array.isArray(payload.rateKeys) ? (payload.rateKeys as string[]) : [];
         const clientIds = Array.isArray(payload.clientIds) ? (payload.clientIds as string[]) : [];
+        const importBatchIds = Array.isArray(payload.importBatchIds)
+          ? (payload.importBatchIds as string[])
+          : [];
         const explicitCallLogIds = Array.isArray(payload.callLogIds)
           ? (payload.callLogIds as string[])
           : [];
@@ -242,7 +245,14 @@ async function main(): Promise<unknown> {
         }
 
         const entityIds = [
-          ...new Set([...userIds, ...emails, ...clientIds, ...callLogIds, ...commentIds]),
+          ...new Set([
+            ...userIds,
+            ...emails,
+            ...clientIds,
+            ...importBatchIds,
+            ...callLogIds,
+            ...commentIds,
+          ]),
         ];
         if (userIds.length || entityIds.length) {
           await prisma.activityLog.deleteMany({
@@ -262,6 +272,9 @@ async function main(): Promise<unknown> {
         }
         if (rateKeys.length) {
           await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
+        }
+        if (importBatchIds.length) {
+          await prisma.importBatch.deleteMany({ where: { id: { in: importBatchIds } } });
         }
         if (userIds.length) {
           await prisma.user.deleteMany({ where: { id: { in: userIds } } });

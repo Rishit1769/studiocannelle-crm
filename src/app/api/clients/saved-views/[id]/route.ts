@@ -1,6 +1,6 @@
 import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
 import { requireRequestAdmin } from "@/server/permissions";
-import { updateSavedViewSchema } from "@/lib/validation/clients";
+import { deleteSavedViewSchema, updateSavedViewSchema } from "@/lib/validation/clients";
 import {
   deleteSavedView,
   updateSavedView,
@@ -39,7 +39,14 @@ export async function DELETE(request: Request, context: RouteContext) {
     const { session, prisma } = await requireRequestAdmin(request);
     const { id } = await context.params;
     const viewId = parseRouteId(id);
-    const result = await deleteSavedView(prisma, { userId: session.userId }, viewId);
+    const body = await readJsonBody(request);
+    const input = deleteSavedViewSchema.parse(body);
+    const result = await deleteSavedView(
+      prisma,
+      { userId: session.userId },
+      viewId,
+      input,
+    );
     return jsonNoStore(result);
   } catch (error) {
     return handleClientsError(error);

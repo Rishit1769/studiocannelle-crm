@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   createClientSchema,
   createSavedViewSchema,
+  deleteSavedViewSchema,
   exportClientsQuerySchema,
   importCommitSchema,
   importPreviewSchema,
@@ -134,7 +135,36 @@ describe("saved view validation", () => {
       createSavedViewSchema.safeParse({ ...validView, columns: [] }).success,
     ).toBe(false);
     expect(updateSavedViewSchema.safeParse({}).success).toBe(false);
-    expect(updateSavedViewSchema.safeParse({ columns: validView.columns }).success).toBe(true);
+    expect(
+      updateSavedViewSchema.safeParse({
+        expectedUpdatedAt: "2027-01-01T00:00:00.000Z",
+        columns: validView.columns,
+      }).success,
+    ).toBe(true);
+    expect(
+      updateSavedViewSchema.safeParse({
+        columns: validView.columns,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateSavedViewSchema.safeParse({
+        expectedUpdatedAt: "not-a-date",
+        columns: validView.columns,
+      }).success,
+    ).toBe(false);
+    expect(
+      updateSavedViewSchema.safeParse({
+        expectedUpdatedAt: "2027-01-01T00:00:00.000Z",
+      }).success,
+    ).toBe(false);
+    expect(
+      deleteSavedViewSchema.safeParse({ expectedUpdatedAt: "2027-01-01T00:00:00Z" })
+        .success,
+    ).toBe(true);
+    expect(deleteSavedViewSchema.safeParse({}).success).toBe(false);
+    expect(
+      deleteSavedViewSchema.safeParse({ expectedUpdatedAt: "not-a-date" }).success,
+    ).toBe(false);
   });
 });
 

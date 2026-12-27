@@ -278,6 +278,35 @@ test("desktop quick edit, saved views CRUD and do-not-contact guard", async ({
     ).toBeVisible();
     await expect(page.getByRole("button", { name: renamedView, exact: true })).toBeVisible();
 
+    // A concurrent external edit advances updatedAt; the stale UI token must be
+    // rejected with 409, reload the latest views, and allow a clean retry.
+    const listForRace = await context.request.get(`${origin}/api/clients/saved-views`);
+    expect(listForRace.ok()).toBe(true);
+    const raceView = (
+      (await listForRace.json()) as {
+        views?: Array<{ id: string; name: string; updatedAt: string }>;
+      }
+    ).views?.find((view) => view.name === renamedView);
+    expect(raceView).toBeTruthy();
+    const externalPatch = await context.request.patch(
+      `${origin}/api/clients/saved-views/${encodeURIComponent(raceView!.id)}`,
+      {
+        headers: { Origin: origin, "Content-Type": "application/json" },
+        data: {
+          expectedUpdatedAt: raceView!.updatedAt,
+          sort: { by: "nextActionAt", order: "asc" },
+        },
+      },
+    );
+    expect(externalPatch.status()).toBe(200);
+    await page.getByLabel("Saved view name").fill(renamedView);
+    await page.getByRole("button", { name: "Update view" }).click();
+    await expect(page.getByText(/changed elsewhere/)).toBeVisible();
+    await page.getByRole("button", { name: "Update view" }).click();
+    await expect(
+      page.getByText(new RegExp(`Saved view "${renamedView}" updated\\.`)),
+    ).toBeVisible();
+
     await page
       .getByRole("group", { name: "Default views" })
       .getByRole("button", { name: "All", exact: true })
@@ -310,14 +339,16 @@ test("desktop quick edit, saved views CRUD and do-not-contact guard", async ({
       try {
         const response = await context.request.get(`${origin}/api/clients/saved-views`);
         if (response.ok()) {
-          const data = (await response.json()) as { views?: Array<{ id: string; name: string }> };
+          const data = (await response.json()) as {
+            views?: Array<{ id: string; name: string; updatedAt: string }>;
+          };
           for (const view of data.views ?? []) {
             if (view.name === viewName || view.name === renamedView) {
               await context.request.delete(
                 `${origin}/api/clients/saved-views/${encodeURIComponent(view.id)}`,
                 {
                   headers: { Origin: origin, "Content-Type": "application/json" },
-                  data: {},
+                  data: { expectedUpdatedAt: view.updatedAt },
                 },
               );
             }
@@ -359,6 +390,11 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     password,
   });
   const brandName = `Synthetic Import Brand ${tag}`;
+  const contactName = "Imported Contact";
+  const contactEmail = `imported-contact-${tag}@example.test`;
+  const contactPhone = `+91 9${String(Date.now()).slice(-9)}`;
+  const batchIds: string[] = [];
+  const importedClientIds: string[] = [];
   let context: BrowserContext | null = null;
   try {
     context = await browser.newContext({
@@ -369,105 +405,82 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     const page = await context.newPage();
     await signIn(page, origin, email, password);
 
-    await page.route("**/api/clients/import/preview", async (route) => {
-      const body = route.request().postDataJSON() as {
-        csv?: string;
-        mapping?: Record<string, string | null>;
-      };
-      const mapped = body.mapping;
-      const mapping = mapped
-        ? {
-            Company: "brandName",
-            Contact: "contactName",
-            Phone: "contactPhone",
-            Owner: "ownerEmail",
-          }
-        : { Phone: "contactPhone", Owner: "ownerEmail" };
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          batchId: `batch-mock-${tag}`,
-          sourceName: null,
-          headers: ["Company", "Contact", "Phone", "Owner"],
-          mapping,
-          rowCount: 1,
-          skippedBlankRows: 0,
-          validRowCount: mapped ? 1 : 0,
-          errorRowCount: mapped ? 0 : 1,
-          duplicateRowCount: 0,
-          rows: [
-            {
-              rowNumber: 2,
-              values: {
-                brandName,
-                contactName: "Imported Contact",
-                contactPhone: "+91 90000 55555",
-                ownerEmail: email,
-              },
-              errors: mapped
-                ? []
-                : [
-                    {
-                      rowNumber: 2,
-                      field: "brandName",
-                      code: "BRAND_NAME_REQUIRED",
-                      message: "Brand name is required.",
-                    },
-                  ],
-              duplicateWarnings: [],
-              valid: Boolean(mapped),
-            },
-          ],
-        }),
-      });
-    });
-    await page.route("**/api/clients/import/commit", async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          batchId: `batch-mock-${tag}`,
-          state: "COMPLETED",
-          totalRows: 1,
-          processedRows: 1,
-          failedRows: 0,
-          importedClientIds: ["synthetic-imported-client"],
-          errors: [],
-          duplicateWarnings: [],
-          retried: false,
-        }),
-      });
-    });
-
     await page.goto(`${origin}/clients/import`);
     await expect(
       page.getByRole("heading", { name: "Import clients CSV", level: 1 }),
     ).toBeVisible();
-    const csv = `Company,Contact,Phone,Owner\n${brandName},Imported Contact,+91 90000 55555,${email}`;
+    const csv = `Brand Name,Contact,Contact Phone,Contact Email,Owner,Next Action,Next Action At\n${brandName},${contactName},${contactPhone},${contactEmail},${email},Call imported lead,2030-01-01T10:00:00.000Z`;
     await page.getByLabel("CSV content").fill(csv);
+
+    const firstPreviewPromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/clients/import/preview") &&
+        response.request().method() === "POST",
+    );
     await page.getByRole("button", { name: "Preview CSV" }).click();
+    const firstPreview = await firstPreviewPromise;
+    expect(firstPreview.status()).toBe(200);
+    const firstPreviewBody = (await firstPreview.json()) as { batchId: string };
+    expect(firstPreviewBody.batchId).toBeTruthy();
+    batchIds.push(firstPreviewBody.batchId);
+
     await expect(page.getByRole("heading", { name: "2. Column mapping" })).toBeVisible();
-    await page.getByLabel("Company").selectOption("brandName");
     await page.getByLabel("Contact", { exact: true }).selectOption("contactName");
     await expect(
       page.getByText("Mapping changed. Apply the mapping to refresh the preview before committing."),
     ).toBeVisible();
+    const rePreviewPromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/clients/import/preview") &&
+        response.request().method() === "POST",
+    );
     await page.getByRole("button", { name: "Apply mapping & re-preview" }).click();
+    const rePreview = await rePreviewPromise;
+    expect(rePreview.status()).toBe(200);
+    const rePreviewBody = (await rePreview.json()) as { batchId: string };
+    expect(rePreviewBody.batchId).toBeTruthy();
+    expect(rePreviewBody.batchId).not.toBe(firstPreviewBody.batchId);
+    batchIds.push(rePreviewBody.batchId);
+
     await expect(page.getByText(/1 valid · 0 with errors/)).toBeVisible();
     await page.getByLabel(/I have reviewed the preview/).check();
+    const commitPromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/clients/import/commit") &&
+        response.request().method() === "POST",
+    );
     await page.getByRole("button", { name: "Commit import" }).click();
+    const commit = await commitPromise;
+    expect(commit.status()).toBe(200);
+    const commitBody = (await commit.json()) as {
+      state: string;
+      importedClientIds: string[];
+    };
+    expect(commitBody.state).toBe("COMPLETED");
+    expect(commitBody.importedClientIds).toHaveLength(1);
+    importedClientIds.push(...commitBody.importedClientIds);
+    const importedClientId = commitBody.importedClientIds[0]!;
+
     await expect(page.getByText(/Import completed: 1 of 1 rows imported/)).toBeVisible();
     await expect(page.getByRole("link", { name: "Imported client 1" })).toHaveAttribute(
       "href",
-      "/clients/synthetic-imported-client",
+      `/clients/${importedClientId}`,
     );
+
+    await page.goto(`${origin}/clients/${encodeURIComponent(importedClientId)}`);
+    await expect(page.getByRole("heading", { name: brandName, level: 1 })).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(page.getByText(contactName).first()).toBeVisible();
+    await expect(page.getByText(contactEmail).first()).toBeVisible();
   } finally {
     if (context) await context.close();
     const cleanup = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
       userIds: [created.id],
       emails: [email],
       rateKeys,
+      ...(importedClientIds.length > 0 ? { clientIds: importedClientIds } : {}),
+      ...(batchIds.length > 0 ? { importBatchIds: batchIds } : {}),
     });
     expect(cleanup.ok).toBe(true);
     expect(cleanup.remainingRateKeys).toBe(0);

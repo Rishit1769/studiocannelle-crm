@@ -1,5 +1,6 @@
 import type {
   CreateSavedViewInput,
+  DeleteSavedViewInput,
   UpdateSavedViewInput,
 } from "@/lib/validation/clients";
 import { ClientServiceError } from "./errors";
@@ -61,6 +62,18 @@ function nameTaken(): ClientServiceError {
   );
 }
 
+function staleSavedView(): ClientServiceError {
+  return new ClientServiceError(
+    409,
+    "STALE_VERSION",
+    "This saved view was changed elsewhere. Reload and try again.",
+  );
+}
+
+function notFoundSavedView(): ClientServiceError {
+  return new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+}
+
 export async function listSavedViews(
   db: ClientsDb,
   actor: ClientActor,
@@ -110,7 +123,7 @@ export async function updateSavedView(
     where: { id: viewId, userId: actor.userId },
   })) as SavedViewRow | null;
   if (!current) {
-    throw new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+    throw notFoundSavedView();
   }
   if (input.name !== undefined && input.name !== current.name) {
     const conflict = (await db.savedView.findFirst({
@@ -124,13 +137,33 @@ export async function updateSavedView(
   if (input.filters !== undefined) data.filters = input.filters;
   if (input.columns !== undefined) data.columns = input.columns;
   if (input.sort !== undefined) data.order = input.sort;
+  // Guarantee the optimistic-concurrency token always advances, even when two
+  // writes land in the same millisecond.
+  data.updatedAt = new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1));
   try {
-    const updated = (await db.savedView.update({
-      where: { id: viewId },
+    const result = await db.savedView.updateMany({
+      where: {
+        id: viewId,
+        userId: actor.userId,
+        updatedAt: input.expectedUpdatedAt,
+      },
       data,
-    })) as SavedViewRow;
+    });
+    if (Number(result.count) !== 1) {
+      const exists = (await db.savedView.findFirst({
+        where: { id: viewId, userId: actor.userId },
+        select: { id: true },
+      })) as { id: string } | null;
+      if (!exists) throw notFoundSavedView();
+      throw staleSavedView();
+    }
+    const updated = (await db.savedView.findFirst({
+      where: { id: viewId, userId: actor.userId },
+    })) as SavedViewRow | null;
+    if (!updated) throw notFoundSavedView();
     return { view: mapSavedView(updated) };
   } catch (error) {
+    if (error instanceof ClientServiceError) throw error;
     if (isUniqueConflict(error)) throw nameTaken();
     throw error;
   }
@@ -140,12 +173,24 @@ export async function deleteSavedView(
   db: ClientsDb,
   actor: ClientActor,
   viewId: string,
+  input: DeleteSavedViewInput,
 ): Promise<{ ok: true }> {
   const result = await db.savedView.deleteMany({
-    where: { id: viewId, userId: actor.userId },
+    where: {
+      id: viewId,
+      userId: actor.userId,
+      updatedAt: input.expectedUpdatedAt,
+    },
   });
-  if (Number(result.count) !== 1) {
-    throw new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+  if (Number(result.count) === 1) {
+    return { ok: true };
   }
-  return { ok: true };
+  const exists = (await db.savedView.findFirst({
+    where: { id: viewId, userId: actor.userId },
+    select: { id: true },
+  })) as { id: string } | null;
+  if (!exists) {
+    throw notFoundSavedView();
+  }
+  throw staleSavedView();
 }
