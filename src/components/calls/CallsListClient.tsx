@@ -36,7 +36,7 @@ export function CallsListClient({
   if (clientId) params.set("clientId", clientId);
   if (unseen) params.set("unseen", "true");
   const listUrl = `/api/calls?${params.toString()}`;
-  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000 });
+  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000, realtime: true });
 
   useEffect(() => {
     const next = new URLSearchParams();

@@ -1,9 +1,23 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "studiocanelle-crm",
-  "main": ".open-next/worker.js",
+  "main": "./worker.ts",
   "compatibility_date": "2026-12-20",
   "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CALL_REALTIME",
+        "class_name": "CallRealtimeHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1-call-realtime",
+      "new_sqlite_classes": ["CallRealtimeHub"]
+    }
+  ],
   "assets": {
     "directory": ".open-next/assets",
     "binding": "ASSETS"

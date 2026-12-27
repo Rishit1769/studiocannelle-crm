@@ -13,17 +13,19 @@ import type { CallMembers, CallNoteList } from "./types";
  */
 export function CallNotesPanel({
   clientId,
+  doNotContact = false,
   limit = 5,
   title = "Call notes",
 }: {
   clientId: string;
+  doNotContact?: boolean;
   limit?: number;
   title?: string;
 }) {
   const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
   const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
   const url = `/api/calls?clientId=${encodeURIComponent(clientId)}&page=1&pageSize=${limit}`;
-  const notes = usePolling<CallNoteList>(url, { intervalMs: 4000 });
+  const notes = usePolling<CallNoteList>(url, { intervalMs: 4000, realtime: true });
 
   return (
     <section aria-label={title} className="space-y-3 rounded-lg border p-4">
@@ -37,12 +39,18 @@ export function CallNotesPanel({
           ) : null}
         </div>
         <div className="flex flex-wrap gap-2">
-          <Link
-            href={`/calls/new?clientId=${encodeURIComponent(clientId)}`}
-            className="inline-flex min-h-9 items-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90"
-          >
-            Log a call
-          </Link>
+          {doNotContact ? (
+            <span className="inline-flex min-h-9 items-center rounded-md border border-destructive/40 px-3 py-1.5 text-sm font-medium text-destructive">
+              Do not contact — call logging blocked
+            </span>
+          ) : (
+            <Link
+              href={`/calls/new?clientId=${encodeURIComponent(clientId)}`}
+              className="inline-flex min-h-9 items-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90"
+            >
+              Log a call
+            </Link>
+          )}
           <Link
             href={`/calls?clientId=${encodeURIComponent(clientId)}`}
             className="inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted"

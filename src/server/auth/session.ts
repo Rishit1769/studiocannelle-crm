@@ -18,7 +18,61 @@ export type AuthSession = {
   expiresAt: Date;
 };
 
-type JwtClaims = { userId: string; sessionId: string; sessionToken: string };
+type JwtClaims = {
+  userId: string;
+  sessionId: string;
+  sessionToken: string;
+  expiresAt: Date;
+};
+
+/**
+ * Minimized credential safe to persist in a Durable Object socket attachment:
+ * validated non-bearer session/user ids, the effective expiry bounded by both
+ * the original JWT `exp` and the stored MySQL session expiry, and a SHA-256
+ * hash of the opaque session token used only for equality checks. Raw JWTs and
+ * raw session tokens must never be stored or forwarded to the DO.
+ */
+export type RealtimeSessionCredential = {
+  sessionId: string;
+  userId: string;
+  expiresAt: number;
+  tokenHash: string;
+};
+
+function isValidRealtimeCredential(value: unknown): value is RealtimeSessionCredential {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  if (typeof record.sessionId !== "string" || !record.sessionId || record.sessionId.length > 191) {
+    return false;
+  }
+  if (typeof record.userId !== "string" || !record.userId || record.userId.length > 191) {
+    return false;
+  }
+  if (
+    typeof record.expiresAt !== "number" ||
+    !Number.isFinite(record.expiresAt) ||
+    !Number.isInteger(record.expiresAt) ||
+    record.expiresAt <= 0
+  ) {
+    return false;
+  }
+  if (typeof record.tokenHash !== "string" || !/^[0-9a-f]{64}$/.test(record.tokenHash)) {
+    return false;
+  }
+  return true;
+}
+
+export function parseRealtimeSessionCredential(
+  value: unknown,
+): RealtimeSessionCredential | null {
+  if (!isValidRealtimeCredential(value)) return null;
+  return {
+    sessionId: value.sessionId,
+    userId: value.userId,
+    expiresAt: value.expiresAt,
+    tokenHash: value.tokenHash,
+  };
+}
 
 export async function issueSessionJwt(input: {
   userId: string;
@@ -61,7 +115,12 @@ export async function verifySessionJwt(input: {
     if (typeof sub !== "string" || !sub) return null;
     if (typeof sid !== "string" || !sid) return null;
     if (typeof st !== "string" || st.length < 32) return null;
-    return { userId: sub, sessionId: sid, sessionToken: st };
+    return {
+      userId: sub,
+      sessionId: sid,
+      sessionToken: st,
+      expiresAt: new Date(exp * 1000),
+    };
   } catch {
     return null;
   }
@@ -96,6 +155,42 @@ export async function issueSession(
   return { sessionId: session.id, token, expiresAt };
 }
 
+type VerifiedSessionRow = {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  revokedAt: Date | null;
+  expiresAt: Date;
+  user: {
+    id: string;
+    email: string;
+    name: string;
+    state: string;
+    role: string;
+  };
+};
+
+async function loadVerifiedSession(
+  db: AuthDb,
+  input: { token: string; secret: string; salt: string; now?: Date },
+): Promise<{ session: VerifiedSessionRow; claims: JwtClaims; tokenHash: string } | null> {
+  const now = input.now ?? new Date();
+  const claims = await verifySessionJwt({ ...input, now });
+  if (!claims) return null;
+  const tokenHash = await hashAuthToken(claims.sessionToken);
+  const session = (await db.session.findUnique({
+    where: { tokenHash },
+    include: { user: true },
+  })) as VerifiedSessionRow | null;
+  if (!session) return null;
+  if (session.id !== claims.sessionId || session.userId !== claims.userId) return null;
+  if (session.revokedAt) return null;
+  if (session.expiresAt.getTime() <= now.getTime()) return null;
+  if (session.user.state !== "ACTIVE") return null;
+  if (session.user.role !== "ADMIN") return null;
+  return { session, claims, tokenHash };
+}
+
 /**
  * Verify a session JWT and the matching hashed session row. Every protected
  * operation must call this (or a wrapper) so revocation, expiry and active
@@ -105,20 +200,9 @@ export async function verifySession(
   db: AuthDb,
   input: { token: string; secret: string; salt: string; now?: Date },
 ): Promise<AuthSession | null> {
-  const now = input.now ?? new Date();
-  const claims = await verifySessionJwt({ ...input, now });
-  if (!claims) return null;
-  const tokenHash = await hashAuthToken(claims.sessionToken);
-  const session = await db.session.findUnique({
-    where: { tokenHash },
-    include: { user: true },
-  });
-  if (!session) return null;
-  if (session.id !== claims.sessionId || session.userId !== claims.userId) return null;
-  if (session.revokedAt) return null;
-  if (session.expiresAt.getTime() <= now.getTime()) return null;
-  if (session.user.state !== "ACTIVE") return null;
-  if (session.user.role !== "ADMIN") return null;
+  const verified = await loadVerifiedSession(db, input);
+  if (!verified) return null;
+  const { session } = verified;
   return {
     sessionId: session.id,
     userId: session.user.id,
@@ -127,6 +211,62 @@ export async function verifySession(
     role: "ADMIN",
     expiresAt: session.expiresAt,
   };
+}
+
+/**
+ * Initial realtime authorization: verify the JWT (including its `exp`) and the
+ * matching MySQL session row once, then return only the minimized durable
+ * credential. The effective expiry is the earlier of the original JWT expiry
+ * and the stored session expiry, so later checks cannot outlive the JWT.
+ */
+export async function verifyRealtimeCredential(
+  db: AuthDb,
+  input: { token: string; secret: string; salt: string; now?: Date },
+): Promise<RealtimeSessionCredential | null> {
+  const verified = await loadVerifiedSession(db, input);
+  if (!verified) return null;
+  const { session, claims, tokenHash } = verified;
+  const dbExpiry = session.expiresAt.getTime();
+  const jwtExpiry = claims.expiresAt.getTime();
+  return {
+    sessionId: session.id,
+    userId: session.userId,
+    expiresAt: Math.min(dbExpiry, jwtExpiry),
+    tokenHash,
+  };
+}
+
+/**
+ * Re-check a previously minimized realtime credential against MySQL by session
+ * id on every broadcast. Enforces user identity, hashed-token equality,
+ * revocation, stored session expiry, the original JWT expiry bound captured at
+ * connect time, and active ADMIN membership. Fails closed on any error.
+ */
+export async function verifyRealtimeSessionBinding(
+  db: AuthDb,
+  input: unknown,
+  options: { now?: Date } = {},
+): Promise<boolean> {
+  const credential = parseRealtimeSessionCredential(input);
+  if (!credential) return false;
+  const now = options.now ?? new Date();
+  if (credential.expiresAt <= now.getTime()) return false;
+  try {
+    const session = await db.session.findUnique({
+      where: { id: credential.sessionId },
+      include: { user: true },
+    });
+    if (!session) return false;
+    if (session.userId !== credential.userId) return false;
+    if (session.tokenHash !== credential.tokenHash) return false;
+    if (session.revokedAt) return false;
+    if (session.expiresAt.getTime() <= now.getTime()) return false;
+    if (session.user.state !== "ACTIVE") return false;
+    if (session.user.role !== "ADMIN") return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

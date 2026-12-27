@@ -561,7 +561,9 @@ export function ClientDetailClient({
           </>
         ) : null}
 
-        {tab === "call-notes" ? <CallNotesPanel clientId={client.id} /> : null}
+        {tab === "call-notes" ? (
+          <CallNotesPanel clientId={client.id} doNotContact={client.doNotContact} />
+        ) : null}
         {tab === "files" ? <ClientFilesPanel clientId={client.id} /> : null}
         {tab === "activity" ? <ClientActivityTab client={client} timeZone={timeZone} /> : null}
       </div>

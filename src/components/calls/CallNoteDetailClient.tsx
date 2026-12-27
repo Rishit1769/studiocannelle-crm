@@ -43,10 +43,11 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
   const notePoll = usePolling<{ note: CallNote }>(`/api/calls/${encodeURIComponent(noteId)}`, {
     intervalMs: 4000,
     enabled: !noteTrashed,
+    realtime: true,
   });
   const commentsPoll = usePolling<CallCommentList>(
     `/api/calls/${encodeURIComponent(noteId)}/comments?page=1&pageSize=50`,
-    { intervalMs: 4000, enabled: !noteTrashed },
+    { intervalMs: 4000, enabled: !noteTrashed, realtime: true },
   );
   const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
 

@@ -3,6 +3,7 @@ import { requireRequestAdmin } from "@/server/permissions";
 import { permanentlyDeleteRecord } from "@/server/services/trash";
 import { permanentDeleteSchema } from "@/lib/validation/trash";
 import { resolveAttachmentStorage } from "@/server/storage";
+import { notifyTrashInvalidation } from "@/server/realtime/notify";
 import { handleTrashError, readJsonBody } from "../_http";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +23,7 @@ export async function POST(request: Request) {
       input,
       storage ? { storage } : {},
     );
+    await notifyTrashInvalidation(result.entityType);
     return jsonNoStore(result);
   } catch (error) {
     return handleTrashError(error);

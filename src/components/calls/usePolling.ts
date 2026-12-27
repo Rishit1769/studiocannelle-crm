@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { parseCallInvalidationEvent } from "@/server/realtime/protocol";
 
 type PollingState<T> = {
   url: string | null;
@@ -36,18 +37,21 @@ async function readErrorMessage(response: Response, fallback: string): Promise<s
 }
 
 /**
- * Visible-page polling fallback for approved realtime slice. Polls every few
- * seconds while the tab is visible, pauses on hidden tabs, refreshes on
- * focus/visibility/online/reconnect, keeps previous data while refreshing (no
- * UI jump), cancels on unmount, stops permanently and clears cached protected
- * data on 401/403, and clears deleted records on 404.
+ * Visible-page polling fallback plus optional authenticated realtime
+ * invalidation. Polls every few seconds while the tab is visible, pauses on
+ * hidden tabs, refreshes on focus/visibility/online/reconnect, receives only
+ * generic call invalidations over /api/realtime and refetches from the
+ * authoritative HTTP API, reconnects with bounded backoff, keeps previous
+ * data while refreshing, cancels on unmount, stops permanently and clears
+ * cached protected data on 401/403, and clears deleted records on 404.
  */
 export function usePolling<T>(
   url: string | null,
-  options: { intervalMs?: number; enabled?: boolean } = {},
+  options: { intervalMs?: number; enabled?: boolean; realtime?: boolean } = {},
 ): PollingResult<T> {
   const intervalMs = options.intervalMs ?? 4000;
   const enabled = options.enabled ?? true;
+  const realtime = options.realtime ?? false;
   const [state, setState] = useState<PollingState<T>>({
     url: null,
     data: null,
@@ -67,11 +71,37 @@ export function usePolling<T>(
     let inFlight = false;
     let controller: AbortController | null = null;
     let timer: number | null = null;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
 
     const clearTimer = () => {
       if (timer !== null) {
         window.clearTimeout(timer);
         timer = null;
+      }
+    };
+
+    const clearReconnect = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const closeSocket = () => {
+      clearReconnect();
+      const current = socket;
+      socket = null;
+      if (!current) return;
+      current.onopen = null;
+      current.onmessage = null;
+      current.onerror = null;
+      current.onclose = null;
+      try {
+        current.close();
+      } catch {
+        // Socket already closed.
       }
     };
 
@@ -84,6 +114,63 @@ export function usePolling<T>(
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         void run(true);
       }, intervalMs);
+    };
+
+    const scheduleReconnect = () => {
+      if (!realtime || cancelled || stopped) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (reconnectTimer !== null) return;
+      const delay =
+        Math.min(30000, 1000 * 2 ** Math.min(reconnectAttempt, 5)) +
+        Math.floor(Math.random() * 250);
+      reconnectAttempt += 1;
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connectSocket();
+      }, delay);
+    };
+
+    const connectSocket = () => {
+      if (!realtime || cancelled || stopped) return;
+      if (typeof window === "undefined" || typeof WebSocket === "undefined") return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (
+        socket &&
+        (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
+      const scheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const nextSocket = new WebSocket(`${scheme}//${window.location.host}/api/realtime`);
+      socket = nextSocket;
+      nextSocket.onopen = () => {
+        if (cancelled || stopped || socket !== nextSocket) return;
+        reconnectAttempt = 0;
+        // Refetch on every open so invalidations missed while disconnected or
+        // hidden are recovered from MySQL.
+        void run(true);
+      };
+      nextSocket.onmessage = (event) => {
+        if (cancelled || stopped || socket !== nextSocket) return;
+        if (typeof event.data !== "string") return;
+        if (!parseCallInvalidationEvent(event.data)) return;
+        void run(true);
+      };
+      nextSocket.onerror = () => {
+        // The close handler performs cleanup and reconnection/backoff.
+      };
+      nextSocket.onclose = (event) => {
+        if (socket === nextSocket) socket = null;
+        if (cancelled || stopped) return;
+        if (event.code === 4401 || event.code === 4403) {
+          // Authorization was revoked/expired: let the authoritative API
+          // report 401/403 (which clears cached protected data) instead of
+          // hammering reconnects.
+          void run(true);
+          return;
+        }
+        scheduleReconnect();
+      };
     };
 
     const run = async (silent: boolean) => {
@@ -103,6 +190,7 @@ export function usePolling<T>(
         if (cancelled) return;
         if (response.status === 401 || response.status === 403) {
           stopped = true;
+          closeSocket();
           // Clear cached protected data immediately so it cannot remain on screen.
           setState({
             url,
@@ -115,6 +203,7 @@ export function usePolling<T>(
         }
         if (response.status === 404) {
           stopped = true;
+          closeSocket();
           const message = await readErrorMessage(response, "This record is no longer available.");
           if (cancelled) return;
           setState({
@@ -163,12 +252,17 @@ export function usePolling<T>(
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
         void run(true);
+        connectSocket();
       } else {
         clearTimer();
+        closeSocket();
       }
     };
     const onOnline = () => {
-      if (document.visibilityState === "visible") void run(true);
+      if (document.visibilityState === "visible") {
+        void run(true);
+        connectSocket();
+      }
     };
 
     window.addEventListener("focus", onFocus);
@@ -177,18 +271,20 @@ export function usePolling<T>(
 
     if (typeof document === "undefined" || document.visibilityState !== "hidden") {
       void run(false);
+      connectSocket();
     }
 
     return () => {
       cancelled = true;
       clearTimer();
+      closeSocket();
       controller?.abort();
       runRef.current = null;
       window.removeEventListener("focus", onFocus);
       window.removeEventListener("online", onOnline);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [url, intervalMs, enabled]);
+  }, [url, intervalMs, enabled, realtime]);
 
   const refresh = useCallback(() => {
     runRef.current?.(true);
