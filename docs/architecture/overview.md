@@ -19,7 +19,7 @@ only ever runs from a controlled Node runner with `DIRECT_DATABASE_URL`.
 
 | Path | What lives there |
 |---|---|
-| `src/app` | Pages and route handlers. `(auth)` is public, `(workspace)` needs a session. |
+| `src/app` | Pages and route handlers. `(auth)` and `portal` are public, `(workspace)` needs a session. |
 | `src/components` | React components. `ui/` holds the shadcn/ui primitives. |
 | `src/server/services` | Business rules. Routes call these; they take the database as an argument. |
 | `src/server/api` | Route table and dispatcher behind `/api/work/*`. |
@@ -38,5 +38,8 @@ only ever runs from a controlled Node runner with `DIRECT_DATABASE_URL`.
 - Account changes made in the app require the administrator's password.
 - Outside services (Google, Resend, Anthropic) are optional and switched on by
   environment variables. AI summaries are drafts until a person accepts them.
+
+- Client portal links grant read access to one project and carry no role
+  (`docs/decisions/0002-client-portal-time-invoices.md`).
 
 See also `docs/decisions/` and `docs/runbooks/`.

@@ -12,6 +12,8 @@ Date: 2026-12-28. Branch `phase-2-4`. Latest migration
   reviewed AI summary drafts.
 - Follow-up: shadcn/ui primitives, editable studio name, stage names and Trash
   retention, in-app member management, local demo seed, architecture notes.
+- Later items: time tracking, project delivery status, read-only client portal
+  links, invoice and payment tracking.
 
 ## Evidence (local)
 
@@ -20,8 +22,8 @@ Date: 2026-12-28. Branch `phase-2-4`. Latest migration
 | Prisma schema validation, typecheck | pass |
 | Lint | 0 errors, 7 earlier warnings |
 | Unit | 117/117 |
-| Integration (isolated MySQL) | 113/113 |
-| Chromium E2E | 25/25 |
+| Integration (isolated MySQL) | 116/116 |
+| Chromium E2E | 26/26 |
 | Next and OpenNext builds | pass; Turbopack reports one file-pattern warning |
 | Local workerd smoke | pass, including the cron `scheduled` handler |
 | Encrypted backup/restore drill | 6 migrations, 44 tables, 63 foreign keys, pass |
@@ -34,11 +36,10 @@ Date: 2026-12-28. Branch `phase-2-4`. Latest migration
 - GitHub CI has not run on this branch.
 - The 2-second target was timed on a local database and server with 5,000
   synthetic leads (no related calls, tasks or events), not on a deployment.
-- The backup drill was last run before the follow-up, which adds no migration.
 
 ## Known limitations
 
 See `docs/decisions/0001-phase-2-4.md` and `docs/runbooks/integrations.md`.
 
-Left out on purpose: time tracking and accounting (optional or out of scope in
-the plan) and a client portal (needs its own access model first).
+Not built: a general ledger or tax accounting (the plan excludes it) and client
+sign-in, uploads or approvals.

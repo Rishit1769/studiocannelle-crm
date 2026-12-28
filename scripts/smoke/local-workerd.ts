@@ -471,6 +471,13 @@ async function main(): Promise<void> {
     assert(healthy, `Local Worker did not become healthy in time.\n${tail(serverOutput)}`);
     process.stdout.write("PASS local workerd health endpoint (HTTP 200, status ok)\n");
 
+    const portal = await fetch(`${baseUrl}/portal/not-a-real-token`, { signal: AbortSignal.timeout(30_000) });
+    assert(
+      portal.status === 200 && (await portal.text()).includes("This link is not available"),
+      `portal page failed in workerd (${portal.status})\n${tail(serverOutput)}`,
+    );
+    process.stdout.write("PASS client portal page rejects an unknown token in workerd\n");
+
     // 4. Synthetic active account + direct Node client for exact cleanup.
     prisma = createNodePrismaClient(testDbUrl);
     const user = await prisma.user.create({

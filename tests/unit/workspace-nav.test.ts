@@ -13,6 +13,7 @@ describe("workspace navigation", () => {
       { href: "/proposals", label: "Proposals" },
       { href: "/projects", label: "Projects" },
       { href: "/reports", label: "Reports" },
+      { href: "/invoices", label: "Invoices" },
       { href: "/trash", label: "Trash" },
     ]);
     expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);

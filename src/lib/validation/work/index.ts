@@ -147,6 +147,7 @@ export const projectUpdateSchema = z.strictObject({
   ownerId: id.optional(),
   deadline: date.nullable().optional(),
   status: z.enum(PROJECT_STATUSES).optional(),
+  deliveryStatus: z.enum(["NOT_STARTED", "IN_PROGRESS", "IN_REVIEW", "DELIVERED"]).optional(),
 });
 export const milestoneCreateSchema = z.strictObject({ title, dueAt: date.nullable().optional() });
 export const milestoneUpdateSchema = z.strictObject({

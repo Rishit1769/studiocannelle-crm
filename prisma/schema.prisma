@@ -98,52 +98,54 @@ enum AttachmentStorageState {
 // ---------------------------------------------------------------------------
 
 model User {
-  id          String    @id @default(cuid())
-  email       String    @unique @db.VarChar(320)
-  name        String    @db.VarChar(200)
-  role        UserRole  @default(ADMIN)
-  state       UserState @default(PENDING)
-  timezone    String    @default("Asia/Kolkata") @db.VarChar(64)
-  passwordHash String?  @db.VarChar(512)
-  invitedAt   DateTime? @db.DateTime(3)
-  activatedAt DateTime? @db.DateTime(3)
-  createdAt   DateTime  @default(now()) @db.DateTime(3)
-  updatedAt   DateTime  @updatedAt @db.DateTime(3)
-  version     Int       @default(0)
+  id           String    @id @default(cuid())
+  email        String    @unique @db.VarChar(320)
+  name         String    @db.VarChar(200)
+  role         UserRole  @default(ADMIN)
+  state        UserState @default(PENDING)
+  timezone     String    @default("Asia/Kolkata") @db.VarChar(64)
+  passwordHash String?   @db.VarChar(512)
+  invitedAt    DateTime? @db.DateTime(3)
+  activatedAt  DateTime? @db.DateTime(3)
+  createdAt    DateTime  @default(now()) @db.DateTime(3)
+  updatedAt    DateTime  @updatedAt @db.DateTime(3)
+  version      Int       @default(0)
 
-  sessions      Session[]
-  accounts      Account[]
+  sessions Session[]
+  accounts Account[]
 
   ownedClients   Client[] @relation("ClientOwner")
   createdClients Client[] @relation("ClientCreatedBy")
   updatedClients Client[] @relation("ClientUpdatedBy")
   deletedClients Client[] @relation("ClientDeletedBy")
 
-  callLogs               CallLog[]         @relation("CallLogAuthor")
-  deletedCallLogs        CallLog[]         @relation("CallLogDeletedBy")
+  callLogs               CallLog[]          @relation("CallLogAuthor")
+  deletedCallLogs        CallLog[]          @relation("CallLogDeletedBy")
   callDrafts             CallDraft[]
   noteReads              NoteRead[]
-  comments               Comment[]         @relation("CommentAuthor")
-  deletedComments        Comment[]         @relation("CommentDeletedBy")
+  comments               Comment[]          @relation("CommentAuthor")
+  deletedComments        Comment[]          @relation("CommentDeletedBy")
   mentions               Mention[]
   stageHistory           StageHistory[]
   savedViews             SavedView[]
   workspaceSettingsEdits WorkspaceSetting[] @relation("WorkspaceSettingUpdatedBy")
   activityLogs           ActivityLog[]
   importBatches          ImportBatch[]
-  uploadedAttachments    Attachment[]      @relation("AttachmentUploadedBy")
-  deletedAttachments     Attachment[]      @relation("AttachmentDeletedBy")
-  deletedContacts        Contact[]         @relation("ContactDeletedBy")
+  uploadedAttachments    Attachment[]       @relation("AttachmentUploadedBy")
+  deletedAttachments     Attachment[]       @relation("AttachmentDeletedBy")
+  deletedContacts        Contact[]          @relation("ContactDeletedBy")
+
+  timeEntries TimeEntry[]
+
+  ownedProjects    Project[]               @relation("ProjectOwner")
+  assignedTasks    Task[]                  @relation("TaskAssignee")
+  taskComments     TaskComment[]
+  eventAttendances EventAttendee[]
+  notifications    Notification[]
+  notificationPref NotificationPreference?
+  integrations     IntegrationConnection[]
 
   @@index([state])
-
-  ownedProjects      Project[]                @relation("ProjectOwner")
-  assignedTasks      Task[]                   @relation("TaskAssignee")
-  taskComments       TaskComment[]
-  eventAttendances   EventAttendee[]
-  notifications      Notification[]
-  notificationPref   NotificationPreference?
-  integrations       IntegrationConnection[]
 }
 
 model Session {
@@ -220,36 +222,36 @@ model ClientCodeSequence {
 }
 
 model Client {
-  id                 String      @id @default(cuid())
-  clientCode         String      @unique @db.VarChar(16)
-  brandName          String      @db.VarChar(200)
-  normalizedBrandName String     @db.VarChar(200)
-  website            String?     @db.VarChar(500)
-  socialLinks        Json?
-  industry           String?     @db.VarChar(120)
-  city               String?     @db.VarChar(120)
-  source             String?     @db.VarChar(120)
-  stage              ClientStage @default(NEW)
-  priority           Priority    @default(WARM)
-  ownerId            String
-  estimatedValue     Decimal?    @db.Decimal(19, 4)
-  currency           String      @default("INR") @db.Char(3)
-  expectedCloseMonth String?     @db.VarChar(7)
-  nextAction         String?     @db.Text
-  nextActionAt       DateTime?   @db.DateTime(3)
-  lastContactedAt    DateTime?   @db.DateTime(3)
-  lostReason         LostReason?
-  lostReasonDetail   String?     @db.Text
-  doNotContact       Boolean     @default(false)
-  doNotContactReason String?     @db.Text
-  primaryContactId   String?     @unique
-  createdById        String?
-  updatedById        String?
-  deletedAt          DateTime?   @db.DateTime(3)
-  deletedById        String?
-  version            Int         @default(0)
-  createdAt          DateTime    @default(now()) @db.DateTime(3)
-  updatedAt          DateTime    @updatedAt @db.DateTime(3)
+  id                  String      @id @default(cuid())
+  clientCode          String      @unique @db.VarChar(16)
+  brandName           String      @db.VarChar(200)
+  normalizedBrandName String      @db.VarChar(200)
+  website             String?     @db.VarChar(500)
+  socialLinks         Json?
+  industry            String?     @db.VarChar(120)
+  city                String?     @db.VarChar(120)
+  source              String?     @db.VarChar(120)
+  stage               ClientStage @default(NEW)
+  priority            Priority    @default(WARM)
+  ownerId             String
+  estimatedValue      Decimal?    @db.Decimal(19, 4)
+  currency            String      @default("INR") @db.Char(3)
+  expectedCloseMonth  String?     @db.VarChar(7)
+  nextAction          String?     @db.Text
+  nextActionAt        DateTime?   @db.DateTime(3)
+  lastContactedAt     DateTime?   @db.DateTime(3)
+  lostReason          LostReason?
+  lostReasonDetail    String?     @db.Text
+  doNotContact        Boolean     @default(false)
+  doNotContactReason  String?     @db.Text
+  primaryContactId    String?     @unique
+  createdById         String?
+  updatedById         String?
+  deletedAt           DateTime?   @db.DateTime(3)
+  deletedById         String?
+  version             Int         @default(0)
+  createdAt           DateTime    @default(now()) @db.DateTime(3)
+  updatedAt           DateTime    @updatedAt @db.DateTime(3)
 
   owner          User     @relation("ClientOwner", fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   createdBy      User?    @relation("ClientCreatedBy", fields: [createdById], references: [id], onDelete: SetNull, onUpdate: Restrict)
@@ -257,12 +259,21 @@ model Client {
   deletedBy      User?    @relation("ClientDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
   primaryContact Contact? @relation("ClientPrimaryContact", fields: [primaryContactId], references: [id], onDelete: SetNull, onUpdate: Restrict)
 
-  contacts        Contact[]
-  clientServices  ClientService[]
-  callLogs        CallLog[]
-  callDrafts      CallDraft[]
-  stageHistory    StageHistory[]
-  attachments     Attachment[]
+  contacts       Contact[]
+  clientServices ClientService[]
+  callLogs       CallLog[]
+  callDrafts     CallDraft[]
+  stageHistory   StageHistory[]
+  attachments    Attachment[]
+
+  invoices Invoice[]
+
+  tasks     Task[]
+  events    Event[]
+  proposals Proposal[]
+  projects  Project[]
+  links     ClientLink[]
+  emails    ClientEmail[]
 
   @@index([stage])
   @@index([ownerId])
@@ -270,13 +281,6 @@ model Client {
   @@index([normalizedBrandName])
   @@index([nextActionAt])
   @@index([deletedAt])
-
-  tasks      Task[]
-  events     Event[]
-  proposals  Proposal[]
-  projects   Project[]
-  links      ClientLink[]
-  emails     ClientEmail[]
 }
 
 model Contact {
@@ -294,10 +298,10 @@ model Contact {
   createdAt       DateTime  @default(now()) @db.DateTime(3)
   updatedAt       DateTime  @updatedAt @db.DateTime(3)
 
-  client          Client   @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  deletedBy       User?    @relation("ContactDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
-  primaryForClient Client?  @relation("ClientPrimaryContact")
-  callLogs        CallLog[]
+  client           Client    @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy        User?     @relation("ContactDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  primaryForClient Client?   @relation("ClientPrimaryContact")
+  callLogs         CallLog[]
 
   @@index([clientId])
   @@index([normalizedPhone])
@@ -336,40 +340,40 @@ model ClientService {
 }
 
 model CallLog {
-  id              String      @id @default(cuid())
-  clientId        String
-  contactId       String
-  authorId        String
-  calledAt        DateTime    @db.DateTime(3)
-  outcome         CallOutcome
-  businessInfo    String?     @db.Text
-  discussion      String?     @db.Text
-  needs           String?     @db.Text
-  budgetTimeline  String?     @db.Text
-  objections      String?     @db.Text
-  nextAction      String?     @db.Text
-  nextActionAt    DateTime?   @db.DateTime(3)
-  needsTeamInput  Boolean     @default(false)
-  deletedAt       DateTime?   @db.DateTime(3)
-  deletedById     String?
-  version         Int         @default(0)
-  createdAt       DateTime    @default(now()) @db.DateTime(3)
-  updatedAt       DateTime    @updatedAt @db.DateTime(3)
+  id             String      @id @default(cuid())
+  clientId       String
+  contactId      String
+  authorId       String
+  calledAt       DateTime    @db.DateTime(3)
+  outcome        CallOutcome
+  businessInfo   String?     @db.Text
+  discussion     String?     @db.Text
+  needs          String?     @db.Text
+  budgetTimeline String?     @db.Text
+  objections     String?     @db.Text
+  nextAction     String?     @db.Text
+  nextActionAt   DateTime?   @db.DateTime(3)
+  needsTeamInput Boolean     @default(false)
+  deletedAt      DateTime?   @db.DateTime(3)
+  deletedById    String?
+  version        Int         @default(0)
+  createdAt      DateTime    @default(now()) @db.DateTime(3)
+  updatedAt      DateTime    @updatedAt @db.DateTime(3)
 
-  client    Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  client    Client  @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   contact   Contact @relation(fields: [contactId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  author    User   @relation("CallLogAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  deletedBy User?  @relation("CallLogDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  author    User    @relation("CallLogAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy User?   @relation("CallLogDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
 
-  comments Comment[]
+  comments  Comment[]
   noteReads NoteRead[]
+
+  summaryDraft AiSummaryDraft?
 
   @@index([clientId, calledAt])
   @@index([authorId, calledAt])
   @@index([nextActionAt])
   @@index([deletedAt])
-
-  summaryDraft AiSummaryDraft?
 }
 
 model CallDraft {
@@ -412,9 +416,9 @@ model Comment {
   createdAt   DateTime  @default(now()) @db.DateTime(3)
   updatedAt   DateTime  @updatedAt @db.DateTime(3)
 
-  author    User    @relation("CommentAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
-  deletedBy User?   @relation("CommentDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
-  callLog   CallLog @relation(fields: [callLogId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  author    User      @relation("CommentAuthor", fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  deletedBy User?     @relation("CommentDeletedBy", fields: [deletedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  callLog   CallLog   @relation(fields: [callLogId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   mentions  Mention[]
 
   @@index([callLogId])
@@ -501,22 +505,22 @@ model ImportBatch {
 }
 
 model Attachment {
-  id           String                  @id @default(cuid())
-  storageKey   String                  @unique @db.VarChar(512)
-  name         String                  @db.VarChar(255)
-  mimeType     String                  @db.VarChar(127)
-  sizeBytes    Int
-  clientId     String
-  uploadedById String
-  storageState AttachmentStorageState @default(READY)
+  id                   String                 @id @default(cuid())
+  storageKey           String                 @unique @db.VarChar(512)
+  name                 String                 @db.VarChar(255)
+  mimeType             String                 @db.VarChar(127)
+  sizeBytes            Int
+  clientId             String
+  uploadedById         String
+  storageState         AttachmentStorageState @default(READY)
   /// Durable lease for an in-flight PENDING upload. Null for READY rows and
   /// legacy rows; cleanup of an expired PENDING row is safe and idempotent.
-  uploadLeaseExpiresAt DateTime? @db.DateTime(3)
-  deletedAt    DateTime?               @db.DateTime(3)
-  deletedById  String?
-  version      Int                     @default(0)
-  createdAt    DateTime                @default(now()) @db.DateTime(3)
-  updatedAt    DateTime                @updatedAt @db.DateTime(3)
+  uploadLeaseExpiresAt DateTime?              @db.DateTime(3)
+  deletedAt            DateTime?              @db.DateTime(3)
+  deletedById          String?
+  version              Int                    @default(0)
+  createdAt            DateTime               @default(now()) @db.DateTime(3)
+  updatedAt            DateTime               @updatedAt @db.DateTime(3)
 
   client     Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
   uploadedBy User   @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
@@ -770,6 +774,11 @@ model Project {
   checklist  ChecklistItem[]
   files      WorkFile[]
 
+  deliveryStatus DeliveryStatus @default(NOT_STARTED)
+  timeEntries    TimeEntry[]
+  portalLinks    PortalLink[]
+  invoices       Invoice[]
+
   @@index([clientId])
   @@index([deadline])
   @@index([deletedAt])
@@ -915,13 +924,89 @@ model ClientEmail {
 }
 
 model AiSummaryDraft {
-  id           String    @id @default(cuid())
-  callLogId    String    @unique
-  body         String    @db.Text
+  id            String    @id @default(cuid())
+  callLogId     String    @unique
+  body          String    @db.Text
   requestedById String
-  reviewedById String?
-  reviewedAt   DateTime? @db.DateTime(3)
-  createdAt    DateTime  @default(now()) @db.DateTime(3)
+  reviewedById  String?
+  reviewedAt    DateTime? @db.DateTime(3)
+  createdAt     DateTime  @default(now()) @db.DateTime(3)
 
   callLog CallLog @relation(fields: [callLogId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+}
+
+enum DeliveryStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  IN_REVIEW
+  DELIVERED
+}
+
+model TimeEntry {
+  id        String    @id @default(cuid())
+  projectId String
+  userId    String
+  workDate  DateTime  @db.Date
+  minutes   Int
+  note      String    @default("") @db.VarChar(500)
+  deletedAt DateTime? @db.DateTime(3)
+  createdAt DateTime  @default(now()) @db.DateTime(3)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  user    User    @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([projectId, workDate])
+  @@index([userId])
+}
+
+/// Read-only access to one project for someone outside the studio. It is not a
+/// user account and carries no role.
+model PortalLink {
+  id           String    @id @default(cuid())
+  projectId    String
+  label        String    @db.VarChar(120)
+  tokenHash    String    @unique @db.VarChar(128)
+  expiresAt    DateTime  @db.DateTime(3)
+  revokedAt    DateTime? @db.DateTime(3)
+  lastViewedAt DateTime? @db.DateTime(3)
+  createdById  String
+  createdAt    DateTime  @default(now()) @db.DateTime(3)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([projectId])
+}
+
+enum InvoiceStatus {
+  DRAFT
+  SENT
+  PAID
+  VOID
+}
+
+/// Payment tracking only. The accounting record lives in external tools.
+model Invoice {
+  id          String        @id @default(cuid())
+  clientId    String
+  projectId   String?
+  number      String        @unique @db.VarChar(40)
+  amount      Decimal       @db.Decimal(19, 4)
+  currency    String        @db.VarChar(3)
+  status      InvoiceStatus @default(DRAFT)
+  issuedOn    DateTime?     @db.Date
+  dueOn       DateTime?     @db.Date
+  paidOn      DateTime?     @db.Date
+  externalUrl String?       @db.VarChar(500)
+  note        String        @default("") @db.VarChar(1000)
+  createdById String
+  version     Int           @default(0)
+  createdAt   DateTime      @default(now()) @db.DateTime(3)
+  updatedAt   DateTime      @updatedAt @db.DateTime(3)
+
+  client  Client   @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@index([clientId])
+  @@index([projectId])
+  @@index([status, dueOn])
 }

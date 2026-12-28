@@ -1,5 +1,6 @@
 "use client";
 
+import { DELIVERY_STATUSES } from "@/lib/validation/extras";
 import { retentionDays } from "@/lib/workspace-general";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -7,11 +8,13 @@ import { NativeSelect } from "@/components/ui/native-select";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { PortalAccess, TimeLog } from "./ProjectExtras";
 import type { ProjectSummary } from "./ProjectsClient";
 import { API, ChecklistEditor, Field, Files, Loading, PageHeader, Status, buttonClass, formatWhen, fromLocalInput, humanize, inputClass, send, toLocalInput, useAction, useLive, useOptions } from "./ui";
 
 type Milestone = { id: string; title: string; dueAt: string | null; state: string; version: number };
 type Project = ProjectSummary & {
+  deliveryStatus: string;
   milestones: Milestone[];
   checklist: { id: string; label: string; checked: boolean }[];
   tasks: { id: string; title: string; columnId: string; dueAt: string | null }[];
@@ -34,7 +37,7 @@ export function ProjectDetail({ id }: { id: string }) {
       <Link href="/projects" className="text-sm underline">← All projects</Link>
       <PageHeader
         title={project.name}
-        hint={`${project.client.brandName} · ${project.owner.name} · ${humanize(project.status)} · deadline ${formatWhen(project.deadline, zone)}`}
+        hint={`${project.client.brandName} · ${project.owner.name} · ${humanize(project.status)} · delivery ${humanize(project.deliveryStatus)} · deadline ${formatWhen(project.deadline, zone)}`}
       >
         <Link className={buttonClass} href={`/clients/${project.client.id}`}>Open client</Link>
         <Button variant="outline" size="sm" type="button" onClick={() => setEditing(editing === null ? project.version : null)}>
@@ -61,6 +64,7 @@ export function ProjectDetail({ id }: { id: string }) {
                   name: form.get("name"),
                   ownerId: form.get("ownerId"),
                   status: form.get("status"),
+                  deliveryStatus: form.get("deliveryStatus"),
                   deadline: fromLocalInput(String(form.get("deadline") ?? ""), zone),
                 }),
               )
@@ -76,6 +80,11 @@ export function ProjectDetail({ id }: { id: string }) {
           <Field label="Status">
             <NativeSelect name="status" defaultValue={project.status} className={inputClass}>
               {["ONBOARDING", "ACTIVE", "ON_HOLD", "COMPLETED"].map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
+            </NativeSelect>
+          </Field>
+          <Field label="Delivery">
+            <NativeSelect name="deliveryStatus" defaultValue={project.deliveryStatus} className={inputClass}>
+              {DELIVERY_STATUSES.map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
             </NativeSelect>
           </Field>
           <Field label="Deadline"><Input type="datetime-local" name="deadline" defaultValue={toLocalInput(project.deadline, zone)} className={inputClass} /></Field>
@@ -159,6 +168,9 @@ export function ProjectDetail({ id }: { id: string }) {
           <Button variant="outline" size="sm" disabled={action.busy}>Add task</Button>
         </form>
       </section>
+
+      <TimeLog projectId={project.id} />
+      <PortalAccess projectId={project.id} />
 
       <Files parent="projectId" id={project.id} files={project.files} onChange={detail.refresh} />
 

@@ -81,7 +81,7 @@ export async function updateProject(
   db: WorkDb,
   actor: Actor,
   id: string,
-  input: { expectedVersion: number; name?: string; ownerId?: string; deadline?: Date | null; status?: ProjectStatus },
+  input: { expectedVersion: number; name?: string; ownerId?: string; deadline?: Date | null; status?: ProjectStatus; deliveryStatus?: string },
 ) {
   const { expectedVersion, ...data } = input;
   return db.$transaction(async (tx: WorkDb) => {

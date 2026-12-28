@@ -31,6 +31,7 @@ const nextConfig: NextConfig = {
       { source: "/activate/:path*", headers: tokenPageHeaders },
       { source: "/recover", headers: tokenPageHeaders },
       { source: "/recover/:path*", headers: tokenPageHeaders },
+      { source: "/portal/:path*", headers: tokenPageHeaders },
     ];
   },
 };
