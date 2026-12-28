@@ -1,6 +1,6 @@
 import { PrismaMariaDb } from "@prisma/adapter-mariadb";
 import { PrismaClient } from "@/generated/prisma-node/client";
-import { normalizeMariaDbUrl } from "./url";
+import { toDriverUrl } from "./url";
 
 /**
  * Node-only Prisma client for controlled runners (integration tests and
@@ -8,7 +8,7 @@ import { normalizeMariaDbUrl } from "./url";
  * Worker uses `client.ts`, which is generated with `runtime = "cloudflare"`.
  */
 export function createNodePrismaClient(connectionString: string): PrismaClient {
-  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(connectionString), {
+  const adapter = new PrismaMariaDb(toDriverUrl(connectionString), {
     useTextProtocol: true,
   });
   return new PrismaClient({ adapter });

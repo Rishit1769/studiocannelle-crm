@@ -1,3 +1,5 @@
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
 /**
  * Cloudflare Hyperdrive exposes MySQL connection strings with the `mysql://`
  * scheme. The mariadb driver used by @prisma/adapter-mariadb expects
@@ -27,4 +29,19 @@ export function normalizeMariaDbUrl(rawUrl: string): string {
   }
 
   return normalized;
+}
+
+/**
+ * The string handed to the driver. MySQL 8's default password plugin needs the
+ * server's RSA key on a plaintext connection, and fetching it is safe only when
+ * nothing can sit between us and the server: it is enabled for loopback hosts
+ * alone. Remote databases must use TLS instead (for example `?ssl=true`).
+ */
+export function toDriverUrl(rawUrl: string): string {
+  const url = normalizeMariaDbUrl(rawUrl);
+  const parsed = new URL(url);
+  if (!LOOPBACK_HOSTS.has(parsed.hostname) || !parsed.password || parsed.searchParams.has("allowPublicKeyRetrieval")) {
+    return url;
+  }
+  return `${url}${parsed.search ? "&" : "?"}allowPublicKeyRetrieval=true`;
 }

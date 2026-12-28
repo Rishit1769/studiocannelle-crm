@@ -1,6 +1,6 @@
 import { PrismaMariaDb } from "@prisma/adapter-mariadb";
 import { PrismaClient } from "@/generated/prisma/client";
-import { normalizeMariaDbUrl } from "./url";
+import { toDriverUrl } from "./url";
 
 /**
  * Create a Prisma client backed by the MariaDB driver adapter.
@@ -10,7 +10,7 @@ import { normalizeMariaDbUrl } from "./url";
  * messages; see docs/phases/phase-0-compatibility-evidence.md.
  */
 export function createPrismaClient(connectionString: string): PrismaClient {
-  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(connectionString), {
+  const adapter = new PrismaMariaDb(toDriverUrl(connectionString), {
     useTextProtocol: true,
   });
   return new PrismaClient({ adapter });
