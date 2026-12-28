@@ -1,3 +1,4 @@
+import { getGeneral } from "./general";
 import { CLIENT_STAGES, getCalendarDayBounds } from "@/lib/validation/clients";
 import {
   canonicalTimeZone,
@@ -195,9 +196,10 @@ export async function getHomeOverview(
   for (const group of stageGroups as Array<{ stage: string; _count?: { _all?: number } }>) {
     countByStage.set(group.stage, Number(group._count?._all ?? 0));
   }
+  const { stageLabels } = await getGeneral(db as never);
   const stageSnapshot = CLIENT_STAGES.map((stage) => ({
     stage,
-    label: clientStageLabel(stage),
+    label: clientStageLabel(stage, stageLabels),
     count: countByStage.get(stage) ?? 0,
     href: clientFilterHref({ stage, ownerId: ownerQuery }),
   }));

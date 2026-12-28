@@ -1,5 +1,9 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import { useState, type FormEvent } from "react";
 import {
   CLIENT_STAGES,
@@ -285,24 +289,24 @@ export function ClientOverviewForm({
                   />
                   I understand this brand may duplicate an existing client and want to save anyway.
                 </label>
-                <button
+                <Button variant="unstyled" size="none"
                   type="button"
                   disabled={pending || !duplicateConfirmed}
                   onClick={() => void save(true)}
                   className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white disabled:opacity-60"
                 >
                   Confirm duplicate override and save
-                </button>
+                </Button>
               </div>
             ) : null}
             {stale ? (
-              <button
+              <Button variant="outline" size="none"
                 type="button"
                 onClick={onReload}
                 className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
               >
                 Reload latest
-              </button>
+              </Button>
             ) : null}
           </div>
         ) : null}
@@ -312,7 +316,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-brand" className={LABEL_CLASS}>
               Brand name
             </label>
-            <input
+            <Input
               id="overview-brand"
               type="text"
               required
@@ -327,7 +331,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-owner" className={LABEL_CLASS}>
               Owner
             </label>
-            <select
+            <NativeSelect
               id="overview-owner"
               value={form.ownerId}
               disabled={pending}
@@ -339,13 +343,13 @@ export function ClientOverviewForm({
                   {member.name}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           <div className="space-y-1">
             <label htmlFor="overview-stage" className={LABEL_CLASS}>
               Stage
             </label>
-            <select
+            <NativeSelect
               id="overview-stage"
               value={form.stage}
               disabled={pending}
@@ -357,13 +361,13 @@ export function ClientOverviewForm({
                   {stageLabel(stage)}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           <div className="space-y-1">
             <label htmlFor="overview-priority" className={LABEL_CLASS}>
               Priority
             </label>
-            <select
+            <NativeSelect
               id="overview-priority"
               value={form.priority}
               disabled={pending}
@@ -375,13 +379,13 @@ export function ClientOverviewForm({
                   {priorityLabel(priority)}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           <div className="space-y-1">
             <label htmlFor="overview-next-action" className={LABEL_CLASS}>
               Next action
             </label>
-            <input
+            <Input
               id="overview-next-action"
               type="text"
               value={form.nextAction}
@@ -395,7 +399,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-next-action-at" className={LABEL_CLASS}>
               Next action date ({timeZone})
             </label>
-            <input
+            <Input
               id="overview-next-action-at"
               type="datetime-local"
               value={form.nextActionLocal}
@@ -410,7 +414,7 @@ export function ClientOverviewForm({
                 <label htmlFor="overview-lost-reason" className={LABEL_CLASS}>
                   Lost reason
                 </label>
-                <select
+                <NativeSelect
                   id="overview-lost-reason"
                   value={form.lostReason}
                   disabled={pending}
@@ -423,13 +427,13 @@ export function ClientOverviewForm({
                       {lostReasonLabel(reason)}
                     </option>
                   ))}
-                </select>
+                </NativeSelect>
               </div>
               <div className="space-y-1">
                 <label htmlFor="overview-lost-detail" className={LABEL_CLASS}>
                   Lost reason details{form.lostReason === "OTHER" ? "" : " (optional)"}
                 </label>
-                <input
+                <Input
                   id="overview-lost-detail"
                   type="text"
                   value={form.lostReasonDetail}
@@ -455,7 +459,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-website" className={LABEL_CLASS}>
               Website
             </label>
-            <input
+            <Input
               id="overview-website"
               type="url"
               value={form.website}
@@ -469,7 +473,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-industry" className={LABEL_CLASS}>
               Industry
             </label>
-            <input
+            <Input
               id="overview-industry"
               type="text"
               value={form.industry}
@@ -483,7 +487,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-city" className={LABEL_CLASS}>
               City
             </label>
-            <input
+            <Input
               id="overview-city"
               type="text"
               value={form.city}
@@ -497,7 +501,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-source" className={LABEL_CLASS}>
               Lead source
             </label>
-            <input
+            <Input
               id="overview-source"
               type="text"
               value={form.source}
@@ -511,7 +515,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-estimated-value" className={LABEL_CLASS}>
               Estimated value
             </label>
-            <input
+            <Input
               id="overview-estimated-value"
               type="text"
               inputMode="decimal"
@@ -525,7 +529,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-currency" className={LABEL_CLASS}>
               Currency
             </label>
-            <input
+            <Input
               id="overview-currency"
               type="text"
               maxLength={3}
@@ -539,7 +543,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-expected-close" className={LABEL_CLASS}>
               Expected close month
             </label>
-            <input
+            <Input
               id="overview-expected-close"
               type="month"
               value={form.expectedCloseMonth}
@@ -552,7 +556,7 @@ export function ClientOverviewForm({
             <label htmlFor="overview-social-links" className={LABEL_CLASS}>
               Social links (one per line: Label | https://url)
             </label>
-            <textarea
+            <Textarea
               id="overview-social-links"
               rows={2}
               value={form.socialLinksText}
@@ -564,14 +568,14 @@ export function ClientOverviewForm({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
+          <Button size="none"
             type="submit"
             disabled={pending}
             className="min-h-9 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
           >
             {pending ? "Saving…" : "Save changes"}
-          </button>
-          <button
+          </Button>
+          <Button variant="outline" size="none"
             type="button"
             disabled={pending}
             onClick={() => {
@@ -585,7 +589,7 @@ export function ClientOverviewForm({
             className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
           >
             Reset changes
-          </button>
+          </Button>
         </div>
       </form>
     </section>

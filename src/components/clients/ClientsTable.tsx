@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { Fragment, useMemo } from "react";
 import Link from "next/link";
 import {
@@ -148,7 +149,7 @@ export function ClientsTable({
       if (!SORTABLE.has(columnId)) return <span>{label}</span>;
       const active = sort === columnId;
       return (
-        <button
+        <Button variant="unstyled" size="none"
           type="button"
           onClick={() =>
             onSortChange(columnId, active ? (order === "asc" ? "desc" : "asc") : "asc")
@@ -159,7 +160,7 @@ export function ClientsTable({
           <span aria-hidden="true" className="text-[10px]">
             {active ? (order === "asc" ? "▲" : "▼") : "↕"}
           </span>
-        </button>
+        </Button>
       );
     };
 
@@ -327,7 +328,7 @@ export function ClientsTable({
         header: () => <span className="sr-only">Actions</span>,
         cell: ({ row }) => (
           <span className="flex flex-wrap items-center gap-1.5">
-            <button
+            <Button variant="outline" size="none"
               type="button"
               aria-expanded={editingId === row.original.id}
               onClick={() =>
@@ -336,7 +337,7 @@ export function ClientsTable({
               className="min-h-8 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {editingId === row.original.id ? "Close" : "Quick edit"}
-            </button>
+            </Button>
             {row.original.doNotContact ? (
               <span className="text-[11px] font-medium text-destructive">Calls blocked</span>
             ) : (
@@ -534,14 +535,14 @@ export function ClientsTable({
                     Log call
                   </Link>
                 )}
-                <button
+                <Button variant="outline" size="none"
                   type="button"
                   aria-expanded={editing}
                   onClick={() => onStartEdit(editing ? null : client.id)}
                   className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   {editing ? "Close quick edit" : "Quick edit"}
-                </button>
+                </Button>
               </div>
               {editing ? (
                 <ClientInlineEditor

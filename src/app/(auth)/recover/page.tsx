@@ -1,9 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { studioNameForPublicPage } from "../studio-name";
 import { PasswordSetupForm } from "../password-setup-form";
 import { RecoveryRequestForm } from "./recovery-request-form";
 
-export const metadata: Metadata = { title: "Account recovery — Studio CRM" };
+export const dynamic = "force-dynamic";
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: `Account recovery — ${await studioNameForPublicPage()}` };
+}
 
 export default async function RecoverPage({
   searchParams,
@@ -17,7 +22,7 @@ export default async function RecoverPage({
     <div className="space-y-6">
       <div className="space-y-2">
         <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
-          Studio CRM
+          {await studioNameForPublicPage()}
         </p>
         <h1 className="text-2xl font-semibold tracking-tight">Account recovery</h1>
         <p className="text-sm text-muted-foreground">

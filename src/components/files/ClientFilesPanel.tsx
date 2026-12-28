@@ -1,5 +1,8 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   ATTACHMENT_ACCEPT,
@@ -157,7 +160,7 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
         return;
       }
       setConfirmTrashId(null);
-      setNotice(`${item.name} moved to Trash. It can be restored for 30 days.`);
+      setNotice(`${item.name} moved to Trash. It can be restored for ${retentionDays()} days.`);
       await load();
     } catch {
       setActionError("Unable to move the file to Trash right now.");
@@ -174,7 +177,7 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
         </h2>
         <p id={helpId} className="text-muted-foreground text-sm">
           Private client attachments. Allowed: {ATTACHMENT_ALLOWED_TYPES_LABEL}. Files moved to
-          Trash are retained for 30 days.
+          Trash are retained for {retentionDays()} days.
         </p>
       </div>
 
@@ -183,7 +186,7 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
           Upload a file
         </label>
         <div className="flex flex-wrap items-center gap-2">
-          <input
+          <Input
             ref={fileInputRef}
             id="client-files-upload"
             name="file"
@@ -193,13 +196,13 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
             disabled={uploading}
             className="text-sm"
           />
-          <button
+          <Button size="none"
             type="submit"
             disabled={uploading}
             className="bg-primary text-primary-foreground rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
           >
             {uploading ? "Uploading…" : "Upload"}
-          </button>
+          </Button>
         </div>
       </form>
 
@@ -245,7 +248,7 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
                     >
                       Download
                     </a>
-                    <button
+                    <Button variant="outline" size="none"
                       type="button"
                       disabled={trashing}
                       aria-label={`Move ${item.name} to Trash`}
@@ -256,32 +259,32 @@ export function ClientFilesPanel({ clientId }: { clientId: string }) {
                       className="border-destructive text-destructive rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
                     >
                       Move to Trash
-                    </button>
+                    </Button>
                   </div>
                 </div>
                 {confirming ? (
                   <div className="space-y-2 rounded-md border p-2">
                     <p className="text-xs">
-                      Move {item.name} to Trash? It can be restored for 30 days before permanent
+                      Move {item.name} to Trash? It can be restored for {retentionDays()} days before permanent
                       deletion requires confirmation and your password.
                     </p>
                     <div className="flex gap-2">
-                      <button
+                      <Button variant="unstyled" size="none"
                         type="button"
                         disabled={trashing}
                         onClick={() => void handleTrash(item)}
                         className="bg-destructive rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
                       >
                         {trashing ? "Moving…" : "Confirm move to Trash"}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="none"
                         type="button"
                         disabled={trashing}
                         onClick={() => setConfirmTrashId(null)}
                         className="rounded-md border px-3 py-1.5 text-xs"
                       >
                         Cancel
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ) : null}

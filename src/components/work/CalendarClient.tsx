@@ -1,5 +1,10 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import FullCalendar from "@fullcalendar/react";
@@ -97,26 +102,26 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
       <PageHeader title="Calendar" hint={`Meetings, follow-ups and deadlines in ${zone}.`}>
         <div role="group" aria-label="View" className="flex gap-1">
           {(["calendar", "timeline"] as const).map((value) => (
-            <button key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)} className={tab === value ? primaryClass : buttonClass}>
+            <Button variant="unstyled" size="none" key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)} className={tab === value ? primaryClass : buttonClass}>
               {humanize(value.toUpperCase())}
-            </button>
+            </Button>
           ))}
         </div>
-        <button type="button" className={primaryClass} onClick={() => setCreating({})}>New event</button>
+        <Button size="sm" type="button" onClick={() => setCreating({})}>New event</Button>
       </PageHeader>
       <div className="flex flex-wrap gap-2" role="group" aria-label="Calendar filters">
-        <select aria-label="Member" className={`${inputClass} !w-auto`} value={filters.memberId} onChange={(e) => setFilters((f) => ({ ...f, memberId: e.target.value }))}>
+        <NativeSelect aria-label="Member" className={`${inputClass} !w-auto`} value={filters.memberId} onChange={(e) => setFilters((f) => ({ ...f, memberId: e.target.value }))}>
           <option value="">All members</option>
           {options?.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-        </select>
-        <select aria-label="Client" className={`${inputClass} !w-auto`} value={filters.clientId} onChange={(e) => setFilters((f) => ({ ...f, clientId: e.target.value }))}>
+        </NativeSelect>
+        <NativeSelect aria-label="Client" className={`${inputClass} !w-auto`} value={filters.clientId} onChange={(e) => setFilters((f) => ({ ...f, clientId: e.target.value }))}>
           <option value="">All clients</option>
           {options?.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
-        </select>
-        <select aria-label="Type" className={`${inputClass} !w-auto`} value={filters.type} onChange={(e) => setFilters((f) => ({ ...f, type: e.target.value }))}>
+        </NativeSelect>
+        <NativeSelect aria-label="Type" className={`${inputClass} !w-auto`} value={filters.type} onChange={(e) => setFilters((f) => ({ ...f, type: e.target.value }))}>
           <option value="">All types</option>
           {TYPES.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}
-        </select>
+        </NativeSelect>
       </div>
       <Status error={error ?? feed.error} />
 
@@ -192,7 +197,7 @@ function Timeline({ items, zone, from, to, onOpen }: { items: Item[]; zone: stri
           <ul className="space-y-1 text-sm">
             {rows.map((row) => (
               <li key={row.key}>
-                <button type="button" className="underline" onClick={() => onOpen(row)}>{row.title}</button>{" "}
+                <Button variant="unstyled" size="none" type="button" className="underline" onClick={() => onOpen(row)}>{row.title}</Button>{" "}
                 <span className="text-xs text-muted-foreground">
                   {formatWhen(row.startsAt, zone)}{Date.parse(row.startsAt) < Date.now() && !row.title.startsWith("Done") ? " · past due" : ""}
                 </span>
@@ -217,18 +222,18 @@ function EditEvent({ id, options, zone, onClose, onChange }: { id: string; optio
         <>
           <EventForm event={event} options={options} zone={zone} onSaved={() => { onChange(); onClose(); }} />
           {event.link ? <a className="text-sm underline" href={event.link} target="_blank" rel="noreferrer noopener">Open meeting link</a> : null}
-          <button
+          <Button variant="unstyled" size="none"
             type="button"
             className="block text-sm text-destructive underline"
             onClick={() => {
-              if (!window.confirm("Cancel this event? It moves to Trash for 30 days.")) return;
+              if (!window.confirm(`Cancel this event? It moves to Trash for ${retentionDays()} days.`)) return;
               void action
                 .run(() => send("trash/delete", "POST", { entityType: "Event", id: event.id, expectedVersion: event.version }))
                 .then((ok) => ok && onClose());
             }}
           >
             Cancel event
-          </button>
+          </Button>
           <Status error={action.error} />
         </>
       )}
@@ -269,22 +274,22 @@ function EventForm({ event, prefill, options, zone, onSaved }: { event?: EventDe
         );
       }}
     >
-      <div className="sm:col-span-2"><Field label="Title"><input name="title" required maxLength={200} defaultValue={event?.title ?? prefill?.title} className={inputClass} /></Field></div>
+      <div className="sm:col-span-2"><Field label="Title"><Input name="title" required maxLength={200} defaultValue={event?.title ?? prefill?.title} className={inputClass} /></Field></div>
       <Field label="Type">
-        <select name="type" defaultValue={event?.type ?? "MEETING"} className={inputClass}>
+        <NativeSelect name="type" defaultValue={event?.type ?? "MEETING"} className={inputClass}>
           {TYPES.map((t) => <option key={t} value={t}>{humanize(t)}</option>)}
-        </select>
+        </NativeSelect>
       </Field>
       <Field label="Client (optional)">
-        <select name="clientId" defaultValue={event?.clientId ?? prefill?.clientId ?? ""} className={inputClass}>
+        <NativeSelect name="clientId" defaultValue={event?.clientId ?? prefill?.clientId ?? ""} className={inputClass}>
           <option value="">None</option>
           {options.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
-        </select>
+        </NativeSelect>
       </Field>
-      <Field label="Starts"><input type="datetime-local" required value={start} onChange={(e) => setStart(e.target.value)} className={inputClass} /></Field>
-      <Field label="Ends"><input type="datetime-local" required value={end} onChange={(e) => setEnd(e.target.value)} className={inputClass} /></Field>
-      <Field label="Location"><input name="location" defaultValue={event?.location ?? ""} className={inputClass} /></Field>
-      <Field label="Meeting URL"><input name="link" type="url" defaultValue={event?.link ?? ""} className={inputClass} /></Field>
+      <Field label="Starts"><Input type="datetime-local" required value={start} onChange={(e) => setStart(e.target.value)} className={inputClass} /></Field>
+      <Field label="Ends"><Input type="datetime-local" required value={end} onChange={(e) => setEnd(e.target.value)} className={inputClass} /></Field>
+      <Field label="Location"><Input name="location" defaultValue={event?.location ?? ""} className={inputClass} /></Field>
+      <Field label="Meeting URL"><Input name="link" type="url" defaultValue={event?.link ?? ""} className={inputClass} /></Field>
       <fieldset className="flex flex-wrap gap-3 text-sm sm:col-span-2">
         <legend className="text-xs font-medium text-muted-foreground">Attendees</legend>
         {options.members.map((m) => (
@@ -294,9 +299,9 @@ function EventForm({ event, prefill, options, zone, onSaved }: { event?: EventDe
           </label>
         ))}
       </fieldset>
-      <div className="sm:col-span-2"><Field label="Notes"><textarea name="notes" defaultValue={event?.notes ?? ""} rows={2} className={inputClass} /></Field></div>
+      <div className="sm:col-span-2"><Field label="Notes"><Textarea name="notes" defaultValue={event?.notes ?? ""} rows={2} className={inputClass} /></Field></div>
       <div className="flex items-center gap-3 sm:col-span-2">
-        <button className={primaryClass} disabled={action.busy}>{event ? "Save event" : "Create event"}</button>
+        <Button size="sm" disabled={action.busy}>{event ? "Save event" : "Create event"}</Button>
         <Status error={action.error} />
       </div>
     </form>

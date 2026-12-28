@@ -1,5 +1,7 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import { API, Empty, Loading, Status, buttonClass, inputClass, send, useAction, useLive } from "./ui";
 
@@ -19,7 +21,7 @@ export function WorkTrash() {
       ) : (
         <label className="block max-w-sm text-sm">
           Your password (needed only for permanent deletion)
-          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} />
+          <Input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} className={inputClass} />
         </label>
       )}
       <ul className="space-y-2">
@@ -31,17 +33,17 @@ export function WorkTrash() {
                 {item.entityType} · deleted {new Date(item.deletedAt).toLocaleDateString()}
               </span>
             </span>
-            <button type="button" className={buttonClass} disabled={!item.restorable || action.busy}
+            <Button variant="outline" size="sm" type="button" disabled={!item.restorable || action.busy}
               onClick={() => void action.run(() => send("trash/restore", "POST", target(item)), "Restored.")}>
               {item.restorable ? "Restore" : "Restore window ended"}
-            </button>
-            <button type="button" className={`${buttonClass} text-destructive`} disabled={!password || action.busy}
+            </Button>
+            <Button variant="unstyled" size="none" type="button" className={`${buttonClass} text-destructive`} disabled={!password || action.busy}
               onClick={() => {
                 if (!window.confirm(`Permanently delete "${item.label}" and its files? This cannot be undone.`)) return;
                 void action.run(() => send("trash/purge", "POST", { ...target(item), password }), "Deleted permanently.");
               }}>
               Delete permanently
-            </button>
+            </Button>
           </li>
         ))}
       </ul>

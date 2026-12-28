@@ -24,6 +24,7 @@ import {
   type TrashEntityType,
   type TrashTargetInput,
 } from "@/lib/validation/trash";
+import { getGeneral } from "@/server/services/workspace/general";
 import type { AttachmentStorage } from "@/server/storage/r2";
 
 // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
@@ -186,17 +187,17 @@ function alreadyDeletedError(currentVersion: number): TrashServiceError {
   );
 }
 
-function ensureDeletedAndFresh(row: DeletedRow, expectedVersion: number, now: Date): Date {
+function ensureDeletedAndFresh(row: DeletedRow, expectedVersion: number, now: Date, days: number): Date {
   if (!row.deletedAt) throw notDeletedError();
   if (row.version !== expectedVersion) throw staleError(row.version);
-  if (!isWithinTrashRetention(row.deletedAt, now)) {
+  if (!isWithinTrashRetention(row.deletedAt, now, days)) {
     throw new TrashServiceError(
       410,
       "RESTORE_EXPIRED",
       EXPIRED_RESTORE_WARNING,
       {
         deletedAt: row.deletedAt.toISOString(),
-        restorableUntil: trashRestorableUntil(row.deletedAt).toISOString(),
+        restorableUntil: trashRestorableUntil(row.deletedAt, days).toISOString(),
       },
     );
   }
@@ -414,6 +415,7 @@ export async function listTrash(
   query: ListTrashQuery,
   options: { now?: Date } = {},
 ): Promise<TrashListResponse> {
+  const { trashRetentionDays: days } = await getGeneral(db as never);
   const actorInfo = await assertActiveActor(db, actor);
   const now = options.now ?? new Date();
   const page = Math.max(1, query.page ?? 1);
@@ -645,7 +647,7 @@ export async function listTrash(
     permanentBlockedReason: TrashPermanentBlockedReason;
   }): TrashListItem => {
     const deletedAt = dateValue(input.deletedAt);
-    const within = isWithinTrashRetention(deletedAt, now);
+    const within = isWithinTrashRetention(deletedAt, now, days);
     const parentDeleted = input.parentDeleted;
     const restoreBlockedReason: TrashRestoreBlockedReason = !within
       ? "EXPIRED"
@@ -669,7 +671,7 @@ export async function listTrash(
       deletedAt: deletedAt.toISOString(),
       deletedBy: input.deletedBy ?? null,
       version: Number(input.version),
-      restorableUntil: trashRestorableUntil(deletedAt).toISOString(),
+      restorableUntil: trashRestorableUntil(deletedAt, days).toISOString(),
       expired: !within,
       withinRetentionWindow: within,
       parentDeleted,
@@ -982,6 +984,7 @@ export async function restoreRecord(
   input: TrashTargetInput,
   options: { now?: Date } = {},
 ): Promise<TrashMutationResponse> {
+  const { trashRetentionDays: days } = await getGeneral(db as never);
   await assertActiveActor(db, actor);
   const now = options.now ?? new Date();
   const rootClientId = await resolveRootClientId(db, input);
@@ -995,7 +998,7 @@ export async function restoreRecord(
           where: { id: input.entityId },
         })) as ClientRow | null;
         if (!row) throw notFound();
-        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now, days);
         const updated = await tx.client.updateMany({
           where: { id: row.id, deletedAt: { not: null }, version: input.expectedVersion },
           data: {
@@ -1031,7 +1034,7 @@ export async function restoreRecord(
           where: { id: input.entityId },
         })) as ContactRow | null;
         if (!row) throw notFound();
-        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now, days);
         const client = (await tx.client.findUnique({
           where: { id: row.clientId },
           select: { id: true, deletedAt: true },
@@ -1067,7 +1070,7 @@ export async function restoreRecord(
           where: { id: input.entityId },
         })) as CallLogRow | null;
         if (!row) throw notFound();
-        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now, days);
         const client = (await tx.client.findUnique({
           where: { id: row.clientId },
           select: { id: true, deletedAt: true },
@@ -1112,7 +1115,7 @@ export async function restoreRecord(
           where: { id: input.entityId },
         })) as CommentRow | null;
         if (!row) throw notFound();
-        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now, days);
         const callLog = (await tx.callLog.findUnique({
           where: { id: row.callLogId },
           select: {
@@ -1174,7 +1177,7 @@ export async function restoreRecord(
             "This attachment upload has not completed.",
           );
         }
-        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+        const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now, days);
         const client = (await tx.client.findUnique({
           where: { id: row.clientId },
           select: { id: true, deletedAt: true },

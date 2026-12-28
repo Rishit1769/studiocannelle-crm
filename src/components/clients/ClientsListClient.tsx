@@ -1,5 +1,8 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
@@ -507,7 +510,7 @@ export function ClientsListClient({
           {CLIENT_VIEW_OPTIONS.map((option) => {
             const active = query.view === option.value;
             return (
-              <button
+              <Button size="none"
                 key={option.value}
                 type="button"
                 aria-pressed={active}
@@ -519,7 +522,7 @@ export function ClientsListClient({
                 }`}
               >
                 {option.label}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -536,7 +539,7 @@ export function ClientsListClient({
             <label htmlFor="clients-search" className="block text-xs font-medium text-foreground">
               Search
             </label>
-            <input
+            <Input
               id="clients-search"
               type="search"
               value={searchDraft}
@@ -549,7 +552,7 @@ export function ClientsListClient({
             <label htmlFor="clients-stage" className="block text-xs font-medium text-foreground">
               Stage
             </label>
-            <select
+            <NativeSelect
               id="clients-stage"
               value={query.stage}
               onChange={(event) => setFilter({ stage: event.target.value })}
@@ -561,13 +564,13 @@ export function ClientsListClient({
                   {stageLabel(stage)}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           <div className="space-y-1">
             <label htmlFor="clients-owner" className="block text-xs font-medium text-foreground">
               Owner
             </label>
-            <select
+            <NativeSelect
               id="clients-owner"
               value={query.ownerId}
               onChange={(event) => setFilter({ ownerId: event.target.value })}
@@ -579,13 +582,13 @@ export function ClientsListClient({
                   {owner.name}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
           <div className="space-y-1">
             <label htmlFor="clients-priority" className="block text-xs font-medium text-foreground">
               Priority
             </label>
-            <select
+            <NativeSelect
               id="clients-priority"
               value={query.priority}
               onChange={(event) => setFilter({ priority: event.target.value })}
@@ -597,21 +600,21 @@ export function ClientsListClient({
                   {priorityLabel(priority)}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </div>
-          <button
+          <Button variant="outline" size="none"
             type="submit"
             className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             Search
-          </button>
-          <button
+          </Button>
+          <Button variant="outline" size="none"
             type="button"
             onClick={handleClearFilters}
             className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             Clear filters
-          </button>
+          </Button>
         </form>
 
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -641,13 +644,13 @@ export function ClientsListClient({
 
           <div className="flex flex-wrap items-center gap-2">
             {selectedCount > 0 ? (
-              <button
+              <Button variant="unstyled" size="none"
                 type="button"
                 onClick={() => setSelectedIds(new Set())}
                 className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 Clear selection ({selectedCount})
-              </button>
+              </Button>
             ) : null}
             {selectedCount > 0 ? (
               <a
@@ -657,13 +660,13 @@ export function ClientsListClient({
                 Export selected ({selectedCount})
               </a>
             ) : (
-              <button
+              <Button variant="outline" size="none"
                 type="button"
                 disabled
                 className="inline-flex min-h-9 items-center rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-muted-foreground opacity-60"
               >
                 Export selected
-              </button>
+              </Button>
             )}
             <a
               href={buildExportHref("filtered")}
@@ -709,13 +712,13 @@ export function ClientsListClient({
           className="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
         >
           <span>{listError}</span>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={() => setRefreshToken((token) => token + 1)}
             className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : null}
 
@@ -732,13 +735,13 @@ export function ClientsListClient({
         <div className="space-y-2 rounded-lg border border-dashed border-border bg-card p-6 text-sm text-muted-foreground">
           <p>No clients match these filters.</p>
           <div className="flex flex-wrap items-center gap-3">
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={handleClearFilters}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
             >
               Clear filters
-            </button>
+            </Button>
             <Link
               href="/clients/new"
               className="font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -784,22 +787,22 @@ export function ClientsListClient({
             {total} {total === 1 ? "client" : "clients"} · Page {query.page} of {totalPages}
           </p>
           <div className="flex flex-wrap gap-2">
-            <button
+            <Button variant="outline" size="none"
               type="button"
               disabled={query.page <= 1 || loading}
               onClick={() => setQuery((current) => ({ ...current, page: Math.max(1, current.page - 1) }))}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               Previous
-            </button>
-            <button
+            </Button>
+            <Button variant="outline" size="none"
               type="button"
               disabled={query.page >= totalPages || loading || totalPages === 0}
               onClick={() => setQuery((current) => ({ ...current, page: current.page + 1 }))}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               Next
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}

@@ -1,12 +1,12 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import {
-  API, Empty, Field, Loading, Modal, PageHeader, Status, formatWhen, fromLocalInput, humanize, inputClass,
-  primaryClass, send, useAction, useLive, useOptions, type Options,
-} from "./ui";
+import { API, Empty, Field, Loading, Modal, PageHeader, Status, formatWhen, fromLocalInput, humanize, inputClass, send, useAction, useLive, useOptions, type Options } from "./ui";
 
 export type ProjectSummary = {
   id: string; name: string; status: string; deadline: string | null; version: number; ownerId: string;
@@ -47,17 +47,17 @@ export function ProjectsClient({ initialNew, clientId }: { initialNew: boolean; 
   return (
     <div className="space-y-4">
       <PageHeader title="Projects" hint="Delivery work for won clients.">
-        <button type="button" className={primaryClass} onClick={() => setCreating(true)}>New project</button>
+        <Button size="sm" type="button" onClick={() => setCreating(true)}>New project</Button>
       </PageHeader>
       <div className="flex flex-wrap items-center gap-3" role="group" aria-label="Project filters">
         <label className="flex items-center gap-1.5 text-sm">
           <input type="checkbox" checked={filters.mine === "1"} onChange={(e) => setFilters((f) => ({ ...f, mine: e.target.checked ? "1" : "" }))} />
           My projects
         </label>
-        <select aria-label="Status" className={`${inputClass} !w-auto`} value={filters.status} onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}>
+        <NativeSelect aria-label="Status" className={`${inputClass} !w-auto`} value={filters.status} onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}>
           <option value="">Any status</option>
           {["ONBOARDING", "ACTIVE", "ON_HOLD", "COMPLETED"].map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
-        </select>
+        </NativeSelect>
       </div>
       {!feed.data ? (
         <Loading error={feed.error} />
@@ -98,18 +98,18 @@ function NewProject({ options, clientId }: { options: Options; clientId: string 
       }}
     >
       <Field label="Client">
-        <select name="clientId" required defaultValue={clientId} className={inputClass}>
+        <NativeSelect name="clientId" required defaultValue={clientId} className={inputClass}>
           <option value="">Choose a client</option>
           {options.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
-        </select>
+        </NativeSelect>
       </Field>
-      <Field label="Project name"><input name="name" required maxLength={200} className={inputClass} /></Field>
+      <Field label="Project name"><Input name="name" required maxLength={200} className={inputClass} /></Field>
       <Field label="Owner">
-        <select name="ownerId" required className={inputClass}>
+        <NativeSelect name="ownerId" required className={inputClass}>
           {options.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-        </select>
+        </NativeSelect>
       </Field>
-      <Field label="Deadline"><input type="datetime-local" name="deadline" className={inputClass} /></Field>
+      <Field label="Deadline"><Input type="datetime-local" name="deadline" className={inputClass} /></Field>
       <fieldset className="flex flex-wrap gap-3 text-sm sm:col-span-2">
         <legend className="text-xs font-medium text-muted-foreground">Services</legend>
         {options.services.map((service) => (
@@ -120,7 +120,7 @@ function NewProject({ options, clientId }: { options: Options; clientId: string 
         ))}
       </fieldset>
       <div className="flex items-center gap-3 sm:col-span-2">
-        <button className={primaryClass} disabled={action.busy}>Create project</button>
+        <Button size="sm" disabled={action.busy}>Create project</Button>
         <Status error={action.error} />
       </div>
     </form>

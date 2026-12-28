@@ -118,7 +118,7 @@ describe("trash validation", () => {
   it("keeps clear warning copy and a strict password rate limit", () => {
     expect(PERMANENT_DELETE_WARNING).toMatch(/cannot be undone/i);
     expect(ATTACHMENT_PERMANENT_DELETE_WARNING).toMatch(/private stored file/i);
-    expect(EXPIRED_RESTORE_WARNING).toMatch(/30-day restore window/i);
+    expect(EXPIRED_RESTORE_WARNING).toMatch(/restore window has ended/i);
     expect(PERMANENT_DELETE_RATE_LIMIT.limit).toBeGreaterThan(0);
     expect(PERMANENT_DELETE_RATE_LIMIT.windowMs).toBeGreaterThan(0);
   });

@@ -1,12 +1,14 @@
 "use client";
 
+import { stageName } from "@/lib/workspace-general";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { useState } from "react";
 import { Board } from "./Board";
-import {
-  API, Field, Loading, Modal, PageHeader, Status, formatWhen, fromLocalInput, humanize, inputClass, primaryClass, send,
-  toLocalInput, useAction, useLive, useOptions,
-} from "./ui";
+import { API, Field, Loading, Modal, PageHeader, Status, formatWhen, fromLocalInput, humanize, inputClass, send, toLocalInput, useAction, useLive, useOptions } from "./ui";
 
 type Card = {
   id: string; brandName: string; priority: string; estimatedValue: string | null; currency: string;
@@ -30,17 +32,17 @@ export function PipelineClient() {
   function move(card: Card, stage: string, extra: Record<string, unknown> = {}) {
     return action.run(
       () => send(`pipeline/${card.id}/move`, "POST", { expectedVersion: card.version, stage, ...extra }),
-      `${card.brandName} moved to ${humanize(stage)}.`,
+      `${card.brandName} moved to ${stageName(stage)}.`,
     );
   }
 
   return (
     <div className="space-y-4">
       <PageHeader title="Pipeline" hint={`Leads with no contact, note or stage change for ${data.staleDays} days are flagged.`}>
-        <select aria-label="Owner" className={`${inputClass} !w-auto`} value={ownerId} onChange={(e) => setOwner(e.target.value)}>
+        <NativeSelect aria-label="Owner" className={`${inputClass} !w-auto`} value={ownerId} onChange={(e) => setOwner(e.target.value)}>
           <option value="">All owners</option>
           {options?.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-        </select>
+        </NativeSelect>
         <label className="flex items-center gap-1.5 text-sm">
           <input type="checkbox" checked={staleOnly} onChange={(e) => setStale(e.target.checked)} />
           Stale only
@@ -49,7 +51,7 @@ export function PipelineClient() {
       <Status error={action.error ?? board.error} message={action.message} />
       <Board
         busy={action.busy}
-        columns={data.columns.map((c) => ({ id: c.stage, title: humanize(c.stage), total: c.total, items: c.cards }))}
+        columns={data.columns.map((c) => ({ id: c.stage, title: stageName(c.stage), total: c.total, items: c.cards }))}
         label={(card) => card.brandName}
         onMove={(card, stage) => {
           const current = data.columns.find((c) => c.cards.some((x) => x.id === card.id))?.stage;
@@ -82,7 +84,7 @@ export function PipelineClient() {
         }}
       />
       {pending ? (
-        <Modal title={`Move ${pending.card.brandName} to ${humanize(pending.stage)}`} onClose={() => setPending(null)}>
+        <Modal title={`Move ${pending.card.brandName} to ${stageName(pending.stage)}`} onClose={() => setPending(null)}>
           <form
             className="space-y-3"
             onSubmit={(event) => {
@@ -99,24 +101,24 @@ export function PipelineClient() {
             {pending.stage === "LOST" ? (
               <>
                 <Field label="Reason">
-                  <select name="lostReason" required className={inputClass} defaultValue="">
+                  <NativeSelect name="lostReason" required className={inputClass} defaultValue="">
                     <option value="" disabled>Choose a reason</option>
                     {["BUDGET", "TIMING", "CHOSE_ANOTHER", "NO_RESPONSE", "NOT_A_FIT", "OTHER"].map((r) => (
                       <option key={r} value={r}>{humanize(r)}</option>
                     ))}
-                  </select>
+                  </NativeSelect>
                 </Field>
-                <Field label="Details (required for Other)"><textarea name="lostReasonDetail" className={inputClass} /></Field>
+                <Field label="Details (required for Other)"><Textarea name="lostReasonDetail" className={inputClass} /></Field>
               </>
             ) : (
               <>
-                <Field label="Next action"><input name="nextAction" required defaultValue={pending.card.nextAction ?? ""} className={inputClass} /></Field>
+                <Field label="Next action"><Input name="nextAction" required defaultValue={pending.card.nextAction ?? ""} className={inputClass} /></Field>
                 <Field label={pending.stage === "NURTURE" ? "Check back on (future date)" : "Follow-up date"}>
-                  <input type="datetime-local" name="nextActionAt" required defaultValue={toLocalInput(pending.card.nextActionAt, data.timeZone)} className={inputClass} />
+                  <Input type="datetime-local" name="nextActionAt" required defaultValue={toLocalInput(pending.card.nextActionAt, data.timeZone)} className={inputClass} />
                 </Field>
               </>
             )}
-            <button className={primaryClass} disabled={action.busy}>Move</button>
+            <Button size="sm" disabled={action.busy}>Move</Button>
             <Status error={action.error} />
           </form>
         </Modal>

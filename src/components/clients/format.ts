@@ -1,3 +1,4 @@
+import { stageName } from "@/lib/workspace-general";
 import {
   CLIENT_STAGES,
   CLIENT_TABLE_COLUMNS,
@@ -37,18 +38,6 @@ export const CLIENT_SORT_VALUES = [
   "createdAt",
   "updatedAt",
 ] as const;
-
-export const STAGE_LABELS: Record<string, string> = {
-  NEW: "New",
-  CONTACTED: "Contacted",
-  INTERESTED: "Interested",
-  DISCOVERY_SCHEDULED: "Discovery scheduled",
-  PROPOSAL_SENT: "Proposal sent",
-  NEGOTIATION: "Negotiation",
-  WON: "Won",
-  LOST: "Lost",
-  NURTURE: "Nurture",
-};
 
 export const PRIORITY_LABELS: Record<string, string> = {
   HOT: "Hot",
@@ -102,7 +91,7 @@ export const DEFAULT_COLUMN_VISIBILITY: Record<ClientTableColumn, boolean> = {
 };
 
 export function stageLabel(stage: string): string {
-  return STAGE_LABELS[stage] ?? stage;
+  return stageName(stage);
 }
 
 export function priorityLabel(priority: string): string {

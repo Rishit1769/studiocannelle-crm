@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { CallNoteCard } from "./CallNoteCard";
 import { DEFAULT_CALL_TIMEZONE, resolveTimeZone } from "./format";
@@ -76,13 +77,13 @@ export function CallNotesPanel({
       ) : notes.stopped ? null : notes.error && !notes.data ? (
         <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
           <p>{notes.error}</p>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={notes.refresh}
             className="mt-2 min-h-9 rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : notes.data && notes.data.items.length === 0 ? (
         <p className="rounded-md border border-dashed p-4 text-sm text-muted-foreground">

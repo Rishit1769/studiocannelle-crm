@@ -1,5 +1,7 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
@@ -249,13 +251,13 @@ export function ClientDetailClient({
           className="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
         >
           <span>{loadError}</span>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={() => void loadDetail()}
             className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : null}
 
@@ -355,7 +357,7 @@ export function ClientDetailClient({
         {TABS.map((entry, index) => {
           const selected = tab === entry.key;
           return (
-            <button
+            <Button variant="unstyled" size="none"
               key={entry.key}
               id={`client-tab-${entry.key}`}
               type="button"
@@ -372,7 +374,7 @@ export function ClientDetailClient({
               }`}
             >
               {entry.label}
-            </button>
+            </Button>
           );
         })}
       </div>
@@ -504,7 +506,7 @@ export function ClientDetailClient({
               </h2>
               <p className="text-sm text-muted-foreground">
                 Moving this client to Trash hides it from lists and can be undone from the Trash
-                page for 30 days.
+                page for {retentionDays()} days.
               </p>
               {moveError ? (
                 <div
@@ -513,7 +515,7 @@ export function ClientDetailClient({
                 >
                   <p>{moveError}</p>
                   {moveStale ? (
-                    <button
+                    <Button variant="outline" size="none"
                       type="button"
                       onClick={() => {
                         setMoveError("");
@@ -524,7 +526,7 @@ export function ClientDetailClient({
                       className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
                     >
                       Reload latest
-                    </button>
+                    </Button>
                   ) : null}
                 </div>
               ) : null}
@@ -535,26 +537,26 @@ export function ClientDetailClient({
                     days.
                   </p>
                   <div className="flex flex-wrap gap-2">
-                    <button
+                    <Button variant="unstyled" size="none"
                       type="button"
                       disabled={movePending}
                       onClick={() => void handleMoveToTrash()}
                       className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white disabled:opacity-60"
                     >
                       {movePending ? "Moving…" : "Confirm move to Trash"}
-                    </button>
-                    <button
+                    </Button>
+                    <Button variant="outline" size="none"
                       type="button"
                       disabled={movePending}
                       onClick={() => setMoveConfirm(false)}
                       className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted disabled:opacity-60"
                     >
                       Cancel
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ) : (
-                <button
+                <Button variant="outline" size="none"
                   type="button"
                   onClick={() => {
                     setMoveConfirm(true);
@@ -563,7 +565,7 @@ export function ClientDetailClient({
                   className="min-h-9 rounded-md border border-destructive/50 bg-background px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   Move to Trash
-                </button>
+                </Button>
               )}
             </section>
           </>

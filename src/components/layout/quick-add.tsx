@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -61,7 +62,7 @@ export function QuickAdd() {
 
   return (
     <div ref={containerRef} className="relative">
-      <button
+      <Button variant="outline" size="none"
         ref={triggerRef}
         type="button"
         onClick={() => setOpenPath(open ? null : pathname)}
@@ -72,7 +73,7 @@ export function QuickAdd() {
       >
         <Plus aria-hidden="true" size={15} strokeWidth={2} />
         Quick add
-      </button>
+      </Button>
       {open ? (
         <div
           ref={menuRef}

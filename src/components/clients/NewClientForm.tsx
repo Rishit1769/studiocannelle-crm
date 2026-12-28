@@ -1,5 +1,9 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -448,13 +452,13 @@ export function NewClientForm() {
           className="flex flex-wrap items-center gap-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
         >
           <span>{loadError}</span>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={() => void load()}
             className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : null}
 
@@ -470,13 +474,13 @@ export function NewClientForm() {
               className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-accent/40 bg-accent-soft p-3 text-sm text-foreground"
             >
               <span>Unsaved draft restored from this browser session.</span>
-              <button
+              <Button variant="outline" size="none"
                 type="button"
                 onClick={handleDiscardDraft}
                 className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
               >
                 Discard draft
-              </button>
+              </Button>
             </div>
           ) : null}
 
@@ -515,14 +519,14 @@ export function NewClientForm() {
                     />
                     I understand this may duplicate an existing client and want to save anyway.
                   </label>
-                  <button
+                  <Button variant="unstyled" size="none"
                     type="button"
                     disabled={submitting || !duplicateConfirmed}
                     onClick={() => void submit(true)}
                     className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white disabled:opacity-60"
                   >
                     {submitting ? "Saving…" : "Confirm duplicate override and save"}
-                  </button>
+                  </Button>
                 </div>
               ) : null}
             </div>
@@ -532,7 +536,7 @@ export function NewClientForm() {
             <label htmlFor="client-brand" className={LABEL_CLASS}>
               Brand name
             </label>
-            <input
+            <Input
               id="client-brand"
               type="text"
               required
@@ -551,7 +555,7 @@ export function NewClientForm() {
                 <label htmlFor="client-contact-name" className={LABEL_CLASS}>
                   Contact name
                 </label>
-                <input
+                <Input
                   id="client-contact-name"
                   type="text"
                   autoComplete="name"
@@ -565,7 +569,7 @@ export function NewClientForm() {
                 <label htmlFor="client-contact-title" className={LABEL_CLASS}>
                   Contact title (optional)
                 </label>
-                <input
+                <Input
                   id="client-contact-title"
                   type="text"
                   value={form.contactTitle}
@@ -578,7 +582,7 @@ export function NewClientForm() {
                 <label htmlFor="client-contact-phone" className={LABEL_CLASS}>
                   Contact phone
                 </label>
-                <input
+                <Input
                   id="client-contact-phone"
                   type="tel"
                   inputMode="tel"
@@ -593,7 +597,7 @@ export function NewClientForm() {
                 <label htmlFor="client-contact-email" className={LABEL_CLASS}>
                   Contact email
                 </label>
-                <input
+                <Input
                   id="client-contact-email"
                   type="email"
                   inputMode="email"
@@ -626,7 +630,7 @@ export function NewClientForm() {
               <label htmlFor="client-owner" className={LABEL_CLASS}>
                 Owner
               </label>
-              <select
+              <NativeSelect
                 id="client-owner"
                 required
                 value={form.ownerId}
@@ -642,7 +646,7 @@ export function NewClientForm() {
                     {member.id === defaultOwnerId ? " (default)" : ""}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
               {!defaultOwnerId && members.length > 0 ? (
                 <p className="text-xs text-muted-foreground">
                   Navleen is not an active member, so choose an active owner explicitly.
@@ -653,7 +657,7 @@ export function NewClientForm() {
               <label htmlFor="client-priority" className={LABEL_CLASS}>
                 Priority
               </label>
-              <select
+              <NativeSelect
                 id="client-priority"
                 value={form.priority}
                 onChange={(event) => setForm((current) => ({ ...current, priority: event.target.value }))}
@@ -664,13 +668,13 @@ export function NewClientForm() {
                     {priorityLabel(priority)}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             </div>
             <div className="space-y-1">
               <label htmlFor="client-stage" className={LABEL_CLASS}>
                 Stage
               </label>
-              <select
+              <NativeSelect
                 id="client-stage"
                 value={form.stage}
                 onChange={(event) => setForm((current) => ({ ...current, stage: event.target.value }))}
@@ -681,13 +685,13 @@ export function NewClientForm() {
                     {stageLabel(stage)}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             </div>
             <div className="space-y-1">
               <label htmlFor="client-next-action" className={LABEL_CLASS}>
                 Next action
               </label>
-              <input
+              <Input
                 id="client-next-action"
                 type="text"
                 value={form.nextAction}
@@ -700,7 +704,7 @@ export function NewClientForm() {
               <label htmlFor="client-next-action-at" className={LABEL_CLASS}>
                 Next action date ({timeZone})
               </label>
-              <input
+              <Input
                 id="client-next-action-at"
                 type="datetime-local"
                 value={form.nextActionLocal}
@@ -717,7 +721,7 @@ export function NewClientForm() {
                   <label htmlFor="client-lost-reason" className={LABEL_CLASS}>
                     Lost reason
                   </label>
-                  <select
+                  <NativeSelect
                     id="client-lost-reason"
                     value={form.lostReason}
                     onChange={(event) => setForm((current) => ({ ...current, lostReason: event.target.value }))}
@@ -729,14 +733,14 @@ export function NewClientForm() {
                         {lostReasonLabel(reason)}
                       </option>
                     ))}
-                  </select>
+                  </NativeSelect>
                 </div>
                 {form.lostReason === "OTHER" ? (
                   <div className="space-y-1">
                     <label htmlFor="client-lost-detail" className={LABEL_CLASS}>
                       Lost reason details
                     </label>
-                    <input
+                    <Input
                       id="client-lost-detail"
                       type="text"
                       value={form.lostReasonDetail}
@@ -759,7 +763,7 @@ export function NewClientForm() {
                 <label htmlFor="client-website" className={LABEL_CLASS}>
                   Website
                 </label>
-                <input
+                <Input
                   id="client-website"
                   type="url"
                   value={form.website}
@@ -773,7 +777,7 @@ export function NewClientForm() {
                 <label htmlFor="client-industry" className={LABEL_CLASS}>
                   Industry
                 </label>
-                <input
+                <Input
                   id="client-industry"
                   type="text"
                   value={form.industry}
@@ -786,7 +790,7 @@ export function NewClientForm() {
                 <label htmlFor="client-city" className={LABEL_CLASS}>
                   City
                 </label>
-                <input
+                <Input
                   id="client-city"
                   type="text"
                   value={form.city}
@@ -799,7 +803,7 @@ export function NewClientForm() {
                 <label htmlFor="client-source" className={LABEL_CLASS}>
                   Lead source
                 </label>
-                <input
+                <Input
                   id="client-source"
                   type="text"
                   value={form.source}
@@ -812,7 +816,7 @@ export function NewClientForm() {
                 <label htmlFor="client-estimated-value" className={LABEL_CLASS}>
                   Estimated value
                 </label>
-                <input
+                <Input
                   id="client-estimated-value"
                   type="text"
                   inputMode="decimal"
@@ -825,7 +829,7 @@ export function NewClientForm() {
                 <label htmlFor="client-currency" className={LABEL_CLASS}>
                   Currency
                 </label>
-                <input
+                <Input
                   id="client-currency"
                   type="text"
                   maxLength={3}
@@ -838,7 +842,7 @@ export function NewClientForm() {
                 <label htmlFor="client-expected-close" className={LABEL_CLASS}>
                   Expected close month
                 </label>
-                <input
+                <Input
                   id="client-expected-close"
                   type="month"
                   value={form.expectedCloseMonth}
@@ -852,7 +856,7 @@ export function NewClientForm() {
                 <label htmlFor="client-social-links" className={LABEL_CLASS}>
                   Social links (one per line: Label | https://url)
                 </label>
-                <textarea
+                <Textarea
                   id="client-social-links"
                   rows={2}
                   value={form.socialLinksText}
@@ -866,13 +870,13 @@ export function NewClientForm() {
           </details>
 
           <div className="flex flex-wrap items-center gap-3">
-            <button
+            <Button size="none"
               type="submit"
               disabled={submitting}
               className="min-h-10 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               {submitting ? "Saving lead…" : "Save lead"}
-            </button>
+            </Button>
             <Link
               href="/clients"
               className="inline-flex min-h-10 items-center rounded-md border border-border bg-background px-4 py-2 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -880,13 +884,13 @@ export function NewClientForm() {
               Cancel
             </Link>
             {hasMeaningfulContent(form) ? (
-              <button
+              <Button variant="unstyled" size="none"
                 type="button"
                 onClick={handleDiscardDraft}
                 className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 Discard draft
-              </button>
+              </Button>
             ) : null}
           </div>
           <p className="text-xs text-muted-foreground">

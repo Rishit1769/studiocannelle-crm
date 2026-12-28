@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { API, Empty, Loading, PageHeader, Status, buttonClass, formatWhen, send, useAction, useLive } from "./ui";
@@ -31,14 +32,14 @@ export function NotificationsClient() {
     <div className="space-y-4">
       <PageHeader title="Notifications" hint={`${inbox.data.unread} unread`}>
         <Link href="/settings/notifications" className={buttonClass}>Preferences</Link>
-        <button type="button" className={buttonClass} onClick={() => void mark(null, true)}>Mark all read</button>
+        <Button variant="outline" size="sm" type="button" onClick={() => void mark(null, true)}>Mark all read</Button>
       </PageHeader>
       <Status error={action.error} />
       {inbox.data.items.length === 0 ? <Empty>Nothing yet. Mentions, assignments and reminders appear here.</Empty> : null}
       <ul className="space-y-2">
         {inbox.data.items.map((item) => (
           <li key={item.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3">
-            <button
+            <Button variant="unstyled" size="none"
               type="button"
               className={`flex-1 text-left text-sm hover:underline ${item.readAt ? "text-muted-foreground" : "font-semibold"}`}
               onClick={async () => {
@@ -47,11 +48,11 @@ export function NotificationsClient() {
               }}
             >
               {item.readAt ? "" : "Unread: "}{item.title}
-            </button>
+            </Button>
             <span className="text-xs text-muted-foreground">{formatWhen(item.createdAt, inbox.data!.timeZone)}</span>
-            <button type="button" className={buttonClass} onClick={() => void mark(item.id, !item.readAt)}>
+            <Button variant="outline" size="sm" type="button" onClick={() => void mark(item.id, !item.readAt)}>
               {item.readAt ? "Mark unread" : "Mark read"}
-            </button>
+            </Button>
           </li>
         ))}
       </ul>

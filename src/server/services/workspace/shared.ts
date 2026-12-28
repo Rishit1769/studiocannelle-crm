@@ -178,7 +178,8 @@ export function buildSnippet(
   return `${prefix}${window}${suffix}`.slice(0, maxLength + 2);
 }
 
-export function clientStageLabel(stage: string): string {
+export function clientStageLabel(stage: string, labels: Record<string, string> = {}): string {
+  if (labels[stage]) return labels[stage];
   switch (stage) {
     case "NEW":
       return "New";

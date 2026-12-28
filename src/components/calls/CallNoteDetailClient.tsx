@@ -1,5 +1,8 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { apiMutation, describeApiError } from "./api";
@@ -148,7 +151,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
     if (!note || noteTrashBusy || noteTrashed) return;
     if (
       typeof window !== "undefined" &&
-      !window.confirm("Move this call note to Trash? It can be restored within 30 days.")
+      !window.confirm(`Move this call note to Trash? It can be restored within ${retentionDays()} days.`)
     ) {
       return;
     }
@@ -173,7 +176,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
     if (commentTrashBusyId) return;
     if (
       typeof window !== "undefined" &&
-      !window.confirm("Move this comment to Trash? It can be restored within 30 days.")
+      !window.confirm(`Move this comment to Trash? It can be restored within ${retentionDays()} days.`)
     ) {
       return;
     }
@@ -231,7 +234,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
 
       {noteTrashed ? (
         <div role="status" className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-4 text-sm">
-          <p>Call note moved to Trash. It can be restored within 30 days.</p>
+          <p>Call note moved to Trash. It can be restored within {retentionDays()} days.</p>
           <Link href="/calls" className="mt-2 inline-block font-medium underline underline-offset-4">
             Back to call notes
           </Link>
@@ -254,13 +257,13 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
       ) : notePoll.stopped ? null : notePoll.error && !note ? (
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{notePoll.error}</p>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={notePoll.refresh}
             className="mt-3 inline-flex min-h-10 items-center rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : note ? (
         <>
@@ -306,46 +309,46 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               </div>
               <div className="flex flex-wrap gap-2">
                 {!noteTrashed && note.isRead ? (
-                  <button
+                  <Button variant="outline" size="none"
                     type="button"
                     onClick={() => void setReadState(false)}
                     disabled={actionBusy}
                     className="min-h-10 rounded-md border px-3 py-2 text-sm font-medium hover:bg-muted disabled:opacity-60"
                   >
                     {actionBusy ? "Updating…" : "Mark unread"}
-                  </button>
+                  </Button>
                 ) : !noteTrashed ? (
-                  <button
+                  <Button size="none"
                     type="button"
                     onClick={() => void setReadState(true)}
                     disabled={actionBusy}
                     className="min-h-10 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-60"
                   >
                     {actionBusy ? "Updating…" : "Mark as read"}
-                  </button>
+                  </Button>
                 ) : null}
                 {!noteTrashed ? (
-                  <button
+                  <Button variant="outline" size="none"
                     type="button"
                     onClick={() => void moveNoteToTrash()}
                     disabled={noteTrashBusy}
                     className="min-h-10 rounded-md border border-red-500/40 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
                   >
                     {noteTrashBusy ? "Moving to Trash…" : "Move to Trash"}
-                  </button>
+                  </Button>
                 ) : null}
               </div>
             </div>
             {actionError ? (
               <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
                 <p>{actionError}</p>
-                <button
+                <Button variant="outline" size="none"
                   type="button"
                   onClick={() => setActionError(null)}
                   className="mt-2 min-h-9 rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
                 >
                   Dismiss
-                </button>
+                </Button>
               </div>
             ) : null}
 
@@ -416,13 +419,13 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
             ) : commentsPoll.error && !commentsPoll.data ? (
               <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
                 <p>{commentsPoll.error}</p>
-                <button
+                <Button variant="outline" size="none"
                   type="button"
                   onClick={commentsPoll.refresh}
                   className="mt-2 min-h-9 rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
                 >
                   Retry
-                </button>
+                </Button>
               </div>
             ) : commentsPoll.data && commentsPoll.data.items.length === 0 ? (
               <p className="text-sm text-muted-foreground">No comments yet. Start the discussion.</p>
@@ -438,14 +441,14 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                         </span>
                       </p>
                       {!noteTrashed ? (
-                        <button
+                        <Button variant="outline" size="none"
                           type="button"
                           onClick={() => void moveCommentToTrash(comment)}
                           disabled={commentTrashBusyId === comment.id}
                           className="min-h-9 rounded-md border border-red-500/40 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
                         >
                           {commentTrashBusyId === comment.id ? "Moving to Trash…" : "Move to Trash"}
-                        </button>
+                        </Button>
                       ) : null}
                     </div>
                     {/* Rendered as React text only; HTML is never interpreted. */}
@@ -467,7 +470,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                 <label htmlFor="call-comment-body" className="block text-sm font-medium">
                   Add a comment
                 </label>
-                <textarea
+                <Textarea
                   id="call-comment-body"
                   value={commentBody}
                   onChange={(event) => setCommentBody(event.target.value)}
@@ -486,7 +489,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                     {members.map((member) => {
                       const selected = selectedMentions.includes(member.id);
                       return (
-                        <button
+                        <Button size="none"
                           key={member.id}
                           type="button"
                           aria-pressed={selected}
@@ -498,7 +501,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
                           }`}
                         >
                           @{member.name}
-                        </button>
+                        </Button>
                       );
                     })}
                   </div>
@@ -507,22 +510,22 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               {commentError ? (
                 <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
                   <p>{commentError}</p>
-                  <button
+                  <Button variant="outline" size="none"
                     type="submit"
                     disabled={commentBusy}
                     className="mt-2 min-h-9 rounded-md border px-3 py-1.5 font-medium hover:bg-muted disabled:opacity-60"
                   >
                     Retry comment
-                  </button>
+                  </Button>
                 </div>
               ) : null}
-              <button
+              <Button size="none"
                 type="submit"
                 disabled={commentBusy || !commentBody.trim()}
                 className="inline-flex min-h-10 items-center rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {commentBusy ? "Posting…" : "Post comment"}
-              </button>
+              </Button>
             </form>
             ) : null}
           </section>

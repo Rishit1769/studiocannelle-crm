@@ -1,8 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { studioNameForPublicPage } from "../studio-name";
 import { PasswordSetupForm } from "../password-setup-form";
 
-export const metadata: Metadata = { title: "Activate account — Studio CRM" };
+export const dynamic = "force-dynamic";
+
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: `Activate account — ${await studioNameForPublicPage()}` };
+}
 
 export default async function ActivatePage({
   searchParams,
@@ -16,7 +21,7 @@ export default async function ActivatePage({
     <div className="space-y-6">
       <div className="space-y-2">
         <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
-          Studio CRM
+          {await studioNameForPublicPage()}
         </p>
         <h1 className="text-2xl font-semibold tracking-tight">Activate account</h1>
         <p className="text-sm text-muted-foreground">

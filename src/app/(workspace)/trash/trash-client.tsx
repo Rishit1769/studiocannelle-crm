@@ -1,5 +1,8 @@
 "use client";
 
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useCallback, useEffect, useState } from "react";
 import {
   formatDateTimeInTimeZone,
@@ -181,7 +184,7 @@ export function TrashClient() {
           <label htmlFor="trash-type" className="text-sm font-medium">
             Record type
           </label>
-          <select
+          <NativeSelect
             id="trash-type"
             value={typeFilter}
             onChange={(event) => {
@@ -196,7 +199,7 @@ export function TrashClient() {
                 {type}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </div>
         <p className="text-muted-foreground text-sm">
           {total} {total === 1 ? "record" : "records"} in Trash
@@ -257,7 +260,7 @@ export function TrashClient() {
                     ) : null}
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <button
+                    <Button variant="outline" size="none"
                       type="button"
                       disabled={!item.restorable || pending}
                       onClick={() => {
@@ -268,8 +271,8 @@ export function TrashClient() {
                       className="rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
                     >
                       Restore
-                    </button>
-                    <button
+                    </Button>
+                    <Button variant="outline" size="none"
                       type="button"
                       disabled={!item.permanentDeletion.eligible || pending}
                       onClick={() => {
@@ -282,7 +285,7 @@ export function TrashClient() {
                       className="border-destructive text-destructive rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50"
                     >
                       Permanently delete
-                    </button>
+                    </Button>
                   </div>
                 </div>
 
@@ -299,22 +302,22 @@ export function TrashClient() {
                       under it stay in Trash.
                     </p>
                     <div className="flex gap-2">
-                      <button
+                      <Button size="none"
                         type="button"
                         disabled={pending}
                         onClick={() => void handleRestore(item)}
                         className="bg-primary text-primary-foreground rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-60"
                       >
                         {pending ? "Restoring…" : "Confirm restore"}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="none"
                         type="button"
                         disabled={pending}
                         onClick={() => setRestoreConfirmKey(null)}
                         className="rounded-md border px-3 py-1.5 text-xs"
                       >
                         Cancel
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ) : null}
@@ -327,7 +330,7 @@ export function TrashClient() {
                       <label htmlFor={`confirm-${key}`} className="block text-xs font-medium">
                         Type <code>{item.permanentDeletion.confirmation}</code> to confirm
                       </label>
-                      <input
+                      <Input
                         id={`confirm-${key}`}
                         type="text"
                         autoComplete="off"
@@ -340,7 +343,7 @@ export function TrashClient() {
                       <label htmlFor={`password-${key}`} className="block text-xs font-medium">
                         Your current password
                       </label>
-                      <input
+                      <Input
                         id={`password-${key}`}
                         type="password"
                         autoComplete="current-password"
@@ -350,7 +353,7 @@ export function TrashClient() {
                       />
                     </div>
                     <div className="flex gap-2">
-                      <button
+                      <Button variant="unstyled" size="none"
                         type="button"
                         disabled={
                           pending ||
@@ -361,8 +364,8 @@ export function TrashClient() {
                         className="bg-destructive rounded-md px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
                       >
                         {pending ? "Deleting…" : "Permanently delete"}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="none"
                         type="button"
                         disabled={pending}
                         onClick={() => {
@@ -373,7 +376,7 @@ export function TrashClient() {
                         className="rounded-md border px-3 py-1.5 text-xs"
                       >
                         Cancel
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ) : null}
@@ -385,25 +388,25 @@ export function TrashClient() {
 
       {totalPages > 1 ? (
         <div className="flex items-center justify-between gap-2 text-sm">
-          <button
+          <Button variant="outline" size="none"
             type="button"
             disabled={page <= 1 || loading}
             onClick={() => setPage((current) => Math.max(1, current - 1))}
             className="rounded-md border px-3 py-1.5 disabled:opacity-50"
           >
             Previous
-          </button>
+          </Button>
           <span>
             Page {page} of {totalPages}
           </span>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             disabled={page >= totalPages || loading}
             onClick={() => setPage((current) => current + 1)}
             className="rounded-md border px-3 py-1.5 disabled:opacity-50"
           >
             Next
-          </button>
+          </Button>
         </div>
       ) : null}
     </div>

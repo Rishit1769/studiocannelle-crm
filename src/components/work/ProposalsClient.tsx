@@ -1,11 +1,12 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
+import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { useState } from "react";
-import {
-  API, Empty, Field, Files, Loading, Modal, PageHeader, Status, buttonClass, formatWhen, fromLocalInput, humanize,
-  inputClass, primaryClass, send, toLocalInput, useAction, useLive, useOptions, type Options,
-} from "./ui";
+import { API, Empty, Field, Files, Loading, Modal, PageHeader, Status, buttonClass, formatWhen, fromLocalInput, humanize, inputClass, send, toLocalInput, useAction, useLive, useOptions, type Options } from "./ui";
 
 type Proposal = {
   id: string; clientId: string; number: number; scope: string; amount: string; currency: string; status: string;
@@ -28,11 +29,11 @@ export function ProposalsClient({ clientId }: { clientId?: string }) {
   return (
     <div className="space-y-4">
       {clientId ? (
-        <button type="button" className={buttonClass} onClick={() => setEditing({ source: null, newVersion: false })}>New proposal</button>
+        <Button variant="outline" size="sm" type="button" onClick={() => setEditing({ source: null, newVersion: false })}>New proposal</Button>
       ) : (
         <PageHeader title="Proposals" hint="Sent proposals are locked. Revise by creating a new version.">
           <Link className={buttonClass} href="/settings/templates">Service templates</Link>
-          <button type="button" className={primaryClass} onClick={() => setEditing({ source: null, newVersion: false })}>New proposal</button>
+          <Button size="sm" type="button" onClick={() => setEditing({ source: null, newVersion: false })}>New proposal</Button>
         </PageHeader>
       )}
       <Status error={action.error} message={action.message} />
@@ -54,23 +55,23 @@ export function ProposalsClient({ clientId }: { clientId?: string }) {
             </p>
             <div className="flex flex-wrap gap-2">
               {(NEXT[p.status] ?? []).map((status) => (
-                <button key={status} type="button" className={buttonClass} disabled={action.busy}
+                <Button variant="outline" size="sm" key={status} type="button" disabled={action.busy}
                   onClick={() => {
                     if (!window.confirm(`Mark version ${p.number} as ${status.toLowerCase()}?`)) return;
                     void action.run(() => send(`proposals/${p.id}`, "PATCH", { expectedVersion: p.version, status }), "Updated.");
                   }}>
                   Mark {status.toLowerCase()}
-                </button>
+                </Button>
               ))}
-              {p.status === "DRAFT" ? <button type="button" className={buttonClass} onClick={() => setEditing({ source: p, newVersion: false })}>Edit draft</button> : null}
-              <button type="button" className={buttonClass} onClick={() => setEditing({ source: p, newVersion: true })}>New version</button>
-              <button type="button" className="text-sm text-destructive underline"
+              {p.status === "DRAFT" ? <Button variant="outline" size="sm" type="button" onClick={() => setEditing({ source: p, newVersion: false })}>Edit draft</Button> : null}
+              <Button variant="outline" size="sm" type="button" onClick={() => setEditing({ source: p, newVersion: true })}>New version</Button>
+              <Button variant="unstyled" size="none" type="button" className="text-sm text-destructive underline"
                 onClick={() => {
                   if (!window.confirm("Move this proposal to Trash?")) return;
                   void action.run(() => send("trash/delete", "POST", { entityType: "Proposal", id: p.id, expectedVersion: p.version }), "Moved to Trash.");
                 }}>
                 Trash
-              </button>
+              </Button>
             </div>
             <Files parent="proposalId" id={p.id} files={p.files} onChange={list.refresh} />
           </li>
@@ -111,14 +112,14 @@ function ProposalForm({ source, newVersion, clientId, options, zone, onSaved }: 
     >
       {!source && !clientId ? (
         <Field label="Client">
-          <select name="clientId" required defaultValue="" className={inputClass}>
+          <NativeSelect name="clientId" required defaultValue="" className={inputClass}>
             <option value="" disabled>Choose a client</option>
             {options.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
-          </select>
+          </NativeSelect>
         </Field>
       ) : null}
       <Field label="Start from a template">
-        <select className={inputClass} value="" onChange={(e) => {
+        <NativeSelect className={inputClass} value="" onChange={(e) => {
           const template = templates.data?.items.find((t) => t.id === e.target.value);
           if (!template) return;
           setScope(template.scope);
@@ -130,7 +131,7 @@ function ProposalForm({ source, newVersion, clientId, options, zone, onSaved }: 
           {templates.data?.items.map((t) => (
             <option key={t.id} value={t.id}>{t.title} ({t.currency} {Number(t.priceMin)}–{Number(t.priceMax)})</option>
           ))}
-        </select>
+        </NativeSelect>
       </Field>
       <fieldset className="flex flex-wrap gap-3 text-sm">
         <legend className="text-xs font-medium text-muted-foreground">Services</legend>
@@ -142,13 +143,13 @@ function ProposalForm({ source, newVersion, clientId, options, zone, onSaved }: 
           </label>
         ))}
       </fieldset>
-      <Field label="Scope"><textarea required rows={6} value={scope} onChange={(e) => setScope(e.target.value)} className={inputClass} /></Field>
+      <Field label="Scope"><Textarea required rows={6} value={scope} onChange={(e) => setScope(e.target.value)} className={inputClass} /></Field>
       <div className="grid grid-cols-3 gap-3">
-        <div className="col-span-2"><Field label="Amount"><input required inputMode="decimal" pattern="\d+(\.\d{1,4})?" value={amount} onChange={(e) => setAmount(e.target.value)} className={inputClass} /></Field></div>
-        <Field label="Currency"><input required maxLength={3} value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} className={inputClass} /></Field>
+        <div className="col-span-2"><Field label="Amount"><Input required inputMode="decimal" pattern="\d+(\.\d{1,4})?" value={amount} onChange={(e) => setAmount(e.target.value)} className={inputClass} /></Field></div>
+        <Field label="Currency"><Input required maxLength={3} value={currency} onChange={(e) => setCurrency(e.target.value.toUpperCase())} className={inputClass} /></Field>
       </div>
-      <Field label="Valid until"><input type="datetime-local" name="validUntil" defaultValue={toLocalInput(source?.validUntil, zone)} className={inputClass} /></Field>
-      <button className={primaryClass} disabled={action.busy}>{editingDraft ? "Save draft" : "Create version"}</button>
+      <Field label="Valid until"><Input type="datetime-local" name="validUntil" defaultValue={toLocalInput(source?.validUntil, zone)} className={inputClass} /></Field>
+      <Button size="sm" disabled={action.busy}>{editingDraft ? "Save draft" : "Create version"}</Button>
       <Status error={action.error} />
     </form>
   );
@@ -164,7 +165,7 @@ export function TemplatesClient() {
   return (
     <div className="space-y-4">
       <PageHeader title="Service templates" hint="Reusable scope and price ranges for proposals.">
-        <button type="button" className={primaryClass} onClick={() => setEditing("new")}>New template</button>
+        <Button size="sm" type="button" onClick={() => setEditing("new")}>New template</Button>
       </PageHeader>
       <Status error={action.error} message={action.message} />
       {templates.data.items.length === 0 ? <Empty>No templates yet.</Empty> : null}
@@ -174,11 +175,11 @@ export function TemplatesClient() {
             <span className="flex-1">
               <span className="font-medium">{t.title}</span> · {t.service.name} · {t.currency} {Number(t.priceMin)}–{Number(t.priceMax)}
             </span>
-            <button type="button" className={buttonClass} onClick={() => setEditing(t)}>Edit</button>
-            <button type="button" className="text-destructive underline"
+            <Button variant="outline" size="sm" type="button" onClick={() => setEditing(t)}>Edit</Button>
+            <Button variant="unstyled" size="none" type="button" className="text-destructive underline"
               onClick={() => window.confirm(`Remove "${t.title}"?`) && void action.run(() => send(`templates/${t.id}`, "DELETE"), "Removed.")}>
               Remove
-            </button>
+            </Button>
           </li>
         ))}
       </ul>
@@ -193,18 +194,18 @@ export function TemplatesClient() {
               .then((ok) => ok && setEditing(null));
           }}>
             <Field label="Service">
-              <select name="serviceId" required defaultValue={current?.serviceId} className={inputClass}>
+              <NativeSelect name="serviceId" required defaultValue={current?.serviceId} className={inputClass}>
                 {options.services.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-              </select>
+              </NativeSelect>
             </Field>
-            <Field label="Title"><input name="title" required defaultValue={current?.title} className={inputClass} /></Field>
-            <Field label="Scope"><textarea name="scope" required rows={5} defaultValue={current?.scope} className={inputClass} /></Field>
+            <Field label="Title"><Input name="title" required defaultValue={current?.title} className={inputClass} /></Field>
+            <Field label="Scope"><Textarea name="scope" required rows={5} defaultValue={current?.scope} className={inputClass} /></Field>
             <div className="grid grid-cols-3 gap-3">
-              <Field label="Minimum"><input name="priceMin" required inputMode="decimal" defaultValue={current ? String(Number(current.priceMin)) : ""} className={inputClass} /></Field>
-              <Field label="Maximum"><input name="priceMax" required inputMode="decimal" defaultValue={current ? String(Number(current.priceMax)) : ""} className={inputClass} /></Field>
-              <Field label="Currency"><input name="currency" required maxLength={3} defaultValue={current?.currency ?? "INR"} className={inputClass} /></Field>
+              <Field label="Minimum"><Input name="priceMin" required inputMode="decimal" defaultValue={current ? String(Number(current.priceMin)) : ""} className={inputClass} /></Field>
+              <Field label="Maximum"><Input name="priceMax" required inputMode="decimal" defaultValue={current ? String(Number(current.priceMax)) : ""} className={inputClass} /></Field>
+              <Field label="Currency"><Input name="currency" required maxLength={3} defaultValue={current?.currency ?? "INR"} className={inputClass} /></Field>
             </div>
-            <button className={primaryClass} disabled={action.busy}>Save template</button>
+            <Button size="sm" disabled={action.busy}>Save template</Button>
             <Status error={action.error} />
           </form>
         </Modal>

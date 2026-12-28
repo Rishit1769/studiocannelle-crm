@@ -1,5 +1,7 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useState, type FormEvent } from "react";
 
 export function RecoveryRequestForm() {
@@ -39,7 +41,7 @@ export function RecoveryRequestForm() {
         <label htmlFor="recovery-email" className="text-sm font-medium">
           Email
         </label>
-        <input
+        <Input
           id="recovery-email"
           name="email"
           type="email"
@@ -55,13 +57,13 @@ export function RecoveryRequestForm() {
           {message}
         </p>
       ) : null}
-      <button
+      <Button size="none"
         type="submit"
         disabled={pending}
         className="w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-60"
       >
         {pending ? "Submitting…" : "Request recovery"}
-      </button>
+      </Button>
     </form>
   );
 }

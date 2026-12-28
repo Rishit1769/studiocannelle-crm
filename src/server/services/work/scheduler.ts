@@ -1,3 +1,4 @@
+import { getGeneral } from "@/server/services/workspace/general";
 import { getCalendarDayBounds, resolveTimeZone } from "@/lib/validation/clients";
 import { visibleClient, type WorkDb } from "./common";
 import { notify } from "./notifications";
@@ -163,11 +164,12 @@ export async function deliverEmails(db: WorkDb, transport: EmailTransport | null
       continue;
     }
     try {
+      const { studioName: studio } = await getGeneral(db);
       // Deliberately contains no client names or note content.
       await transport!({
         to: user.email,
-        subject: `Studio CRM ${payload.kind}`,
-        text: `You have a new ${payload.kind} in Studio CRM:\n${new URL(payload.href, appUrl).toString()}`,
+        subject: `${studio} ${payload.kind}`,
+        text: `You have a new ${payload.kind} in ${studio}:\n${new URL(payload.href, appUrl).toString()}`,
         idempotencyKey: job.dedupeKey,
       });
       await db.job.update({ where: { id: job.id }, data: { state: "DONE", attempts: { increment: 1 }, lastError: null } });

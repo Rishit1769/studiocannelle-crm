@@ -2,6 +2,7 @@ import { verifyPassword } from "@/server/auth/password";
 import { consumeRateLimit } from "@/server/auth/rate-limit";
 import { isWithinTrashRetention, PERMANENT_DELETE_RATE_LIMIT, PERMANENT_DELETE_RATE_LIMIT_SCOPE, trashRestorableUntil } from "@/lib/validation/trash";
 import type { AttachmentStorage } from "@/server/storage/r2";
+import { getGeneral } from "@/server/services/workspace/general";
 import { audit, notFound, stale, WorkError, type Actor, type WorkDb } from "./common";
 
 export const WORK_TRASH_TYPES = ["Task", "Event", "Proposal", "Project"] as const;
@@ -14,6 +15,7 @@ const labelOf = (type: WorkTrashType, row: { title?: string; name?: string; numb
   type === "Proposal" ? `${row.client?.brandName ?? "Client"} proposal v${row.number}` : (row.title ?? row.name ?? type);
 
 export async function listWorkTrash(db: WorkDb, now = new Date()) {
+  const { trashRetentionDays: days } = await getGeneral(db);
   const items = [];
   for (const type of WORK_TRASH_TYPES) {
     const rows = await db[MODELS[type]].findMany({
@@ -29,8 +31,8 @@ export async function listWorkTrash(db: WorkDb, now = new Date()) {
         label: labelOf(type, row),
         version: row.version as number,
         deletedAt: row.deletedAt as Date,
-        restorableUntil: trashRestorableUntil(row.deletedAt),
-        restorable: isWithinTrashRetention(row.deletedAt, now),
+        restorableUntil: trashRestorableUntil(row.deletedAt, days),
+        restorable: isWithinTrashRetention(row.deletedAt, now, days),
       });
     }
   }
@@ -49,11 +51,12 @@ export async function softDeleteWork(db: WorkDb, actor: Actor, type: WorkTrashTy
 }
 
 export async function restoreWork(db: WorkDb, actor: Actor, type: WorkTrashType, id: string, expectedVersion: number, now = new Date()) {
+  const { trashRetentionDays: days } = await getGeneral(db);
   await db.$transaction(async (tx: WorkDb) => {
     const row = await tx[MODELS[type]].findUnique({ where: { id } });
     if (!row?.deletedAt) throw notFound();
-    if (!isWithinTrashRetention(row.deletedAt, now)) {
-      throw new WorkError(409, "EXPIRED", "The 30-day restore window has ended.");
+    if (!isWithinTrashRetention(row.deletedAt, now, days)) {
+      throw new WorkError(409, "EXPIRED", "The restore window has ended.");
     }
     const result = await tx[MODELS[type]].updateMany({
       where: { id, version: expectedVersion, deletedAt: { not: null } },

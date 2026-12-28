@@ -50,6 +50,16 @@ reset). Do not run it against a real database from tests or fixtures; tests
 use synthetic identities in an isolated `_test` database. Never commit or log
 database URLs.
 
+## Managing members in the app
+
+Once one administrator is active, Settings → Workspace members can add a
+member, reissue an invite, issue a recovery link, reset access, sign a member
+out everywhere, deactivate and reactivate. Each action asks for the signed-in
+administrator's password, is rate limited and is written to the activity log.
+Links are shown once and are never emailed by the app. The last active
+administrator cannot be deactivated. The command line below is still needed for
+the first administrator and when nobody can sign in.
+
 ## Invitation, activation and recovery (offline, administrator-issued)
 
 Email delivery is deliberately disabled until the owner approves a mail

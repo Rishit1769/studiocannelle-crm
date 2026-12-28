@@ -1,5 +1,7 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useState } from "react";
 import type { SavedViewResponse } from "@/server/services/clients/saved-views";
 
@@ -56,7 +58,7 @@ export function SavedViewsBar({
           {views.map((view) => {
             const active = view.id === appliedViewId;
             return (
-              <button
+              <Button size="none"
                 key={view.id}
                 type="button"
                 aria-pressed={active}
@@ -68,7 +70,7 @@ export function SavedViewsBar({
                 }`}
               >
                 {view.name}
-              </button>
+              </Button>
             );
           })}
         </div>
@@ -79,7 +81,7 @@ export function SavedViewsBar({
           <label htmlFor="saved-view-name" className="block text-xs font-medium text-foreground">
             Saved view name
           </label>
-          <input
+          <Input
             id="saved-view-name"
             type="text"
             value={viewName}
@@ -89,27 +91,27 @@ export function SavedViewsBar({
             className="min-h-9 w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
         </div>
-        <button
+        <Button variant="outline" size="none"
           type="button"
           disabled={busy}
           onClick={onCreate}
           className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           Save as new view
-        </button>
+        </Button>
         {appliedViewId ? (
           <>
-            <button
+            <Button variant="outline" size="none"
               type="button"
               disabled={busy}
               onClick={onUpdate}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               Update view
-            </button>
+            </Button>
             {confirmingDelete ? (
               <>
-                <button
+                <Button variant="unstyled" size="none"
                   type="button"
                   disabled={busy}
                   onClick={() => {
@@ -119,25 +121,25 @@ export function SavedViewsBar({
                   className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                 >
                   Confirm delete
-                </button>
-                <button
+                </Button>
+                <Button variant="outline" size="none"
                   type="button"
                   disabled={busy}
                   onClick={() => setConfirmDeleteId(null)}
                   className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
                 >
                   Cancel
-                </button>
+                </Button>
               </>
             ) : (
-              <button
+              <Button variant="outline" size="none"
                 type="button"
                 disabled={busy}
                 onClick={() => setConfirmDeleteId(appliedViewId)}
                 className="min-h-9 rounded-md border border-destructive/50 px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
               >
                 {deleteTarget ? `Delete ${deleteTarget.name}` : "Delete view"}
-              </button>
+              </Button>
             )}
           </>
         ) : null}
@@ -146,13 +148,13 @@ export function SavedViewsBar({
       {error ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
           <span>{error}</span>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={onRefresh}
             className="rounded-md border border-border px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : null}
       {notice ? (

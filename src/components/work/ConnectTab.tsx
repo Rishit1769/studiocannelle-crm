@@ -1,5 +1,7 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { API, Empty, Field, Loading, Status, buttonClass, formatWhen, inputClass, send, useAction, useLive } from "./ui";
 
@@ -53,10 +55,10 @@ export function ConnectTab({ clientId }: { clientId: string }) {
           {data.links.map((link) => (
             <li key={link.id} className="flex items-center gap-2 text-sm">
               <a className="underline" href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>
-              <button type="button" className="text-xs text-muted-foreground underline" aria-label={`Remove link ${link.label}`}
+              <Button variant="unstyled" size="none" type="button" className="text-xs text-muted-foreground underline" aria-label={`Remove link ${link.label}`}
                 onClick={() => void action.run(() => send(`links/${link.id}`, "DELETE"), "Removed.")}>
                 Remove
-              </button>
+              </Button>
             </li>
           ))}
         </ul>
@@ -71,18 +73,18 @@ export function ConnectTab({ clientId }: { clientId: string }) {
               .then((ok) => ok && element.reset());
           }}
         >
-          <Field label="Link label"><input name="label" required maxLength={120} className={inputClass} /></Field>
-          <Field label="Link address"><input name="url" type="url" required maxLength={500} className={inputClass} /></Field>
-          <button className={buttonClass} disabled={action.busy}>Add link</button>
+          <Field label="Link label"><Input name="label" required maxLength={120} className={inputClass} /></Field>
+          <Field label="Link address"><Input name="url" type="url" required maxLength={500} className={inputClass} /></Field>
+          <Button variant="outline" size="sm" disabled={action.busy}>Add link</Button>
         </form>
       </section>
 
       <section aria-label="Logged email" className="space-y-2">
         <h2 className="text-sm font-semibold">Logged email</h2>
-        <button type="button" className={buttonClass} disabled={action.busy}
+        <Button variant="outline" size="sm" type="button" disabled={action.busy}
           onClick={() => void action.run(() => send(`outreach/${clientId}/gmail`, "POST", {}), "Gmail checked.")}>
           Check my Gmail
-        </button>
+        </Button>
         <p className="text-xs text-muted-foreground">
           Stores date, subject and sender of messages with these contacts.{" "}
           <Link href="/settings/integrations" className="underline">Connection settings</Link>

@@ -1,5 +1,7 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { apiGet, describeApiError } from "./api";
@@ -134,13 +136,13 @@ export function CallsListClient({
             </span>
           ) : null}
           {clientId ? (
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => selectClient("")}
               className="min-h-9 rounded-md border px-3 py-1.5 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2"
             >
               Clear client filter
-            </button>
+            </Button>
           ) : null}
         </div>
 
@@ -148,7 +150,7 @@ export function CallsListClient({
           <label htmlFor="call-client-filter" className="block text-sm font-medium">
             Filter by client
           </label>
-          <input
+          <Input
             id="call-client-filter"
             type="search"
             value={clientSearch}
@@ -176,7 +178,7 @@ export function CallsListClient({
             <ul className="divide-y rounded-md border" aria-label="Client search results">
               {clientResults.map((client) => (
                 <li key={client.id}>
-                  <button
+                  <Button variant="unstyled" size="none"
                     type="button"
                     onClick={() => selectClient(client.id)}
                     className="flex min-h-10 w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2"
@@ -186,7 +188,7 @@ export function CallsListClient({
                       {client.clientCode}
                       {client.doNotContact ? " · Do not contact" : ""}
                     </span>
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
@@ -210,13 +212,13 @@ export function CallsListClient({
       {list.error && !list.stopped && list.data ? (
         <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
           <p>{list.error}</p>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={list.refresh}
             className="mt-2 min-h-9 rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
           >
             Retry refresh
-          </button>
+          </Button>
         </div>
       ) : null}
 
@@ -232,13 +234,13 @@ export function CallsListClient({
       ) : list.stopped ? null : list.error && !list.data ? (
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{list.error}</p>
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={list.refresh}
             className="mt-3 inline-flex min-h-10 items-center rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
           >
             Retry
-          </button>
+          </Button>
         </div>
       ) : list.data && list.data.items.length === 0 ? (
         <div className="rounded-lg border border-dashed p-6 text-center text-sm">
@@ -272,25 +274,25 @@ export function CallsListClient({
             className="flex flex-wrap items-center justify-between gap-3 border-t pt-4 text-sm"
             aria-label="Call notes pagination"
           >
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => setPage((current) => Math.max(1, current - 1))}
               disabled={list.data.page <= 1}
               className="min-h-10 rounded-md border px-3 py-2 font-medium enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
               Previous page
-            </button>
+            </Button>
             <span className="text-muted-foreground" aria-live="polite">
               Page {list.data.page} of {Math.max(1, list.data.totalPages)} · {list.data.total} total
             </span>
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => setPage((current) => current + 1)}
               disabled={list.data.page >= Math.max(1, list.data.totalPages)}
               className="min-h-10 rounded-md border px-3 py-2 font-medium enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
             >
               Next page
-            </button>
+            </Button>
           </nav>
         </>
       ) : null}

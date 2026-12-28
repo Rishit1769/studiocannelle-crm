@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { useEffect } from "react";
 import Link from "next/link";
 
@@ -25,13 +26,13 @@ export default function WorkspaceError({
         to Home.
       </p>
       <div className="mt-4 flex flex-wrap items-center gap-3">
-        <button
+        <Button size="none"
           type="button"
           onClick={reset}
           className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           Try again
-        </button>
+        </Button>
         <Link
           href="/"
           className="text-sm font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

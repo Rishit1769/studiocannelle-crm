@@ -1,3 +1,4 @@
+import { getGeneral } from "./general";
 import { normalizeEmail, normalizePhone } from "@/lib/validation/clients";
 import {
   SEARCH_CALL_LIMIT,
@@ -162,6 +163,7 @@ export async function searchWorkspace(
   const limitedClients = clientRows.slice(0, SEARCH_CLIENT_LIMIT);
   const limitedCalls = callRows.slice(0, SEARCH_CALL_LIMIT);
 
+  const { stageLabels } = await getGeneral(db as never);
   const clientResults: WorkspaceSearchResult[] = limitedClients.map((row) => {
     const queryParts = { lower, digits, email };
     const matchedContact = row.contacts.find((contact) => contactMatchesQuery(contact, queryParts));
@@ -176,7 +178,7 @@ export async function searchWorkspace(
       type: "client",
       id: row.id,
       title: row.brandName,
-      subtitle: `${row.clientCode} · ${clientStageLabel(row.stage)} · ${row.owner.name}`,
+      subtitle: `${row.clientCode} · ${clientStageLabel(row.stage, stageLabels)} · ${row.owner.name}`,
       snippet,
       href: `/clients/${row.id}`,
     };

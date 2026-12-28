@@ -1,5 +1,6 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
 import {
   useEffect,
   useId,
@@ -143,7 +144,7 @@ export function GlobalSearch() {
         strokeWidth={1.75}
         className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
       />
-      <input
+      <Input
         ref={inputRef}
         id={inputId}
         type="search"

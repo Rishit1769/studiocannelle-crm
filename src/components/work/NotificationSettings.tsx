@@ -1,6 +1,8 @@
 "use client";
 
-import { API, Field, Loading, PageHeader, Status, inputClass, primaryClass, send, useAction, useLive } from "./ui";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { API, Field, Loading, PageHeader, Status, inputClass, send, useAction, useLive } from "./ui";
 
 type Data = {
   preferences: { inApp: boolean; email: boolean; reminders: boolean; digest: boolean; digestTime: string };
@@ -46,9 +48,9 @@ export function NotificationSettings() {
           </label>
         ))}
         <Field label="Digest time (your time zone)">
-          <input type="time" name="digestTime" required defaultValue={preferences.digestTime} className={`${inputClass} !w-auto`} />
+          <Input type="time" name="digestTime" required defaultValue={preferences.digestTime} className={`${inputClass} !w-auto`} />
         </Field>
-        <button className={primaryClass} disabled={action.busy}>Save preferences</button>
+        <Button size="sm" disabled={action.busy}>Save preferences</Button>
       </form>
       <form
         className="space-y-2"
@@ -59,9 +61,9 @@ export function NotificationSettings() {
         }}
       >
         <Field label="Flag leads as stale after this many days without activity (whole workspace)">
-          <input type="number" name="staleDays" min={1} max={365} required defaultValue={staleDays} className={`${inputClass} !w-32`} />
+          <Input type="number" name="staleDays" min={1} max={365} required defaultValue={staleDays} className={`${inputClass} !w-32`} />
         </Field>
-        <button className={primaryClass} disabled={action.busy}>Save</button>
+        <Button size="sm" disabled={action.busy}>Save</Button>
       </form>
       <Status error={action.error} message={action.message} />
     </div>

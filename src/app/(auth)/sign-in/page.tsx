@@ -1,15 +1,20 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { studioNameForPublicPage } from "../studio-name";
 import { SignInForm } from "./sign-in-form";
 
-export const metadata: Metadata = { title: "Sign in — Studio CRM" };
+export const dynamic = "force-dynamic";
 
-export default function SignInPage() {
+export async function generateMetadata(): Promise<Metadata> {
+  return { title: `Sign in — ${await studioNameForPublicPage()}` };
+}
+
+export default async function SignInPage() {
   return (
     <div className="space-y-6">
       <div className="space-y-2">
         <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
-          Studio CRM
+          {await studioNameForPublicPage()}
         </p>
         <h1 className="text-2xl font-semibold tracking-tight">Sign in</h1>
         <p className="text-sm text-muted-foreground">

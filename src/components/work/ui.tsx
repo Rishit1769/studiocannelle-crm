@@ -1,18 +1,19 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { DateTime } from "luxon";
+import { buttonVariants } from "@/components/ui/button";
 import { clientSend, describeClientApiError } from "@/components/clients/api";
 import { usePolling } from "@/components/calls/usePolling";
 
 export const API = "/api/work";
 
 export const inputClass =
-  "w-full rounded-md border border-border bg-card px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
-export const buttonClass =
-  "inline-flex items-center justify-center gap-1.5 rounded-md border border-border bg-card px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
-export const primaryClass =
-  "inline-flex items-center justify-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60";
+  "w-full rounded-md border border-input bg-card px-2.5 py-1.5 text-sm text-foreground shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-60";
+export const buttonClass = buttonVariants({ variant: "outline", size: "sm" });
+export const primaryClass = buttonVariants({ size: "sm" });
 
 export function useLive<T>(url: string | null, intervalMs = 8000) {
   return usePolling<T>(url, { realtime: true, intervalMs });
@@ -127,9 +128,9 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
     >
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <h2 className="text-base font-semibold">{title}</h2>
-        <button type="button" onClick={onClose} className={buttonClass}>
+        <Button variant="outline" size="sm" type="button" onClick={onClose}>
           Close
-        </button>
+        </Button>
       </div>
       <div className="space-y-4 p-4">{children}</div>
     </dialog>
@@ -185,7 +186,7 @@ export function Files({
         ))}
       </ul>
       <Field label="Attach a file (max 10 MiB)">
-        <input
+        <Input
           type="file"
           disabled={action.busy}
           className="text-sm"
@@ -235,14 +236,14 @@ export function ChecklistEditor({
               />
               <span className={item.checked ? "text-muted-foreground line-through" : ""}>{item.label}</span>
             </label>
-            <button
+            <Button variant="unstyled" size="none"
               type="button"
               className="text-xs text-muted-foreground underline"
               aria-label={`Remove ${item.label}`}
               onClick={() => void action.run(() => send(`checklist/${item.id}`, "DELETE"))}
             >
               Remove
-            </button>
+            </Button>
           </li>
         ))}
       </ul>
@@ -253,10 +254,10 @@ export function ChecklistEditor({
           if (label.trim()) void action.run(() => send(addPath, "POST", { label })).then((ok) => ok && setLabel(""));
         }}
       >
-        <input aria-label="New checklist item" value={label} onChange={(e) => setLabel(e.target.value)} className={inputClass} />
-        <button className={buttonClass} disabled={action.busy}>
+        <Input aria-label="New checklist item" value={label} onChange={(e) => setLabel(e.target.value)} className={inputClass} />
+        <Button variant="outline" size="sm" disabled={action.busy}>
           Add
-        </button>
+        </Button>
       </form>
       <Status error={action.error} />
     </section>

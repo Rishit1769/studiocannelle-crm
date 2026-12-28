@@ -1,5 +1,7 @@
 "use client";
 
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
 import { type ReactNode } from "react";
 import {
   DndContext,
@@ -62,7 +64,7 @@ export function Board<T extends { id: string }>({
             {column.items.map((item, index) => (
               <Card key={item.id} id={item.id} label={label(item)}>
                 {render(item)}
-                <select
+                <NativeSelect
                   aria-label={`Move ${label(item)} to`}
                   className={`${inputClass} mt-2 text-xs`}
                   value=""
@@ -84,7 +86,7 @@ export function Board<T extends { id: string }>({
                         To {c.title}
                       </option>
                     ))}
-                </select>
+                </NativeSelect>
               </Card>
             ))}
           </Column>
@@ -124,7 +126,7 @@ function Card({ id, label, children }: { id: string; label: string; children: Re
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={`rounded-md border border-border bg-card p-2.5 ${isDragging ? "relative z-10 shadow-lg" : ""}`}
     >
-      <button
+      <Button variant="unstyled" size="none"
         ref={setActivatorNodeRef}
         type="button"
         {...attributes}
@@ -133,7 +135,7 @@ function Card({ id, label, children }: { id: string; label: string; children: Re
         className="float-right ml-2 cursor-grab touch-none rounded px-1 text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         ⠿
-      </button>
+      </Button>
       {children}
     </li>
   );

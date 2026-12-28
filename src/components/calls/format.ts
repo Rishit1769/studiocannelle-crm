@@ -1,3 +1,4 @@
+import { stageName } from "@/lib/workspace-general";
 import type { CallOutcome } from "./types";
 
 export const DEFAULT_CALL_TIMEZONE = "Asia/Kolkata";
@@ -29,18 +30,6 @@ const OUTCOME_STYLES: Record<CallOutcome, string> = {
   WRONG_NUMBER: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
 };
 
-const STAGE_LABELS: Record<string, string> = {
-  NEW: "New",
-  CONTACTED: "Contacted",
-  INTERESTED: "Interested",
-  DISCOVERY_SCHEDULED: "Discovery scheduled",
-  PROPOSAL_SENT: "Proposal sent",
-  NEGOTIATION: "Negotiation",
-  WON: "Won",
-  LOST: "Lost",
-  NURTURE: "Nurture",
-};
-
 export function outcomeLabel(outcome: CallOutcome | string): string {
   return OUTCOME_LABELS[outcome as CallOutcome] ?? String(outcome);
 }
@@ -53,7 +42,7 @@ export function outcomeStyle(outcome: CallOutcome | string): string {
 }
 
 export function stageLabel(stage: string): string {
-  return STAGE_LABELS[stage] ?? stage;
+  return stageName(stage);
 }
 
 export function resolveTimeZone(raw: string | null | undefined): string {

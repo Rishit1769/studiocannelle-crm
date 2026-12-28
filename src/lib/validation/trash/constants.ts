@@ -35,7 +35,7 @@ export const CONTACT_CALL_DEPENDENCY_WARNING =
   "This contact has dependent call logs. Remove or resolve those dependencies before permanent deletion.";
 
 export const EXPIRED_RESTORE_WARNING =
-  "The 30-day restore window has ended. This record can no longer be restored but may still be permanently deleted.";
+  "The restore window has ended. This record can no longer be restored but may still be permanently deleted.";
 
 export const PARENT_DELETED_RESTORE_WARNING =
   "This child record is hidden by a deleted parent. Restore the parent before restoring this record.";
@@ -54,16 +54,16 @@ export function permanentDeleteConfirmationFor(
   return `${entityType}:${entityId}`;
 }
 
-export function trashRestorableUntil(deletedAt: Date): Date {
-  return new Date(deletedAt.getTime() + TRASH_RETENTION_DAYS_MS);
+export function trashRestorableUntil(deletedAt: Date, days: number = TRASH_RETENTION_DAYS): Date {
+  return new Date(deletedAt.getTime() + days * 86_400_000);
 }
 
 /**
  * A record is restorable while `now` is at or before the end of its 30-day
  * window. Anything strictly after the boundary is expired.
  */
-export function isWithinTrashRetention(deletedAt: Date, now: Date): boolean {
-  return now.getTime() <= trashRestorableUntil(deletedAt).getTime();
+export function isWithinTrashRetention(deletedAt: Date, now: Date, days: number = TRASH_RETENTION_DAYS): boolean {
+  return now.getTime() <= trashRestorableUntil(deletedAt, days).getTime();
 }
 
 export const DEFAULT_TRASH_TIMEZONE = "Asia/Kolkata";

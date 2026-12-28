@@ -1,13 +1,10 @@
 "use client";
 
+import { NativeSelect } from "@/components/ui/native-select";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useMemo, useState, type FormEvent } from "react";
 import type { WorkspaceSettingsView } from "@/server/services/workspace";
-
-const STATE_LABELS: Record<string, string> = {
-  ACTIVE: "Active",
-  PENDING: "Pending activation",
-  INACTIVE: "Inactive",
-};
 
 function timezoneOptions(current: string): string[] {
   const values = new Set<string>(["UTC", "Asia/Kolkata", current]);
@@ -167,7 +164,7 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
               <label htmlFor="settings-timezone" className="text-sm font-medium text-foreground">
                 Time zone
               </label>
-              <select
+              <NativeSelect
                 id="settings-timezone"
                 name="timezone"
                 value={timezoneDraft}
@@ -179,7 +176,7 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
                     {zone}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
               <p className="text-xs text-muted-foreground">
                 Signed in as {user.name} ({user.email}) · profile version {user.version}
               </p>
@@ -194,55 +191,16 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
                 {timezoneMessage}
               </p>
             ) : null}
-            <button
+            <Button size="none"
               type="submit"
               disabled={timezonePending}
               className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               {timezonePending ? "Saving…" : "Save time zone"}
-            </button>
+            </Button>
           </form>
         </section>
 
-        <section
-          aria-labelledby="members-heading"
-          className="rounded-lg border border-border bg-card p-5"
-        >
-          <h2 id="members-heading" className="text-sm font-semibold text-foreground">
-            Workspace members
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            All active members share equal administrator access.
-          </p>
-          <ul className="mt-4 divide-y divide-border">
-            {initial.members.map((member) => (
-              <li key={member.id} className="flex items-start justify-between gap-3 py-2.5">
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-medium text-foreground">{member.name}</p>
-                  <p className="truncate text-xs text-muted-foreground">{member.email}</p>
-                </div>
-                <div className="flex shrink-0 flex-col items-end gap-1">
-                  <span className="rounded border border-border px-1.5 py-0.5 text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
-                    {member.role === "ADMIN" ? "Admin" : member.role}
-                  </span>
-                  <span
-                    className={`text-[11px] ${
-                      member.state === "ACTIVE" ? "text-success" : "text-muted-foreground"
-                    }`}
-                  >
-                    {STATE_LABELS[member.state] ?? member.state}
-                  </span>
-                </div>
-              </li>
-            ))}
-          </ul>
-          <p className="mt-4 text-xs leading-relaxed text-muted-foreground">
-            Account management is deliberately offline. Administrators add, invite, recover, reset
-            or deactivate members and revoke sessions with the runbook at{" "}
-            <code className="font-mono text-[11px]">docs/runbooks/auth-setup.md</code> using{" "}
-            <code className="font-mono text-[11px]">pnpm auth:admin</code>.
-          </p>
-        </section>
       </div>
 
       <section
@@ -270,7 +228,7 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
             <label htmlFor="settings-script" className="text-sm font-medium text-foreground">
               Intro-call script
             </label>
-            <textarea
+            <Textarea
               id="settings-script"
               name="introCallScript"
               rows={6}
@@ -288,7 +246,7 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
             <label htmlFor="settings-checklist" className="text-sm font-medium text-foreground">
               Discovery checklist
             </label>
-            <textarea
+            <Textarea
               id="settings-checklist"
               name="discoveryChecklist"
               rows={6}
@@ -303,13 +261,13 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
             <div role="alert" className="space-y-1 text-sm text-destructive">
               <p>{workspaceError}</p>
               {workspaceStale ? (
-                <button
+                <Button variant="unstyled" size="none"
                   type="button"
                   onClick={() => window.location.reload()}
                   className="text-xs font-medium underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   Reload latest settings
-                </button>
+                </Button>
               ) : null}
             </div>
           ) : null}
@@ -319,13 +277,13 @@ export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) 
             </p>
           ) : null}
 
-          <button
+          <Button size="none"
             type="submit"
             disabled={workspacePending}
             className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
           >
             {workspacePending ? "Saving…" : "Save call playbook"}
-          </button>
+          </Button>
         </form>
       </section>
     </div>

@@ -1,5 +1,8 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Input } from "@/components/ui/input";
 import { useState, type FormEvent } from "react";
 import {
   CLIENT_STAGES,
@@ -141,24 +144,24 @@ export function ClientInlineEditor({
                   </li>
                 ))}
               </ul>
-              <button
+              <Button variant="unstyled" size="none"
                 type="button"
                 disabled={pending}
                 onClick={() => void save(true)}
                 className="rounded-md bg-destructive px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
               >
                 Save anyway with duplicate override
-              </button>
+              </Button>
             </div>
           ) : null}
           {stale ? (
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={onReload}
               className="rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted"
             >
               Reload latest
-            </button>
+            </Button>
           ) : null}
         </div>
       ) : null}
@@ -168,7 +171,7 @@ export function ClientInlineEditor({
           <label htmlFor={`${prefix}-stage`} className="block text-xs font-medium text-foreground">
             Stage
           </label>
-          <select
+          <NativeSelect
             id={`${prefix}-stage`}
             value={stage}
             disabled={pending}
@@ -180,13 +183,13 @@ export function ClientInlineEditor({
                 {stageLabel(option)}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </div>
         <div className="space-y-1">
           <label htmlFor={`${prefix}-priority`} className="block text-xs font-medium text-foreground">
             Priority
           </label>
-          <select
+          <NativeSelect
             id={`${prefix}-priority`}
             value={priority}
             disabled={pending}
@@ -198,13 +201,13 @@ export function ClientInlineEditor({
                 {priorityLabel(option)}
               </option>
             ))}
-          </select>
+          </NativeSelect>
         </div>
         <div className="space-y-1 sm:col-span-2">
           <label htmlFor={`${prefix}-next-action`} className="block text-xs font-medium text-foreground">
             Next action
           </label>
-          <input
+          <Input
             id={`${prefix}-next-action`}
             type="text"
             value={nextAction}
@@ -223,7 +226,7 @@ export function ClientInlineEditor({
           <label htmlFor={`${prefix}-next-action-at`} className="block text-xs font-medium text-foreground">
             Next action date ({timeZone})
           </label>
-          <input
+          <Input
             id={`${prefix}-next-action-at`}
             type="datetime-local"
             value={nextActionLocal}
@@ -238,7 +241,7 @@ export function ClientInlineEditor({
               <label htmlFor={`${prefix}-lost-reason`} className="block text-xs font-medium text-foreground">
                 Lost reason
               </label>
-              <select
+              <NativeSelect
                 id={`${prefix}-lost-reason`}
                 value={lostReason}
                 disabled={pending}
@@ -253,14 +256,14 @@ export function ClientInlineEditor({
                     {lostReasonLabel(option)}
                   </option>
                 ))}
-              </select>
+              </NativeSelect>
             </div>
             {lostReason === "OTHER" ? (
               <div className="space-y-1">
                 <label htmlFor={`${prefix}-lost-detail`} className="block text-xs font-medium text-foreground">
                   Lost reason details
                 </label>
-                <input
+                <Input
                   id={`${prefix}-lost-detail`}
                   type="text"
                   value={lostReasonDetail}
@@ -276,21 +279,21 @@ export function ClientInlineEditor({
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <button
+        <Button size="none"
           type="submit"
           disabled={pending}
           className="min-h-9 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           {pending ? "Saving…" : "Save quick edit"}
-        </button>
-        <button
+        </Button>
+        <Button variant="outline" size="none"
           type="button"
           disabled={pending}
           onClick={onCancel}
           className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           Cancel
-        </button>
+        </Button>
       </div>
     </form>
   );

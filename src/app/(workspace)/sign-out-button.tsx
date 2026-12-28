@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { clearClientDrafts } from "@/components/clients/draft";
@@ -38,14 +39,14 @@ export function SignOutButton() {
 
   return (
     <div className="flex w-full flex-col items-stretch gap-1">
-      <button
+      <Button variant="outline" size="none"
         type="button"
         onClick={handleSignOut}
         disabled={pending}
         className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-left text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
       >
         {pending ? "Signing out…" : "Sign out"}
-      </button>
+      </Button>
       {error ? (
         <p role="alert" className="text-xs text-destructive">
           {error}

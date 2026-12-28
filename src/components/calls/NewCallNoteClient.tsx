@@ -1,5 +1,9 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Textarea } from "@/components/ui/textarea";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { ApiError, apiGet, apiMutation, describeApiError } from "./api";
@@ -664,7 +668,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
           <label htmlFor="new-call-client-search" className="block text-sm font-medium">
             Search for a client
           </label>
-          <input
+          <Input
             id="new-call-client-search"
             type="search"
             value={clientSearch}
@@ -686,7 +690,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
             <ul className="divide-y rounded-md border" aria-label="Client search results">
               {clientResults.map((client) => (
                 <li key={client.id}>
-                  <button
+                  <Button variant="unstyled" size="none"
                     type="button"
                     onClick={() => changeClient(client.id)}
                     className="flex min-h-11 w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2"
@@ -696,7 +700,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       {client.clientCode}
                       {client.doNotContact ? " · Do not contact" : ""}
                     </span>
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
@@ -720,7 +724,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
         <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
           <p>{loadError}</p>
           <div className="mt-3 flex flex-wrap gap-2">
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => {
                 setLoadError(null);
@@ -729,14 +733,14 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
               className="min-h-10 rounded-md border px-3 py-2 font-medium hover:bg-muted"
             >
               Retry
-            </button>
-            <button
+            </Button>
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => changeClient("")}
               className="min-h-10 rounded-md border px-3 py-2 font-medium hover:bg-muted"
             >
               Choose another client
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}
@@ -767,13 +771,13 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                 </p>
               ) : null}
             </div>
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={() => changeClient("")}
               className="min-h-10 rounded-md border px-3 py-2 text-sm font-medium hover:bg-muted"
             >
               Change client
-            </button>
+            </Button>
           </section>
 
           {!context.canInitiateCall ? (
@@ -869,13 +873,13 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                 >
                   Client notes
                 </Link>
-                <button
+                <Button variant="outline" size="none"
                   type="button"
                   onClick={startAnotherCall}
                   className="inline-flex min-h-10 items-center rounded-md border px-4 py-2 font-medium hover:bg-muted"
                 >
                   Log another call
-                </button>
+                </Button>
               </div>
             </section>
           ) : (
@@ -903,23 +907,23 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                     {draftStatus === "error" ? (
                       <span role="alert" className="text-red-600 dark:text-red-400">
                         {draftError ?? "Draft could not be saved."}{" "}
-                        <button
+                        <Button variant="unstyled" size="none"
                           type="button"
                           onClick={() => void retryDraftSave()}
                           className="underline underline-offset-4"
                         >
                           Retry save
-                        </button>
+                        </Button>
                       </span>
                     ) : null}
                     {hydrated ? (
-                      <button
+                      <Button variant="outline" size="none"
                         type="button"
                         onClick={() => void discardDraft()}
                         className="min-h-9 rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
                       >
                         Discard draft
-                      </button>
+                      </Button>
                     ) : null}
                   </div>
                 </div>
@@ -934,7 +938,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                     <label htmlFor="call-contact" className="block text-sm font-medium">
                       Contact spoken to <span aria-hidden="true">*</span>
                     </label>
-                    <select
+                    <NativeSelect
                       id="call-contact"
                       value={
                         context.contacts.some((contact) => contact.id === form.contactId)
@@ -953,7 +957,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                           {contact.title ? ` — ${contact.title}` : ""}
                         </option>
                       ))}
-                    </select>
+                    </NativeSelect>
                     {context.contacts.length === 0 ? (
                       <p className="text-sm text-red-600 dark:text-red-400">
                         This client has no active contacts. Add a contact first.
@@ -965,7 +969,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                     <label htmlFor="call-called-at" className="block text-sm font-medium">
                       Call date and time <span aria-hidden="true">*</span>
                     </label>
-                    <input
+                    <Input
                       id="call-called-at"
                       type="datetime-local"
                       value={effectiveCalledAtLocal}
@@ -990,7 +994,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                     <label htmlFor="call-outcome" className="block text-sm font-medium">
                       Outcome <span aria-hidden="true">*</span>
                     </label>
-                    <select
+                    <NativeSelect
                       id="call-outcome"
                       value={form.outcome}
                       onChange={(event) =>
@@ -1005,7 +1009,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                           {option.label}
                         </option>
                       ))}
-                    </select>
+                    </NativeSelect>
                   </div>
                 </div>
 
@@ -1018,7 +1022,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       <span className="font-normal text-muted-foreground">(optional for No answer)</span>
                     )}
                   </label>
-                  <textarea
+                  <Textarea
                     id="call-discussion"
                     value={form.discussion}
                     onChange={(event) => updateForm("discussion", event.target.value)}
@@ -1039,7 +1043,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                         <span className="font-normal text-muted-foreground">(optional)</span>
                       )}
                     </label>
-                    <input
+                    <Input
                       id="call-next-action"
                       type="text"
                       value={form.nextAction}
@@ -1058,7 +1062,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                         <span className="font-normal text-muted-foreground">(optional)</span>
                       )}
                     </label>
-                    <input
+                    <Input
                       id="call-next-action-at"
                       type="datetime-local"
                       value={form.nextActionAtLocal}
@@ -1122,7 +1126,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       <label htmlFor="call-business-info" className="block text-sm font-medium">
                         Business information
                       </label>
-                      <textarea
+                      <Textarea
                         id="call-business-info"
                         value={form.businessInfo}
                         onChange={(event) => updateForm("businessInfo", event.target.value)}
@@ -1135,7 +1139,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       <label htmlFor="call-needs" className="block text-sm font-medium">
                         Customer&apos;s stated needs
                       </label>
-                      <textarea
+                      <Textarea
                         id="call-needs"
                         value={form.needs}
                         onChange={(event) => updateForm("needs", event.target.value)}
@@ -1148,7 +1152,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       <label htmlFor="call-budget-timeline" className="block text-sm font-medium">
                         Budget and timeline
                       </label>
-                      <textarea
+                      <Textarea
                         id="call-budget-timeline"
                         value={form.budgetTimeline}
                         onChange={(event) => updateForm("budgetTimeline", event.target.value)}
@@ -1161,7 +1165,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                       <label htmlFor="call-objections" className="block text-sm font-medium">
                         Objections / concerns
                       </label>
-                      <textarea
+                      <Textarea
                         id="call-objections"
                         value={form.objections}
                         onChange={(event) => updateForm("objections", event.target.value)}
@@ -1229,36 +1233,36 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                         {staleVersion >= 0 ? staleVersion : "unknown"}). Refresh the latest client
                         state, then retry without losing your note.
                       </p>
-                      <button
+                      <Button variant="outline" size="none"
                         type="button"
                         onClick={() => void refreshContext()}
                         disabled={refreshingContext}
                         className="min-h-10 rounded-md border px-3 py-2 font-medium hover:bg-muted disabled:opacity-60"
                       >
                         {refreshingContext ? "Refreshing…" : "Refresh client state"}
-                      </button>
+                      </Button>
                     </div>
                   ) : (
-                    <button
+                    <Button variant="outline" size="none"
                       type="button"
                       onClick={() => void performSubmit()}
                       disabled={submitting || !context.canInitiateCall}
                       className="min-h-10 rounded-md border px-3 py-2 font-medium hover:bg-muted disabled:opacity-60"
                     >
                       Retry
-                    </button>
+                    </Button>
                   )}
                 </div>
               ) : null}
 
               <div className="flex flex-wrap items-center gap-3">
-                <button
+                <Button size="none"
                   type="submit"
                   disabled={submitting || !context.canInitiateCall}
                   className="inline-flex min-h-11 items-center rounded-md bg-primary px-5 py-2.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {submitting ? "Saving call note…" : "Save call note"}
-                </button>
+                </Button>
                 {!context.canInitiateCall ? (
                   <p className="text-sm text-muted-foreground">
                     Saving is blocked while do-not-contact is set.

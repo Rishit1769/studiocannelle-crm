@@ -1,6 +1,9 @@
 "use client";
 
-import { API, Field, Loading, PageHeader, Status, inputClass, primaryClass, send, useAction, useLive } from "./ui";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
+import { API, Field, Loading, PageHeader, Status, inputClass, send, useAction, useLive } from "./ui";
 
 type Template = { id: string; name: string; subject: string; body: string; version: number };
 
@@ -39,17 +42,17 @@ function TemplateForm({ template, onDone }: { template?: Template; onDone: () =>
       }}
     >
       <h2 className="text-sm font-semibold">{template ? template.name : "New template"}</h2>
-      <Field label="Name"><input name="name" required maxLength={120} defaultValue={template?.name} className={inputClass} /></Field>
-      <Field label="Subject"><input name="subject" required maxLength={200} defaultValue={template?.subject} className={inputClass} /></Field>
-      <Field label="Body"><textarea name="body" required rows={4} maxLength={10000} defaultValue={template?.body} className={inputClass} /></Field>
+      <Field label="Name"><Input name="name" required maxLength={120} defaultValue={template?.name} className={inputClass} /></Field>
+      <Field label="Subject"><Input name="subject" required maxLength={200} defaultValue={template?.subject} className={inputClass} /></Field>
+      <Field label="Body"><Textarea name="body" required rows={4} maxLength={10000} defaultValue={template?.body} className={inputClass} /></Field>
       <div className="flex items-center gap-3">
-        <button className={primaryClass} disabled={action.busy}>{template ? "Save" : "Add template"}</button>
+        <Button size="sm" disabled={action.busy}>{template ? "Save" : "Add template"}</Button>
         {template ? (
-          <button type="button" className="text-sm text-destructive underline" onClick={() => {
+          <Button variant="unstyled" size="none" type="button" className="text-sm text-destructive underline" onClick={() => {
             if (window.confirm("Delete this template?")) void action.run(() => send(`email-templates/${template.id}`, "DELETE"), "Deleted.");
           }}>
             Delete
-          </button>
+          </Button>
         ) : null}
         <Status error={action.error} message={action.message} />
       </div>

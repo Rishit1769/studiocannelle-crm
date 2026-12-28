@@ -1,5 +1,7 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import { useState, type ReactNode } from "react";
 import type { Report } from "@/server/services/work/reports";
 import { API, Field, Loading, PageHeader, Status, buttonClass, humanize, inputClass, useLive, useOptions } from "./ui";
@@ -46,13 +48,13 @@ export function ReportsClient() {
         <a className={buttonClass} href={`${API}/reports/export?${query}`}>Export CSV</a>
       </PageHeader>
       <div className="flex flex-wrap items-end gap-3">
-        <Field label="From"><input type="date" className={inputClass} value={filters.from} onChange={(e) => set("from", e.target.value)} /></Field>
-        <Field label="To"><input type="date" className={inputClass} value={filters.to} onChange={(e) => set("to", e.target.value)} /></Field>
+        <Field label="From"><Input type="date" className={inputClass} value={filters.from} onChange={(e) => set("from", e.target.value)} /></Field>
+        <Field label="To"><Input type="date" className={inputClass} value={filters.to} onChange={(e) => set("to", e.target.value)} /></Field>
         <Field label="Member">
-          <select className={inputClass} value={filters.memberId} onChange={(e) => set("memberId", e.target.value)}>
+          <NativeSelect className={inputClass} value={filters.memberId} onChange={(e) => set("memberId", e.target.value)}>
             <option value="">Whole team</option>
             {options?.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-          </select>
+          </NativeSelect>
         </Field>
       </div>
       <Status error={report.error} />

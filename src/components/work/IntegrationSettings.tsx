@@ -1,5 +1,6 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { API, Loading, PageHeader, Status, buttonClass, send, useAction, useLive } from "./ui";
 
 type Data = {
@@ -30,15 +31,15 @@ export function IntegrationSettings() {
             {p.connectedAt ? (
               <>
                 {p.id === "calendar" ? (
-                  <button type="button" className={buttonClass} disabled={action.busy}
+                  <Button variant="outline" size="sm" type="button" disabled={action.busy}
                     onClick={() => void action.run(() => send("integrations/calendar/sync", "POST"), "Synced.")}>
                     Sync now
-                  </button>
+                  </Button>
                 ) : null}
-                <button type="button" className={buttonClass} disabled={action.busy}
+                <Button variant="outline" size="sm" type="button" disabled={action.busy}
                   onClick={() => window.confirm(`Disconnect ${p.label}?`) && void action.run(() => send(`integrations/${p.id}`, "DELETE"), "Disconnected.")}>
                   Disconnect
-                </button>
+                </Button>
               </>
             ) : configured ? (
               <a className={buttonClass} href={`/api/integrations/google/start?provider=${p.id}`}>Connect</a>
@@ -59,10 +60,10 @@ export function IntegrationSettings() {
               </p>
               <div className="mt-2 flex gap-2">
                 {(["crm", "google"] as const).map((keep) => (
-                  <button key={keep} type="button" className={buttonClass}
+                  <Button variant="outline" size="sm" key={keep} type="button"
                     onClick={() => void action.run(() => send(`integrations/calendar/conflicts/${c.eventId}`, "POST", { keep }), "Resolved.")}>
                     Keep {keep === "crm" ? "CRM version" : "Google version"}
-                  </button>
+                  </Button>
                 ))}
               </div>
             </div>

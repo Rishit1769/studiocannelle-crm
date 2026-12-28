@@ -1,5 +1,7 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { useState, type FormEvent } from "react";
 import type { ClientDetail } from "@/server/services/clients";
 import {
@@ -98,13 +100,13 @@ export function ClientDncSection({
         >
           <p>{error}</p>
           {stale ? (
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={onReload}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
             >
               Reload latest
-            </button>
+            </Button>
           ) : null}
         </div>
       ) : null}
@@ -129,7 +131,7 @@ export function ClientDncSection({
           <label htmlFor="dnc-reason" className="block text-sm font-medium text-foreground">
             Reason (required for any change)
           </label>
-          <textarea
+          <Textarea
             id="dnc-reason"
             rows={2}
             value={reason}
@@ -154,13 +156,13 @@ export function ClientDncSection({
           />
           I confirm this do-not-contact change and the reason recorded above.
         </label>
-        <button
+        <Button variant="outline" size="none"
           type="submit"
           disabled={pending || !changed || !reason.trim() || !confirmed}
           className="min-h-9 rounded-md border border-destructive/50 bg-background px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           {pending ? "Saving…" : "Save do-not-contact change"}
-        </button>
+        </Button>
       </form>
     </section>
   );

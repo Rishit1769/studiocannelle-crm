@@ -1,10 +1,12 @@
 "use client";
 
+import { Button } from "@/components/ui/button";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname } from "next/navigation";
 import { Menu, X } from "lucide-react";
 import { GlobalSearch } from "./global-search";
 import { QuickAdd } from "./quick-add";
+import { studioName } from "@/lib/workspace-general";
 import { NotificationBell } from "@/components/work/NotificationsClient";
 import { SidebarNav } from "./sidebar-nav";
 import { SignOutButton } from "@/app/(workspace)/sign-out-button";
@@ -25,9 +27,9 @@ function BrandMark() {
         aria-hidden="true"
         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-[11px] font-semibold tracking-wide text-primary-foreground"
       >
-        SC
+        {studioName().split(/\s+/).slice(0, 2).map((word) => word[0]?.toUpperCase()).join("")}
       </span>
-      <span className="text-sm font-semibold tracking-tight text-foreground">Studio CRM</span>
+      <span className="text-sm font-semibold tracking-tight text-foreground">{studioName()}</span>
     </div>
   );
 }
@@ -112,7 +114,7 @@ export function AppShell({
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="sticky top-0 z-30 border-b border-border bg-background">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 px-4 py-3 sm:px-6 lg:flex-nowrap">
-              <button
+              <Button variant="outline" size="none"
                 ref={menuButtonRef}
                 type="button"
                 onClick={openMobile}
@@ -122,8 +124,8 @@ export function AppShell({
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-card text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden"
               >
                 <Menu aria-hidden="true" size={16} strokeWidth={1.75} />
-              </button>
-              <span className="text-sm font-semibold tracking-tight lg:hidden">Studio CRM</span>
+              </Button>
+              <span className="text-sm font-semibold tracking-tight lg:hidden">{studioName()}</span>
 
               <div className="order-last w-full sm:order-none sm:flex-1 lg:max-w-lg">
                 <GlobalSearch />
@@ -170,7 +172,7 @@ export function AppShell({
           >
             <div className="flex items-center justify-between border-b border-border px-4 py-3">
               <BrandMark />
-              <button
+              <Button variant="outline" size="none"
                 ref={closeButtonRef}
                 type="button"
                 onClick={closeMobile}
@@ -178,7 +180,7 @@ export function AppShell({
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 <X aria-hidden="true" size={16} strokeWidth={1.75} />
-              </button>
+              </Button>
             </div>
             <SidebarNav ariaLabel="Mobile navigation" onNavigate={() => setMobileOpen(false)} />
             <div className="border-t border-border px-4 py-4">

@@ -1,5 +1,6 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
 import { useId } from "react";
 import { SERVICE_CATALOG, type ServiceKey } from "@/lib/validation/clients/constants";
 
@@ -109,7 +110,7 @@ export function ServiceSelector({
           >
             Other service detail
           </label>
-          <input
+          <Input
             id={`${prefix}-other-detail`}
             type="text"
             value={otherDetail}

@@ -1,13 +1,14 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { NativeSelect } from "@/components/ui/native-select";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import type { ProjectSummary } from "./ProjectsClient";
-import {
-  API, ChecklistEditor, Field, Files, Loading, PageHeader, Status, buttonClass, formatWhen, fromLocalInput, humanize,
-  inputClass, primaryClass, send, toLocalInput, useAction, useLive, useOptions,
-} from "./ui";
+import { API, ChecklistEditor, Field, Files, Loading, PageHeader, Status, buttonClass, formatWhen, fromLocalInput, humanize, inputClass, send, toLocalInput, useAction, useLive, useOptions } from "./ui";
 
 type Milestone = { id: string; title: string; dueAt: string | null; state: string; version: number };
 type Project = ProjectSummary & {
@@ -36,9 +37,9 @@ export function ProjectDetail({ id }: { id: string }) {
         hint={`${project.client.brandName} · ${project.owner.name} · ${humanize(project.status)} · deadline ${formatWhen(project.deadline, zone)}`}
       >
         <Link className={buttonClass} href={`/clients/${project.client.id}`}>Open client</Link>
-        <button type="button" className={buttonClass} onClick={() => setEditing(editing === null ? project.version : null)}>
+        <Button variant="outline" size="sm" type="button" onClick={() => setEditing(editing === null ? project.version : null)}>
           {editing === null ? "Edit project" : "Cancel edit"}
-        </button>
+        </Button>
       </PageHeader>
       <div>
         <progress className="w-full" max={100} value={project.progress.percent} aria-label="Project progress" />
@@ -66,19 +67,19 @@ export function ProjectDetail({ id }: { id: string }) {
               .then((ok) => ok && setEditing(null));
           }}
         >
-          <Field label="Name"><input name="name" required maxLength={200} defaultValue={project.name} className={inputClass} /></Field>
+          <Field label="Name"><Input name="name" required maxLength={200} defaultValue={project.name} className={inputClass} /></Field>
           <Field label="Owner">
-            <select name="ownerId" defaultValue={project.ownerId} className={inputClass}>
+            <NativeSelect name="ownerId" defaultValue={project.ownerId} className={inputClass}>
               {options.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-            </select>
+            </NativeSelect>
           </Field>
           <Field label="Status">
-            <select name="status" defaultValue={project.status} className={inputClass}>
+            <NativeSelect name="status" defaultValue={project.status} className={inputClass}>
               {["ONBOARDING", "ACTIVE", "ON_HOLD", "COMPLETED"].map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
-            </select>
+            </NativeSelect>
           </Field>
-          <Field label="Deadline"><input type="datetime-local" name="deadline" defaultValue={toLocalInput(project.deadline, zone)} className={inputClass} /></Field>
-          <button className={primaryClass} disabled={action.busy}>Save project</button>
+          <Field label="Deadline"><Input type="datetime-local" name="deadline" defaultValue={toLocalInput(project.deadline, zone)} className={inputClass} /></Field>
+          <Button size="sm" disabled={action.busy}>Save project</Button>
         </form>
       ) : null}
       <Status error={action.error ?? detail.error} message={action.message} />
@@ -94,7 +95,7 @@ export function ProjectDetail({ id }: { id: string }) {
                 {milestone.title}
                 <span className="block text-xs text-muted-foreground">Due {formatWhen(milestone.dueAt, zone)}</span>
               </span>
-              <select
+              <NativeSelect
                 aria-label={`State of ${milestone.title}`}
                 className={`${inputClass} !w-auto`}
                 value={milestone.state}
@@ -104,12 +105,12 @@ export function ProjectDetail({ id }: { id: string }) {
                 }
               >
                 {["PENDING", "IN_PROGRESS", "DONE"].map((s) => <option key={s} value={s}>{humanize(s)}</option>)}
-              </select>
-              <button type="button" className="text-xs underline" aria-label={`Remove ${milestone.title}`} onClick={() => {
+              </NativeSelect>
+              <Button variant="unstyled" size="none" type="button" className="text-xs underline" aria-label={`Remove ${milestone.title}`} onClick={() => {
                 if (window.confirm("Remove this milestone?")) void action.run(() => send(`milestones/${milestone.id}`, "DELETE"), "Removed.");
               }}>
                 Remove
-              </button>
+              </Button>
             </li>
           ))}
         </ul>
@@ -127,9 +128,9 @@ export function ProjectDetail({ id }: { id: string }) {
               .then((ok) => ok && element.reset());
           }}
         >
-          <input name="title" aria-label="New milestone title" required maxLength={200} className={`${inputClass} !w-auto flex-1`} />
-          <input name="dueAt" type="datetime-local" aria-label="New milestone due date" className={`${inputClass} !w-auto`} />
-          <button className={buttonClass} disabled={action.busy}>Add milestone</button>
+          <Input name="title" aria-label="New milestone title" required maxLength={200} className={`${inputClass} !w-auto flex-1`} />
+          <Input name="dueAt" type="datetime-local" aria-label="New milestone due date" className={`${inputClass} !w-auto`} />
+          <Button variant="outline" size="sm" disabled={action.busy}>Add milestone</Button>
         </form>
       </section>
 
@@ -154,25 +155,25 @@ export function ProjectDetail({ id }: { id: string }) {
               .then((ok) => ok && element.reset());
           }}
         >
-          <input name="title" aria-label="New project task" required maxLength={200} className={inputClass} />
-          <button className={buttonClass} disabled={action.busy}>Add task</button>
+          <Input name="title" aria-label="New project task" required maxLength={200} className={inputClass} />
+          <Button variant="outline" size="sm" disabled={action.busy}>Add task</Button>
         </form>
       </section>
 
       <Files parent="projectId" id={project.id} files={project.files} onChange={detail.refresh} />
 
-      <button
+      <Button variant="unstyled" size="none"
         type="button"
         className="text-sm text-destructive underline"
         onClick={() => {
-          if (!window.confirm("Move this project to Trash? It can be restored for 30 days.")) return;
+          if (!window.confirm(`Move this project to Trash? It can be restored for ${retentionDays()} days.`)) return;
           void action
             .run(() => send("trash/delete", "POST", { entityType: "Project", id: project.id, expectedVersion: project.version }))
             .then((ok) => ok && router.push("/projects"));
         }}
       >
         Move to Trash
-      </button>
+      </Button>
     </div>
   );
 }

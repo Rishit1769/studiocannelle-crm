@@ -1,5 +1,8 @@
 "use client";
 
+import { retentionDays } from "@/lib/workspace-general";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 import { useState, type FormEvent } from "react";
 import type { ClientDetail, ContactResponse } from "@/server/services/clients";
 import {
@@ -75,7 +78,7 @@ function ContactForm({
           <label htmlFor={`${idPrefix}-name`} className={LABEL_CLASS}>
             Contact name
           </label>
-          <input
+          <Input
             id={`${idPrefix}-name`}
             type="text"
             required
@@ -90,7 +93,7 @@ function ContactForm({
           <label htmlFor={`${idPrefix}-title`} className={LABEL_CLASS}>
             Title (optional)
           </label>
-          <input
+          <Input
             id={`${idPrefix}-title`}
             type="text"
             value={title}
@@ -104,7 +107,7 @@ function ContactForm({
           <label htmlFor={`${idPrefix}-phone`} className={LABEL_CLASS}>
             Phone
           </label>
-          <input
+          <Input
             id={`${idPrefix}-phone`}
             type="tel"
             inputMode="tel"
@@ -119,7 +122,7 @@ function ContactForm({
           <label htmlFor={`${idPrefix}-email`} className={LABEL_CLASS}>
             Email
           </label>
-          <input
+          <Input
             id={`${idPrefix}-email`}
             type="email"
             inputMode="email"
@@ -152,21 +155,21 @@ function ContactForm({
         ) : null}
       </div>
       <div className="flex flex-wrap gap-2">
-        <button
+        <Button size="none"
           type="submit"
           disabled={pending}
           className="min-h-9 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           {pending ? "Saving…" : submitLabel}
-        </button>
-        <button
+        </Button>
+        <Button variant="outline" size="none"
           type="button"
           disabled={pending}
           onClick={onCancel}
           className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
         >
           Cancel
-        </button>
+        </Button>
       </div>
     </form>
   );
@@ -234,7 +237,7 @@ export function ClientContacts({
           ? "Contact added."
           : kind === "edit"
             ? "Contact updated."
-            : "Contact moved to Trash. It can be restored for 30 days.",
+            : `Contact moved to Trash. It can be restored for ${retentionDays()} days.`,
       );
       await onRefresh();
     } catch (error) {
@@ -294,7 +297,7 @@ export function ClientContacts({
           </p>
         </div>
         {!adding ? (
-          <button
+          <Button variant="outline" size="none"
             type="button"
             onClick={() => {
               setAdding(true);
@@ -307,7 +310,7 @@ export function ClientContacts({
             className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             Add contact
-          </button>
+          </Button>
         ) : null}
       </div>
 
@@ -335,24 +338,24 @@ export function ClientContacts({
                 />
                 I understand this contact may duplicate an existing contact and want to save anyway.
               </label>
-              <button
+              <Button variant="unstyled" size="none"
                 type="button"
                 disabled={pending || !duplicateConfirmed || !pendingDuplicate}
                 onClick={handleRetryDuplicate}
                 className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white disabled:opacity-60"
               >
                 Confirm duplicate override and save contact
-              </button>
+              </Button>
             </div>
           ) : null}
           {stale ? (
-            <button
+            <Button variant="outline" size="none"
               type="button"
               onClick={reloadContacts}
               className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted"
             >
               Reload latest
-            </button>
+            </Button>
           ) : null}
         </div>
       ) : null}
@@ -433,7 +436,7 @@ export function ClientContacts({
                       ) : null}
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <button
+                      <Button variant="outline" size="none"
                         type="button"
                         onClick={() => {
                           setEditingId(contact.id);
@@ -446,8 +449,8 @@ export function ClientContacts({
                         className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         Edit contact
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="none"
                         type="button"
                         onClick={() => {
                           setDeletingId(deleting ? null : contact.id);
@@ -458,7 +461,7 @@ export function ClientContacts({
                         className="min-h-9 rounded-md border border-destructive/50 px-3 py-1.5 text-xs font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         Delete contact
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 )}
@@ -466,13 +469,13 @@ export function ClientContacts({
                 {deleting ? (
                   <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm">
                     <p>
-                      Delete {contact.name}? The contact moves to Trash for 30 days.
+                      Delete {contact.name}? The contact moves to Trash for {retentionDays()} days.
                       {contact.isPrimary
                         ? " The next active contact becomes primary automatically if one exists."
                         : ""}
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      <button
+                      <Button variant="unstyled" size="none"
                         type="button"
                         disabled={pending}
                         onClick={() =>
@@ -486,15 +489,15 @@ export function ClientContacts({
                         className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60"
                       >
                         {pending ? "Deleting…" : "Confirm delete contact"}
-                      </button>
-                      <button
+                      </Button>
+                      <Button variant="outline" size="none"
                         type="button"
                         disabled={pending}
                         onClick={() => setDeletingId(null)}
                         className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted disabled:opacity-60"
                       >
                         Cancel
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 ) : null}

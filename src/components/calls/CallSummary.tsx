@@ -1,6 +1,8 @@
 "use client";
 
-import { API, Status, buttonClass, inputClass, primaryClass, send, useAction, useLive } from "@/components/work/ui";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { API, Status, inputClass, send, useAction, useLive } from "@/components/work/ui";
 
 type Summary = { configured: boolean; draft: { body: string; reviewedAt: string | null; createdAt: string } | null };
 
@@ -21,10 +23,10 @@ export function CallSummary({ noteId }: { noteId: string }) {
       {!draft ? (
         <>
           <p className="text-xs text-muted-foreground">Sends this note’s text to Anthropic to draft a summary.</p>
-          <button type="button" className={buttonClass} disabled={action.busy}
+          <Button variant="outline" size="sm" type="button" disabled={action.busy}
             onClick={() => void action.run(() => send(path, "POST", {}), "Draft ready. Check it before relying on it.")}>
             {action.busy ? "Drafting…" : "Draft summary"}
-          </button>
+          </Button>
         </>
       ) : draft.reviewedAt ? (
         <p className="whitespace-pre-wrap text-sm">{draft.body}</p>
@@ -39,14 +41,14 @@ export function CallSummary({ noteId }: { noteId: string }) {
           }}
         >
           <p className="text-xs text-muted-foreground">Not yet reviewed. It may be wrong: compare it with the note.</p>
-          <textarea name="body" aria-label="Summary draft" rows={5} maxLength={5000} required defaultValue={draft.body} className={inputClass} />
-          <button className={primaryClass} disabled={action.busy}>Approve summary</button>
+          <Textarea name="body" aria-label="Summary draft" rows={5} maxLength={5000} required defaultValue={draft.body} className={inputClass} />
+          <Button size="sm" disabled={action.busy}>Approve summary</Button>
         </form>
       )}
       {draft ? (
-        <button type="button" className="text-xs underline" onClick={() => void action.run(() => send(path, "DELETE"), "Discarded.")}>
+        <Button variant="unstyled" size="none" type="button" className="text-xs underline" onClick={() => void action.run(() => send(path, "DELETE"), "Discarded.")}>
           Discard
-        </button>
+        </Button>
       ) : null}
       <Status error={action.error} message={action.message} />
     </section>

@@ -1,5 +1,9 @@
 "use client";
 
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
+import { NativeSelect } from "@/components/ui/native-select";
 import { useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
 import { CSV_IMPORT_FIELDS, type CsvImportField } from "@/lib/csv";
@@ -229,7 +233,7 @@ export function ImportClient() {
           <label htmlFor="import-file" className="block text-sm font-medium text-foreground">
             CSV file
           </label>
-          <input
+          <Input
             ref={fileInputRef}
             id="import-file"
             type="file"
@@ -247,7 +251,7 @@ export function ImportClient() {
           <label htmlFor="import-source-name" className="block text-sm font-medium text-foreground">
             Source name (optional)
           </label>
-          <input
+          <Input
             id="import-source-name"
             type="text"
             value={sourceName}
@@ -260,7 +264,7 @@ export function ImportClient() {
           <label htmlFor="import-csv-text" className="block text-sm font-medium text-foreground">
             CSV content
           </label>
-          <textarea
+          <Textarea
             id="import-csv-text"
             rows={6}
             value={csvText}
@@ -270,23 +274,23 @@ export function ImportClient() {
           />
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
+          <Button size="none"
             type="button"
             disabled={previewing}
             onClick={() => void runPreview(headers.length > 0)}
             className="min-h-9 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
           >
             {previewing ? "Previewing…" : preview ? "Re-preview CSV" : "Preview CSV"}
-          </button>
+          </Button>
           {preview && mappingDirty ? (
-            <button
+            <Button variant="outline" size="none"
               type="button"
               disabled={previewing}
               onClick={() => void runPreview(true)}
               className="min-h-9 rounded-md border border-accent px-3 py-1.5 text-sm font-medium text-accent hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
               Apply mapping &amp; re-preview
-            </button>
+            </Button>
           ) : null}
         </div>
         {previewError ? (
@@ -322,7 +326,7 @@ export function ImportClient() {
                 >
                   {header}
                 </label>
-                <select
+                <NativeSelect
                   id={`import-map-${header}`}
                   value={mapping[header] ?? ""}
                   onChange={(event) => {
@@ -338,7 +342,7 @@ export function ImportClient() {
                       {importFieldLabel(field)}
                     </option>
                   ))}
-                </select>
+                </NativeSelect>
               </div>
             ))}
           </div>
@@ -398,7 +402,7 @@ export function ImportClient() {
           ) : null}
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
+            <Button size="none"
               type="button"
               disabled={commitDisabled}
               onClick={() => void commitImport()}
@@ -409,7 +413,7 @@ export function ImportClient() {
                 : commitResult || commitError
                   ? "Retry commit (same batch)"
                   : "Commit import"}
-            </button>
+            </Button>
             <label className="inline-flex items-center gap-2 text-xs text-foreground">
               <input
                 type="checkbox"
