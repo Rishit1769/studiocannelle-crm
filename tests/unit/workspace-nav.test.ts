@@ -10,11 +10,13 @@ describe("workspace navigation", () => {
       { href: "/calendar", label: "Calendar" },
       { href: "/tasks", label: "Tasks" },
       { href: "/calls", label: "Call notes" },
+      { href: "/proposals", label: "Proposals" },
+      { href: "/reports", label: "Reports" },
       { href: "/trash", label: "Trash" },
     ]);
     expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);
     const hrefs = [...WORKSPACE_NAV, ...UTILITY_NAV].map((item) => item.href);
-    for (const unbuilt of ["/reports", "/proposals", "/projects"]) {
+    for (const unbuilt of ["/projects"]) {
       expect(hrefs).not.toContain(unbuilt);
     }
   });

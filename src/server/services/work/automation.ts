@@ -32,6 +32,53 @@ export async function ensureOnboardingProject(
   await audit(tx, actorId, "Project", project.id, "project.onboarding_created", { clientId: client.id });
 }
 
+/** Schedules one follow-up 3 days out, unless something is already planned. */
+export async function scheduleProposalFollowUp(
+  tx: WorkDb,
+  actorId: string,
+  client: { id: string; brandName: string; ownerId: string; doNotContact: boolean; nextActionAt: Date | null },
+  now: Date = new Date(),
+): Promise<void> {
+  const clientId = client.id;
+  if (client.doNotContact) return;
+  // "If not already scheduled": any future follow-up event or next action wins.
+  const scheduled =
+    (client.nextActionAt && client.nextActionAt > now) ||
+    (await tx.event.count({
+      where: { clientId, type: "FOLLOW_UP", deletedAt: null, startsAt: { gt: now } },
+    })) > 0;
+  if (scheduled) return;
+  const startsAt = new Date(now.getTime() + 3 * DAY);
+  await tx.event.createMany({
+    data: [
+      {
+        clientId,
+        type: "FOLLOW_UP",
+        title: `Follow up on proposal: ${client.brandName}`.slice(0, 200),
+        startsAt,
+        endsAt: new Date(startsAt.getTime() + 30 * 60_000),
+        sourceKey: `proposal-followup:${clientId}`,
+        createdById: actorId,
+      },
+    ],
+    skipDuplicates: true,
+  });
+  const event = await tx.event.findUnique({ where: { sourceKey: `proposal-followup:${clientId}` } });
+  if (event && event.startsAt <= now) {
+    // A follow-up from an earlier round has passed: move it rather than add one.
+    await tx.event.update({
+      where: { id: event.id },
+      data: { startsAt, endsAt: new Date(startsAt.getTime() + 30 * 60_000), deletedAt: null, version: { increment: 1 } },
+    });
+  }
+  if (event) {
+    await tx.eventAttendee.createMany({
+      data: [{ eventId: event.id, userId: client.ownerId }],
+      skipDuplicates: true,
+    });
+  }
+}
+
 /**
  * Runs inside the transaction that records a stage change.
  */
@@ -47,43 +94,7 @@ export async function onStageChanged(
   if (!client) return;
 
   if (toStage === "PROPOSAL_SENT") {
-    if (client.doNotContact) return;
-    // "If not already scheduled": any future follow-up event or next action wins.
-    const scheduled =
-      (client.nextActionAt && client.nextActionAt > now) ||
-      (await tx.event.count({
-        where: { clientId, type: "FOLLOW_UP", deletedAt: null, startsAt: { gt: now } },
-      })) > 0;
-    if (scheduled) return;
-    const startsAt = new Date(now.getTime() + 3 * DAY);
-    await tx.event.createMany({
-      data: [
-        {
-          clientId,
-          type: "FOLLOW_UP",
-          title: `Follow up on proposal: ${client.brandName}`.slice(0, 200),
-          startsAt,
-          endsAt: new Date(startsAt.getTime() + 30 * 60_000),
-          sourceKey: `proposal-followup:${clientId}`,
-          createdById: actorId,
-        },
-      ],
-      skipDuplicates: true,
-    });
-    const event = await tx.event.findUnique({ where: { sourceKey: `proposal-followup:${clientId}` } });
-    if (event && event.startsAt <= now) {
-      // A follow-up from an earlier round has passed: move it rather than add one.
-      await tx.event.update({
-        where: { id: event.id },
-        data: { startsAt, endsAt: new Date(startsAt.getTime() + 30 * 60_000), deletedAt: null, version: { increment: 1 } },
-      });
-    }
-    if (event) {
-      await tx.eventAttendee.createMany({
-        data: [{ eventId: event.id, userId: client.ownerId }],
-        skipDuplicates: true,
-      });
-    }
+    await scheduleProposalFollowUp(tx, actorId, client, now);
     return;
   }
 

@@ -5,6 +5,7 @@ import Link from "next/link";
 import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
 import { CallNotesPanel } from "@/components/calls/CallNotesPanel";
 import { ClientFilesPanel } from "@/components/files";
+import { ProposalsClient } from "@/components/work/ProposalsClient";
 import { ClientMeetingsTab, ClientTasksTab } from "@/components/work/ClientWorkTabs";
 import {
   clientGet,
@@ -28,13 +29,14 @@ import { ClientContacts } from "./ClientContacts";
 import { ClientDncSection } from "./ClientDncSection";
 import { ClientActivityTab } from "./ClientActivityTab";
 
-type TabKey = "overview" | "call-notes" | "tasks" | "meetings" | "files" | "activity";
+type TabKey = "overview" | "call-notes" | "tasks" | "meetings" | "proposals" | "files" | "activity";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "Overview" },
   { key: "call-notes", label: "Call notes" },
   { key: "tasks", label: "Tasks" },
   { key: "meetings", label: "Meetings" },
+  { key: "proposals", label: "Proposals" },
   { key: "files", label: "Files" },
   { key: "activity", label: "Activity" },
 ];
@@ -569,6 +571,7 @@ export function ClientDetailClient({
         ) : null}
         {tab === "tasks" ? <ClientTasksTab clientId={client.id} /> : null}
         {tab === "meetings" ? <ClientMeetingsTab clientId={client.id} /> : null}
+        {tab === "proposals" ? <ProposalsClient clientId={client.id} /> : null}
         {tab === "files" ? <ClientFilesPanel clientId={client.id} /> : null}
         {tab === "activity" ? <ClientActivityTab client={client} timeZone={timeZone} /> : null}
       </div>

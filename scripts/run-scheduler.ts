@@ -1,6 +1,8 @@
 import "dotenv/config";
 import { createNodePrismaClient } from "@/server/db/node-client";
 import { resendTransport, runScheduler } from "@/server/services/work/scheduler";
+import { syncAllCalendars } from "@/server/services/integrations/calendar";
+import { googleConfig } from "@/server/services/integrations/oauth";
 
 /** One scheduler pass for local development: `pnpm jobs:run`. */
 async function main() {
@@ -9,6 +11,8 @@ async function main() {
   const prisma = createNodePrismaClient(url);
   try {
     console.log(await runScheduler(prisma, { transport: resendTransport(process.env as Record<string, string>), appUrl: process.env.APP_BASE_URL }));
+    const google = googleConfig();
+    if (google) console.log(await syncAllCalendars(prisma, google));
   } finally {
     await prisma.$disconnect();
   }
