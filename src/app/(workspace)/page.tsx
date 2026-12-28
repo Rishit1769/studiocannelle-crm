@@ -60,10 +60,12 @@ function FollowUpList({
   items,
   timeZone,
   emptyMessage,
+  stageLabels,
 }: {
   items: HomeFollowUpItem[];
   timeZone: string;
   emptyMessage: string;
+  stageLabels: Record<string, string>;
 }) {
   if (items.length === 0) {
     return <p className="text-sm text-muted-foreground">{emptyMessage}</p>;
@@ -81,7 +83,7 @@ function FollowUpList({
                 {item.brandName}
               </span>
               <span className="mt-0.5 block truncate text-xs text-muted-foreground">
-                {item.clientCode} · {clientStageLabel(item.stage)} · {item.ownerName}
+                {item.clientCode} · {clientStageLabel(item.stage, stageLabels)} · {item.ownerName}
                 {item.nextAction ? ` · ${item.nextAction}` : ""}
               </span>
             </span>
@@ -113,6 +115,8 @@ export default async function WorkspaceHomePage({
     { userId: admin.userId },
     { scope, now: new Date() },
   );
+
+  const stageLabels = Object.fromEntries(overview.stageSnapshot.map((row) => [row.stage, row.label]));
 
   const now = new Date();
   const upcoming = await getCalendar(prisma, { userId: admin.userId }, {
@@ -246,7 +250,7 @@ export default async function WorkspaceHomePage({
                 View today
               </Link>
             </div>
-            <FollowUpList
+            <FollowUpList stageLabels={stageLabels}
               items={overview.todayItems}
               timeZone={overview.timeZone}
               emptyMessage={`No follow-ups due today in ${overview.timeZone}.`}
@@ -268,7 +272,7 @@ export default async function WorkspaceHomePage({
                 View overdue
               </Link>
             </div>
-            <FollowUpList
+            <FollowUpList stageLabels={stageLabels}
               items={overview.overdueItems}
               timeZone={overview.timeZone}
               emptyMessage="No overdue follow-ups."

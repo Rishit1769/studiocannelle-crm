@@ -1,5 +1,6 @@
 "use client";
 
+import { stageName } from "@/lib/workspace-general";
 import { Input } from "@/components/ui/input";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useState, type ReactNode } from "react";
@@ -82,9 +83,9 @@ export function ReportsClient() {
             <Table title="Weekly" head={["Week of", "Calls", "Connected", "Rate", "Booked"]}
               rows={data.weekly.map((r) => [r.weekStart, r.calls, r.connected, percent(r.connectRate), r.meetingsBooked])} />
             <Table title="Stage conversion" note={data.definitions.conversion} head={["Stage", "Entered", "Advanced", "Rate"]}
-              rows={data.conversion.map((r) => [`${humanize(r.from)} → ${humanize(r.to)}`, r.entered, r.advanced, percent(r.rate)])} />
+              rows={data.conversion.map((r) => [`${stageName(r.from)} → ${stageName(r.to)}`, r.entered, r.advanced, percent(r.rate)])} />
             <Table title="Open pipeline by stage" note={data.definitions.pipelineValue} head={["Stage", "Value"]}
-              rows={data.pipelineByStage.map((r) => [humanize(r.label), money(r.value, r.currency)])} />
+              rows={data.pipelineByStage.map((r) => [stageName(r.label), money(r.value, r.currency)])} />
             <Table title="Open pipeline by service" note={data.definitions.serviceValue} head={["Service", "Value"]}
               rows={data.pipelineByService.map((r) => [r.label, money(r.value, r.currency)])} />
             <Table title="Won and lost by source" note={data.definitions.outcomes} head={["Source", "Won", "Lost"]}

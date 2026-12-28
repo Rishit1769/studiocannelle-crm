@@ -414,6 +414,8 @@ async function main(): Promise<void> {
       "--inspector-port",
       String(inspectorPort),
       "--local",
+      // Exposes /__scheduled so the cron handler can be run on demand.
+      "--test-scheduled",
       "--persist-to",
       persistDir,
       "--show-interactive-dev-session=false",
@@ -482,6 +484,30 @@ async function main(): Promise<void> {
       },
     });
     userId = user.id;
+
+    // The cron handler must run inside workerd and drain the email outbox.
+    const job = await prisma.job.create({
+      data: {
+        type: "email",
+        dedupeKey: `smoke-cron-${runId}`,
+        payload: { userId: user.id, kind: "digest", href: "/", check: null },
+        dueAt: new Date(Date.now() - 1_000),
+      },
+    });
+    try {
+      const cron = await fetch(`${baseUrl}/__scheduled?cron=*%2F5+*+*+*+*`, { signal: AbortSignal.timeout(30_000) });
+      assert(cron.status === 200, `scheduled trigger returned ${cron.status}\n${tail(serverOutput)}`);
+      let state: string = job.state;
+      for (let attempt = 0; attempt < 40 && state === "PENDING"; attempt += 1) {
+        await sleep(250);
+        state = (await prisma.job.findUniqueOrThrow({ where: { id: job.id } })).state;
+      }
+      // No email provider key exists locally, so a processed job is marked SKIPPED.
+      assert(state === "SKIPPED", `cron did not process the outbox job (state ${state})\n${tail(serverOutput)}`);
+      process.stdout.write("PASS scheduled handler ran in workerd and processed the email outbox\n");
+    } finally {
+      await prisma.job.deleteMany({ where: { id: job.id } });
+    }
     rateKeys.push(
       await hashRateLimitKey("attachments.upload", user.id),
       await hashRateLimitKey("trash.permanent-delete", user.id),

@@ -15,3 +15,10 @@ Checks: `pnpm lint`, `pnpm typecheck`, `pnpm test`, `pnpm build`, `pnpm cf:build
 
 Docs: `docs/runbooks/` (auth, storage, Trash, backup, integrations),
 `docs/phases/` (evidence), `docs/decisions/`.
+
+## Demo data
+
+With a local database migrated and one administrator activated,
+`DIRECT_DATABASE_URL=... pnpm db:seed` adds a few fake leads, a task and a
+meeting. It refuses non-local databases. Architecture notes are in
+`docs/architecture/overview.md`.

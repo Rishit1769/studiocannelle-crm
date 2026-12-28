@@ -1,5 +1,6 @@
 "use client";
 
+import { stageName } from "@/lib/workspace-general";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -756,7 +757,7 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                 </span>
               </div>
               <p className="text-sm text-muted-foreground">
-                Stage: {context.client.stage} · Client version {context.client.version}
+                Stage: {stageName(context.client.stage)} · Client version {context.client.version}
                 {context.client.lastContactedAt
                   ? ` · Last contacted ${formatInTimeZone(context.client.lastContactedAt, timeZone)}`
                   : ""}
