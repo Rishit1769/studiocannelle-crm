@@ -2,13 +2,19 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Home, Phone, Settings, Trash2, Users } from "lucide-react";
+import { BarChart3, CalendarDays, FileText, FolderKanban, Home, KanbanSquare, ListChecks, Phone, Settings, Trash2, Users } from "lucide-react";
 import { UTILITY_NAV, WORKSPACE_NAV, isNavActive, type NavItem } from "./nav";
 
 const ICONS: Record<string, typeof Home> = {
   "/": Home,
   "/clients": Users,
   "/calls": Phone,
+  "/pipeline": KanbanSquare,
+  "/calendar": CalendarDays,
+  "/tasks": ListChecks,
+  "/proposals": FileText,
+  "/projects": FolderKanban,
+  "/reports": BarChart3,
   "/trash": Trash2,
   "/settings": Settings,
 };

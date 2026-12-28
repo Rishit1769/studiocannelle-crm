@@ -136,6 +136,14 @@ model User {
   deletedContacts        Contact[]         @relation("ContactDeletedBy")
 
   @@index([state])
+
+  ownedProjects      Project[]                @relation("ProjectOwner")
+  assignedTasks      Task[]                   @relation("TaskAssignee")
+  taskComments       TaskComment[]
+  eventAttendances   EventAttendee[]
+  notifications      Notification[]
+  notificationPref   NotificationPreference?
+  integrations       IntegrationConnection[]
 }
 
 model Session {
@@ -262,6 +270,13 @@ model Client {
   @@index([normalizedBrandName])
   @@index([nextActionAt])
   @@index([deletedAt])
+
+  tasks      Task[]
+  events     Event[]
+  proposals  Proposal[]
+  projects   Project[]
+  links      ClientLink[]
+  emails     ClientEmail[]
 }
 
 model Contact {
@@ -301,6 +316,10 @@ model Service {
   updatedAt   DateTime @updatedAt @db.DateTime(3)
 
   clientServices ClientService[]
+
+  templates        ServiceTemplate[]
+  proposalServices ProposalService[]
+  projectServices  ProjectService[]
 }
 
 model ClientService {
@@ -349,6 +368,8 @@ model CallLog {
   @@index([authorId, calledAt])
   @@index([nextActionAt])
   @@index([deletedAt])
+
+  summaryDraft AiSummaryDraft?
 }
 
 model CallDraft {
@@ -505,4 +526,402 @@ model Attachment {
   @@index([uploadedById])
   @@index([deletedAt])
   @@index([storageState])
+}
+
+// ---------------------------------------------------------------------------
+// Migration 6: team workflow, growth and delivery (Phases 2-4)
+// ---------------------------------------------------------------------------
+
+enum EventType {
+  MEETING
+  FOLLOW_UP
+  DEADLINE
+  INTERNAL
+}
+
+enum ProposalStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  DECLINED
+  EXPIRED
+}
+
+enum ProjectStatus {
+  ONBOARDING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+}
+
+enum MilestoneState {
+  PENDING
+  IN_PROGRESS
+  DONE
+}
+
+enum JobState {
+  PENDING
+  DONE
+  FAILED
+  SKIPPED
+}
+
+model TaskColumn {
+  id        String   @id @db.VarChar(32)
+  name      String   @db.VarChar(60)
+  position  Int
+  terminal  Boolean  @default(false)
+  version   Int      @default(0)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+
+  tasks Task[]
+}
+
+model Task {
+  id          String    @id @default(cuid())
+  clientId    String?
+  projectId   String?
+  columnId    String    @db.VarChar(32)
+  title       String    @db.VarChar(200)
+  description String?   @db.Text
+  position    Int       @default(0)
+  assigneeId  String?
+  dueAt       DateTime? @db.DateTime(3)
+  priority    Priority  @default(WARM)
+  createdById String?
+  deletedAt   DateTime? @db.DateTime(3)
+  deletedById String?
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+
+  client    Client?         @relation(fields: [clientId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  project   Project?        @relation(fields: [projectId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  column    TaskColumn      @relation(fields: [columnId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  assignee  User?           @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  checklist ChecklistItem[]
+  comments  TaskComment[]
+  files     WorkFile[]
+
+  @@index([columnId, position])
+  @@index([dueAt])
+  @@index([assigneeId])
+  @@index([clientId])
+  @@index([deletedAt])
+}
+
+model ChecklistItem {
+  id            String    @id @default(cuid())
+  taskId        String?
+  projectId     String?
+  label         String    @db.VarChar(300)
+  checked       Boolean   @default(false)
+  position      Int       @default(0)
+  completedById String?
+  completedAt   DateTime? @db.DateTime(3)
+
+  task    Task?    @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  project Project? @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([taskId, position])
+  @@index([projectId, position])
+}
+
+model TaskComment {
+  id        String   @id @default(cuid())
+  taskId    String
+  authorId  String
+  body      String   @db.Text
+  createdAt DateTime @default(now()) @db.DateTime(3)
+
+  task   Task @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  author User @relation(fields: [authorId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([taskId, createdAt])
+}
+
+model Event {
+  id          String    @id @default(cuid())
+  clientId    String?
+  type        EventType @default(MEETING)
+  title       String    @db.VarChar(200)
+  startsAt    DateTime  @db.DateTime(3)
+  endsAt      DateTime  @db.DateTime(3)
+  location    String?   @db.VarChar(300)
+  link        String?   @db.VarChar(500)
+  notes       String?   @db.Text
+  // Stable key that makes linked/automated creation replay-safe.
+  sourceKey   String?   @unique @db.VarChar(191)
+  createdById String?
+  deletedAt   DateTime? @db.DateTime(3)
+  deletedById String?
+  version     Int       @default(0)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+
+  client    Client?         @relation(fields: [clientId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  attendees EventAttendee[]
+  syncs     EventSync[]
+
+  @@index([startsAt, endsAt])
+  @@index([clientId])
+  @@index([deletedAt])
+}
+
+model EventAttendee {
+  eventId String
+  userId  String
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([eventId, userId])
+  @@index([userId])
+}
+
+model EventSync {
+  eventId         String
+  userId          String   @db.VarChar(191)
+  externalId      String   @db.VarChar(191)
+  externalUpdated String   @db.VarChar(40)
+  localVersion    Int
+  conflict        Json?
+  updatedAt       DateTime @updatedAt @db.DateTime(3)
+
+  event Event @relation(fields: [eventId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([eventId, userId])
+  @@unique([userId, externalId])
+}
+
+model ServiceTemplate {
+  id        String    @id @default(cuid())
+  serviceId String
+  title     String    @db.VarChar(200)
+  scope     String    @db.Text
+  priceMin  Decimal   @db.Decimal(19, 4)
+  priceMax  Decimal   @db.Decimal(19, 4)
+  currency  String    @default("INR") @db.Char(3)
+  deletedAt DateTime? @db.DateTime(3)
+  version   Int       @default(0)
+  createdAt DateTime  @default(now()) @db.DateTime(3)
+  updatedAt DateTime  @updatedAt @db.DateTime(3)
+
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+}
+
+model Proposal {
+  id          String         @id @default(cuid())
+  clientId    String
+  number      Int
+  scope       String         @db.Text
+  amount      Decimal        @db.Decimal(19, 4)
+  currency    String         @default("INR") @db.Char(3)
+  status      ProposalStatus @default(DRAFT)
+  sentAt      DateTime?      @db.DateTime(3)
+  validUntil  DateTime?      @db.DateTime(3)
+  createdById String?
+  deletedAt   DateTime?      @db.DateTime(3)
+  deletedById String?
+  version     Int            @default(0)
+  createdAt   DateTime       @default(now()) @db.DateTime(3)
+  updatedAt   DateTime       @updatedAt @db.DateTime(3)
+
+  client   Client            @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  services ProposalService[]
+  files    WorkFile[]
+
+  @@unique([clientId, number])
+  @@index([status])
+  @@index([deletedAt])
+}
+
+model ProposalService {
+  proposalId String
+  serviceId  String
+
+  proposal Proposal @relation(fields: [proposalId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  service  Service  @relation(fields: [serviceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([proposalId, serviceId])
+}
+
+model Project {
+  id          String        @id @default(cuid())
+  clientId    String
+  name        String        @db.VarChar(200)
+  ownerId     String
+  status      ProjectStatus @default(ONBOARDING)
+  deadline    DateTime?     @db.DateTime(3)
+  // Set only for automatic onboarding; unique so a Won deal creates one project.
+  sourceKey   String?       @unique @db.VarChar(191)
+  deletedAt   DateTime?     @db.DateTime(3)
+  deletedById String?
+  version     Int           @default(0)
+  createdAt   DateTime      @default(now()) @db.DateTime(3)
+  updatedAt   DateTime      @updatedAt @db.DateTime(3)
+
+  client     Client           @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  owner      User             @relation("ProjectOwner", fields: [ownerId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  services   ProjectService[]
+  milestones Milestone[]
+  tasks      Task[]
+  checklist  ChecklistItem[]
+  files      WorkFile[]
+
+  @@index([clientId])
+  @@index([deadline])
+  @@index([deletedAt])
+}
+
+model ProjectService {
+  projectId String
+  serviceId String
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  service Service @relation(fields: [serviceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([projectId, serviceId])
+}
+
+model Milestone {
+  id        String         @id @default(cuid())
+  projectId String
+  title     String         @db.VarChar(200)
+  dueAt     DateTime?      @db.DateTime(3)
+  state     MilestoneState @default(PENDING)
+  version   Int            @default(0)
+  createdAt DateTime       @default(now()) @db.DateTime(3)
+
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([projectId])
+  @@index([dueAt])
+}
+
+// Private files for tasks, proposals and projects. Client files stay in Attachment.
+model WorkFile {
+  id           String   @id @default(cuid())
+  storageKey   String   @unique @db.VarChar(512)
+  name         String   @db.VarChar(255)
+  mimeType     String   @db.VarChar(127)
+  sizeBytes    Int
+  taskId       String?
+  proposalId   String?
+  projectId    String?
+  uploadedById String
+  createdAt    DateTime @default(now()) @db.DateTime(3)
+
+  task     Task?     @relation(fields: [taskId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  proposal Proposal? @relation(fields: [proposalId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  project  Project?  @relation(fields: [projectId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@index([taskId])
+  @@index([proposalId])
+  @@index([projectId])
+}
+
+model Notification {
+  id          String    @id @default(cuid())
+  recipientId String
+  type        String    @db.VarChar(40)
+  title       String    @db.VarChar(300)
+  href        String    @db.VarChar(300)
+  dedupeKey   String    @unique @db.VarChar(191)
+  readAt      DateTime? @db.DateTime(3)
+  createdAt   DateTime  @default(now()) @db.DateTime(3)
+
+  recipient User @relation(fields: [recipientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([recipientId, readAt, createdAt])
+}
+
+model NotificationPreference {
+  userId     String  @id
+  inApp      Boolean @default(true)
+  email      Boolean @default(false)
+  reminders  Boolean @default(true)
+  digest     Boolean @default(true)
+  digestTime String  @default("09:00") @db.VarChar(5)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+}
+
+// Durable outbox for external delivery.
+model Job {
+  id        String   @id @default(cuid())
+  type      String   @db.VarChar(40)
+  dedupeKey String   @unique @db.VarChar(191)
+  payload   Json
+  dueAt     DateTime @db.DateTime(3)
+  state     JobState @default(PENDING)
+  attempts  Int      @default(0)
+  lastError String?  @db.VarChar(500)
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+
+  @@index([state, dueAt])
+}
+
+model IntegrationConnection {
+  id        String   @id @default(cuid())
+  userId    String
+  provider  String   @db.VarChar(32)
+  secret    String   @db.Text
+  scopes    String   @db.VarChar(500)
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([userId, provider])
+}
+
+model EmailTemplate {
+  id        String   @id @default(cuid())
+  name      String   @unique @db.VarChar(120)
+  subject   String   @db.VarChar(200)
+  body      String   @db.Text
+  version   Int      @default(0)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+}
+
+model ClientLink {
+  id        String   @id @default(cuid())
+  clientId  String
+  label     String   @db.VarChar(120)
+  url       String   @db.VarChar(1000)
+  createdAt DateTime @default(now()) @db.DateTime(3)
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([clientId])
+}
+
+model ClientEmail {
+  id         String   @id @default(cuid())
+  clientId   String
+  externalId String   @db.VarChar(120)
+  subject    String   @db.VarChar(300)
+  fromAddr   String   @db.VarChar(320)
+  sentAt     DateTime @db.DateTime(3)
+  loggedById String
+  createdAt  DateTime @default(now()) @db.DateTime(3)
+
+  client Client @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@unique([clientId, externalId])
+}
+
+model AiSummaryDraft {
+  id           String    @id @default(cuid())
+  callLogId    String    @unique
+  body         String    @db.Text
+  requestedById String
+  reviewedById String?
+  reviewedAt   DateTime? @db.DateTime(3)
+  createdAt    DateTime  @default(now()) @db.DateTime(3)
+
+  callLog CallLog @relation(fields: [callLogId], references: [id], onDelete: Cascade, onUpdate: Restrict)
 }

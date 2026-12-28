@@ -3,13 +3,13 @@ export type NavItem = {
   label: string;
 };
 
-/**
- * Honest Phase 1 navigation only. Pipeline, Calendar, Tasks, Reports,
- * Proposals and Projects are Phase 2 and stay hidden until implemented.
- */
+/** Only destinations with a working screen are listed. */
 export const WORKSPACE_NAV: NavItem[] = [
   { href: "/", label: "Home" },
   { href: "/clients", label: "Clients" },
+  { href: "/pipeline", label: "Pipeline" },
+  { href: "/calendar", label: "Calendar" },
+  { href: "/tasks", label: "Tasks" },
   { href: "/calls", label: "Call notes" },
   { href: "/trash", label: "Trash" },
 ];

@@ -1,0 +1,285 @@
+"use client";
+
+import { useState } from "react";
+import { Board } from "./Board";
+import {
+  API, ChecklistEditor, Field, Files, Loading, Modal, PageHeader, Status, buttonClass, formatWhen, fromLocalInput,
+  humanize, inputClass, primaryClass, send, toLocalInput, useAction, useLive, useOptions, type Options,
+} from "./ui";
+
+type Task = {
+  id: string; title: string; description: string | null; columnId: string; version: number; dueAt: string | null;
+  priority: string; clientId: string | null; projectId: string | null; assigneeId: string | null;
+  client: { brandName: string } | null; assignee: { name: string } | null;
+  checklist: { id: string; label: string; checked: boolean }[];
+};
+type TaskDetail = Task & {
+  comments: { id: string; body: string; createdAt: string; author: { name: string } }[];
+  files: { id: string; name: string; sizeBytes: number }[];
+};
+type BoardData = { columns: { id: string; name: string; version: number }[]; tasks: Task[]; timeZone: string };
+
+export function TasksClient({ initialTaskId, initialNew, initialClientId }: { initialTaskId: string; initialNew: boolean; initialClientId: string }) {
+  const [filters, setFilters] = useState({ assigneeId: "", clientId: initialClientId, priority: "", due: "", mine: "" });
+  const [openId, setOpenId] = useState(initialTaskId);
+  const [creating, setCreating] = useState(initialNew);
+  const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString();
+  const board = useLive<BoardData>(`${API}/tasks?${query}`);
+  const options = useOptions();
+  const action = useAction(board.refresh);
+  // Optimistic placement, discarded as soon as the server data changes.
+  const [moved, setMoved] = useState<{ base: BoardData; tasks: Task[] } | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  // Versions confirmed by our own moves, so a quick second move is not stale.
+  const [versions, setVersions] = useState<Record<string, number>>({});
+
+  if (!board.data) return <Loading error={board.error} />;
+  const data = board.data;
+  const tasks = moved?.base === data ? moved.tasks : data.tasks;
+  const columns = data.columns.map((column) => ({
+    id: column.id,
+    title: column.name,
+    items: tasks.filter((task) => task.columnId === column.id),
+  }));
+
+  async function onMove(task: Task, columnId: string, index: number) {
+    const rest = tasks.filter((t) => t.id !== task.id);
+    const target = rest.filter((t) => t.columnId === columnId);
+    target.splice(index, 0, { ...task, columnId });
+    setMoved({ base: data, tasks: [...rest.filter((t) => t.columnId !== columnId), ...target] });
+    const ok = await action.run(async () => {
+      const saved = await send<{ version: number }>(`tasks/${task.id}/move`, "POST", {
+        expectedVersion: Math.max(task.version, versions[task.id] ?? 0),
+        columnId,
+        index,
+      });
+      setVersions((current) => ({ ...current, [task.id]: saved.version }));
+    }, "Moved.");
+    if (!ok) {
+      setMoved(null);
+      board.refresh();
+    }
+  }
+
+  const set = (name: keyof typeof filters, value: string) => setFilters((f) => ({ ...f, [name]: value }));
+
+  return (
+    <div className="space-y-4">
+      <PageHeader title="Tasks" hint={`Shared board. Times shown in ${data.timeZone}.`}>
+        <button type="button" className={buttonClass} onClick={() => setRenaming(true)}>Rename columns</button>
+        <button type="button" className={primaryClass} onClick={() => setCreating(true)}>New task</button>
+      </PageHeader>
+
+      <div className="flex flex-wrap gap-2" role="group" aria-label="Task filters">
+        <label className="flex items-center gap-1.5 text-sm">
+          <input type="checkbox" checked={filters.mine === "1"} onChange={(e) => set("mine", e.target.checked ? "1" : "")} />
+          My tasks
+        </label>
+        <select aria-label="Assignee" className={`${inputClass} !w-auto`} value={filters.assigneeId} onChange={(e) => set("assigneeId", e.target.value)}>
+          <option value="">Any assignee</option>
+          {options?.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+        </select>
+        <select aria-label="Client" className={`${inputClass} !w-auto`} value={filters.clientId} onChange={(e) => set("clientId", e.target.value)}>
+          <option value="">Any client</option>
+          {options?.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
+        </select>
+        <select aria-label="Priority" className={`${inputClass} !w-auto`} value={filters.priority} onChange={(e) => set("priority", e.target.value)}>
+          <option value="">Any priority</option>
+          {["HOT", "WARM", "COLD"].map((p) => <option key={p} value={p}>{humanize(p)}</option>)}
+        </select>
+        <select aria-label="Due date" className={`${inputClass} !w-auto`} value={filters.due} onChange={(e) => set("due", e.target.value)}>
+          <option value="">Any due date</option>
+          <option value="week">Due this week or overdue</option>
+        </select>
+      </div>
+
+      <Status error={action.error ?? board.error} />
+
+      <Board
+        columns={columns}
+        busy={action.busy}
+        label={(task) => task.title}
+        onMove={onMove}
+        render={(task) => {
+          const overdue = task.dueAt && task.columnId !== "done" && new Date(task.dueAt) < new Date();
+          return (
+            <>
+              <button type="button" className="text-left text-sm font-medium underline-offset-2 hover:underline" onClick={() => setOpenId(task.id)}>
+                {task.title}
+              </button>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {[task.client?.brandName, task.assignee?.name ?? "Unassigned", humanize(task.priority)].filter(Boolean).join(" · ")}
+              </p>
+              {task.dueAt ? (
+                <p className={`text-xs ${overdue ? "font-medium text-destructive" : "text-muted-foreground"}`}>
+                  {overdue ? "Overdue: " : "Due: "}{formatWhen(task.dueAt, data.timeZone)}
+                </p>
+              ) : null}
+              {task.checklist.length ? (
+                <p className="text-xs text-muted-foreground">{task.checklist.filter((i) => i.checked).length}/{task.checklist.length} checked</p>
+              ) : null}
+            </>
+          );
+        }}
+      />
+
+      {renaming ? (
+        <Modal title="Rename columns" onClose={() => setRenaming(false)}>
+          {data.columns.map((column) => (
+            <form
+              key={column.id}
+              className="flex gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const name = String(new FormData(event.currentTarget).get("name"));
+                void action.run(() => send(`columns/${column.id}`, "PATCH", { expectedVersion: column.version, name }), "Renamed.");
+              }}
+            >
+              <input name="name" aria-label={`Name for ${column.name}`} defaultValue={column.name} className={inputClass} maxLength={60} required />
+              <button className={buttonClass}>Save</button>
+            </form>
+          ))}
+          <Status error={action.error} message={action.message} />
+        </Modal>
+      ) : null}
+
+      {creating && options ? (
+        <Modal title="New task" onClose={() => setCreating(false)}>
+          <TaskForm options={options} zone={data.timeZone} clientId={filters.clientId} onSaved={() => { setCreating(false); board.refresh(); }} />
+        </Modal>
+      ) : null}
+
+      {openId && options ? (
+        <TaskModal id={openId} options={options} zone={data.timeZone} onClose={() => setOpenId("")} onChange={board.refresh} />
+      ) : null}
+    </div>
+  );
+}
+
+function TaskForm({ task, options, zone, clientId, onSaved }: { task?: Task; options: Options; zone: string; clientId?: string; onSaved: () => void }) {
+  const action = useAction(onSaved);
+  // The version captured when editing began, so a concurrent change is reported.
+  const [version] = useState(task?.version);
+  return (
+    <form
+      className="grid gap-3 sm:grid-cols-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const form = new FormData(event.currentTarget);
+        const value = (name: string) => String(form.get(name) ?? "").trim();
+        const body = {
+          title: value("title"),
+          description: value("description") || null,
+          clientId: value("clientId") || null,
+          projectId: value("projectId") || null,
+          assigneeId: value("assigneeId") || null,
+          dueAt: fromLocalInput(value("dueAt"), zone),
+          priority: value("priority"),
+        };
+        void action.run(() =>
+          task ? send(`tasks/${task.id}`, "PATCH", { ...body, expectedVersion: version }) : send("tasks", "POST", body),
+        );
+      }}
+    >
+      <div className="sm:col-span-2"><Field label="Title"><input name="title" required maxLength={200} defaultValue={task?.title} className={inputClass} /></Field></div>
+      <div className="sm:col-span-2"><Field label="Description"><textarea name="description" rows={3} defaultValue={task?.description ?? ""} className={inputClass} /></Field></div>
+      <Field label="Assignee">
+        <select name="assigneeId" defaultValue={task?.assigneeId ?? ""} className={inputClass}>
+          <option value="">Unassigned</option>
+          {options.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+        </select>
+      </Field>
+      <Field label="Due"><input type="datetime-local" name="dueAt" defaultValue={toLocalInput(task?.dueAt, zone)} className={inputClass} /></Field>
+      <Field label="Client">
+        <select name="clientId" defaultValue={task?.clientId ?? clientId ?? ""} className={inputClass}>
+          <option value="">None</option>
+          {options.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
+        </select>
+      </Field>
+      <Field label="Project">
+        <select name="projectId" defaultValue={task?.projectId ?? ""} className={inputClass}>
+          <option value="">None</option>
+          {options.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      </Field>
+      <Field label="Priority">
+        <select name="priority" defaultValue={task?.priority ?? "WARM"} className={inputClass}>
+          {["HOT", "WARM", "COLD"].map((p) => <option key={p} value={p}>{humanize(p)}</option>)}
+        </select>
+      </Field>
+      <div className="flex items-center gap-3 sm:col-span-2">
+        <button className={primaryClass} disabled={action.busy}>{task ? "Save task" : "Create task"}</button>
+        <Status error={action.error} message={action.message} />
+      </div>
+    </form>
+  );
+}
+
+function TaskModal({ id, options, zone, onClose, onChange }: { id: string; options: Options; zone: string; onClose: () => void; onChange: () => void }) {
+  const detail = useLive<TaskDetail>(`${API}/tasks/${encodeURIComponent(id)}`);
+  const [body, setBody] = useState("");
+  const [mentions, setMentions] = useState<string[]>([]);
+  const refresh = () => { detail.refresh(); onChange(); };
+  const action = useAction(refresh);
+  const task = detail.data;
+  return (
+    <Modal title={task?.title ?? "Task"} onClose={onClose}>
+      {!task ? (
+        <Loading error={detail.error} />
+      ) : (
+        <>
+          <TaskForm task={task} options={options} zone={zone} onSaved={refresh} />
+          <ChecklistEditor items={task.checklist} addPath={`tasks/${task.id}/checklist`} onChange={refresh} />
+          <section aria-label="Comments" className="space-y-2">
+            <h3 className="text-sm font-semibold">Comments</h3>
+            {task.comments.map((comment) => (
+              <div key={comment.id} className="rounded-md border border-border p-2 text-sm">
+                <p className="text-xs text-muted-foreground">{comment.author.name} · {formatWhen(comment.createdAt, zone)}</p>
+                <p className="whitespace-pre-wrap">{comment.body}</p>
+              </div>
+            ))}
+            <form
+              className="space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void action
+                  .run(() => send(`tasks/${task.id}/comments`, "POST", { body, mentionUserIds: mentions }), "Comment added.")
+                  .then((ok) => { if (ok) { setBody(""); setMentions([]); } });
+              }}
+            >
+              <textarea aria-label="New comment" required value={body} onChange={(e) => setBody(e.target.value)} className={inputClass} rows={2} />
+              <fieldset className="flex flex-wrap gap-3 text-xs">
+                <legend className="text-muted-foreground">Mention</legend>
+                {options.members.map((m) => (
+                  <label key={m.id} className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={mentions.includes(m.id)}
+                      onChange={(e) => setMentions((list) => (e.target.checked ? [...list, m.id] : list.filter((x) => x !== m.id)))}
+                    />
+                    {m.name}
+                  </label>
+                ))}
+              </fieldset>
+              <button className={buttonClass} disabled={action.busy}>Comment</button>
+            </form>
+          </section>
+          <Files parent="taskId" id={task.id} files={task.files} onChange={refresh} />
+          <button
+            type="button"
+            className="text-sm text-destructive underline"
+            onClick={() => {
+              if (!window.confirm("Move this task to Trash? It can be restored for 30 days.")) return;
+              void action
+                .run(() => send("trash/delete", "POST", { entityType: "Task", id: task.id, expectedVersion: task.version }))
+                .then((ok) => ok && onClose());
+            }}
+          >
+            Move to Trash
+          </button>
+          <Status error={action.error} message={action.message} />
+        </>
+      )}
+    </Modal>
+  );
+}

@@ -18,6 +18,10 @@
       "new_sqlite_classes": ["CallRealtimeHub"]
     }
   ],
+  // Reminder, digest and outbox runner (see worker.ts `scheduled`).
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
   "assets": {
     "directory": ".open-next/assets",
     "binding": "ASSETS"

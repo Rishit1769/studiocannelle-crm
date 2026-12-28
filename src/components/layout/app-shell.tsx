@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { Menu, X } from "lucide-react";
 import { GlobalSearch } from "./global-search";
 import { QuickAdd } from "./quick-add";
+import { NotificationBell } from "@/components/work/NotificationsClient";
 import { SidebarNav } from "./sidebar-nav";
 import { SignOutButton } from "@/app/(workspace)/sign-out-button";
 
@@ -129,6 +130,7 @@ export function AppShell({
               </div>
 
               <div className="ml-auto flex items-center gap-2 sm:gap-3">
+                <NotificationBell />
                 <QuickAdd />
                 <div className="hidden min-w-0 text-right md:block">
                   <p className="max-w-44 truncate text-xs font-medium text-foreground">

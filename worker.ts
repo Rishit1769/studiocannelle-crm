@@ -12,6 +12,7 @@ import {
   REALTIME_USER_ID_HEADER,
 } from "./src/server/realtime/protocol";
 import type { RealtimeEnv } from "./src/server/realtime/types";
+import { resendTransport, runScheduler } from "./src/server/services/work/scheduler";
 
 export { CallRealtimeHub } from "./src/server/realtime/durable-object";
 
@@ -83,6 +84,18 @@ const worker = {
       fetch(request: Request, env: unknown, ctx: unknown): Promise<Response>;
     };
     return handler.fetch(request, env, ctx);
+  },
+
+  async scheduled(_controller: unknown, env: RealtimeEnv): Promise<void> {
+    const prisma = createRealtimePrisma(env);
+    if (!prisma) return;
+    const settings = env as RealtimeEnv & { RESEND_API_KEY?: string; EMAIL_FROM?: string; APP_BASE_URL?: string };
+    try {
+      const result = await runScheduler(prisma, { transport: resendTransport(settings), appUrl: settings.APP_BASE_URL });
+      console.log(JSON.stringify({ level: "info", at: "scheduler", ...result }));
+    } finally {
+      await prisma.$disconnect().catch(() => undefined);
+    }
   },
 };
 

@@ -8,6 +8,8 @@ import { Plus } from "lucide-react";
 const QUICK_LINKS = [
   { href: "/clients/new", label: "New lead", hint: "Add a lead to Clients" },
   { href: "/calls/new", label: "Call note", hint: "Log a call" },
+  { href: "/tasks?new=1", label: "Task", hint: "Add to the shared board" },
+  { href: "/calendar?new=1", label: "Meeting", hint: "Schedule on the calendar" },
 ];
 
 export function QuickAdd() {

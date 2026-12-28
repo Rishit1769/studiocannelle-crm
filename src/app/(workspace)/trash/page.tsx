@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { getServerSession } from "@/server/auth/server";
 import { requireActiveAdmin } from "@/server/permissions";
 import { TrashClient } from "./trash-client";
+import { WorkTrash } from "@/components/work/WorkTrash";
 
 export const dynamic = "force-dynamic";
 
@@ -21,6 +22,7 @@ export default async function TrashPage() {
         </p>
       </div>
       <TrashClient />
+      <WorkTrash />
     </div>
   );
 }

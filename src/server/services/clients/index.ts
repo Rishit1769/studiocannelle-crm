@@ -24,6 +24,8 @@ import {
 } from "@/lib/validation/clients";
 
 import { ClientServiceError } from "./errors";
+import { onStageChanged } from "@/server/services/work/automation";
+import { notify } from "@/server/services/work/notifications";
 export { ClientServiceError } from "./errors";
 
 // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
@@ -828,6 +830,16 @@ export async function createClientWithinTransaction(
         reason: null,
       },
     });
+    await onStageChanged(tx, actor.userId, createdId, stage, now);
+    if (ownerId !== actor.userId) {
+      await notify(tx, {
+        recipientIds: [ownerId],
+        type: "assignment",
+        title: `You own a new lead: ${brandName}`,
+        href: `/clients/${createdId}`,
+        key: `assign:client:${createdId}:0`,
+      }, now);
+    }
 
     await writeAudit(tx, {
       actorId: actor.userId,
@@ -1106,6 +1118,18 @@ export async function updateClient(
           })),
         });
       }
+    }
+
+    // After services are saved, so onboarding copies the final selection.
+    if (stage !== current.stage) await onStageChanged(tx, actor.userId, clientId, stage, now);
+    if (ownerId !== current.ownerId && ownerId !== actor.userId) {
+      await notify(tx, {
+        recipientIds: [ownerId],
+        type: "assignment",
+        title: `Lead assigned to you: ${brandName}`,
+        href: `/clients/${clientId}`,
+        key: `assign:client:${clientId}:${current.version + 1}`,
+      }, now);
     }
 
     await writeAudit(tx, {

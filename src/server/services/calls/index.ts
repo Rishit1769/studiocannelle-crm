@@ -20,6 +20,7 @@ import {
   type UpsertCallDraftInput,
 } from "@/lib/validation/calls";
 
+import { notify } from "@/server/services/work/notifications";
 export type CallsDb = AuthDb;
 
 export type CallActor = { userId: string };
@@ -791,6 +792,20 @@ export async function publishCallNote(
       },
     });
 
+    if (input.needsTeamInput === true) {
+      const members = (await tx.user.findMany({
+        where: { state: "ACTIVE", id: { not: actor.userId } },
+        select: { id: true },
+      })) as Array<{ id: string }>;
+      await notify(tx, {
+        recipientIds: members.map((member) => member.id),
+        type: "team-input",
+        title: `Team input needed: ${client.brandName}`,
+        href: `/calls/${created.id}`,
+        key: `team-input:${created.id}`,
+      }, now);
+    }
+
     const newVersion = client.version + 1;
     const storedClient = {
       id: client.id,
@@ -1143,6 +1158,14 @@ export async function createCallComment(
         mentionCount: mentionIds.length,
         mentionUserIds: mentionIds,
       },
+    });
+
+    await notify(tx, {
+      recipientIds: mentionIds.filter((id) => id !== actor.userId),
+      type: "mention",
+      title: "You were mentioned on a call note",
+      href: `/calls/${note.id}`,
+      key: `mention:${created.id}`,
     });
 
     return { comment: mapComment(created) };

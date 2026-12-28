@@ -69,6 +69,7 @@ export function usePolling<T>(
     let cancelled = false;
     let stopped = false;
     let inFlight = false;
+    let rerun = false;
     let controller: AbortController | null = null;
     let timer: number | null = null;
     let socket: WebSocket | null = null;
@@ -234,12 +235,21 @@ export function usePolling<T>(
         }));
       } finally {
         inFlight = false;
-        if (!cancelled && !stopped) schedule();
+        if (!cancelled && !stopped) {
+          if (rerun) {
+            rerun = false;
+            void run(true);
+          } else {
+            schedule();
+          }
+        }
       }
     };
 
     runRef.current = (silent: boolean) => {
       if (inFlight) {
+        // The response in flight may predate the change: fetch once more after it.
+        rerun = true;
         clearTimer();
         return;
       }

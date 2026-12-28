@@ -842,8 +842,18 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
                   </p>
                   <p className="text-muted-foreground">
                     Start and end times are intentionally empty — an explicit time is required.
-                    No calendar event has been created; calendar integration arrives in Phase 2.
+                    No calendar event has been created yet.
                   </p>
+                  <Link
+                    href={`/calendar?${new URLSearchParams({
+                      clientId: result.meetingFormPrefill.clientId,
+                      callLogId: result.note.id,
+                      title: `Meeting with ${result.meetingFormPrefill.contactName}`,
+                    })}`}
+                    className="mt-2 inline-flex min-h-10 items-center rounded-md border px-4 py-2 font-medium hover:bg-muted"
+                  >
+                    Schedule the meeting
+                  </Link>
                 </div>
               ) : null}
               <div className="flex flex-wrap gap-2">

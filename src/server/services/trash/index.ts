@@ -1478,6 +1478,16 @@ export async function permanentlyDeleteRecord(
             CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING,
           );
         }
+        const commercialCount =
+          Number(await tx.proposal.count({ where: { clientId: row.id } })) +
+          Number(await tx.project.count({ where: { clientId: row.id } }));
+        if (commercialCount > 0) {
+          throw new TrashServiceError(
+            409,
+            "CLIENT_HAS_COMMERCIAL_RECORDS",
+            "Permanently delete this client's proposals and projects from Trash first.",
+          );
+        }
         const callLogs = (await tx.callLog.findMany({
           where: { clientId: row.id },
           select: { id: true },

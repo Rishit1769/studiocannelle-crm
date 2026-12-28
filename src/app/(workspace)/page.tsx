@@ -1,3 +1,5 @@
+import { getCalendar } from "@/server/services/work/events";
+import { HomeUpcoming } from "@/components/work/HomeUpcoming";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getServerSession } from "@/server/auth/server";
@@ -112,6 +114,15 @@ export default async function WorkspaceHomePage({
     { scope, now: new Date() },
   );
 
+  const now = new Date();
+  const upcoming = await getCalendar(prisma, { userId: admin.userId }, {
+    // Look back two weeks so unfinished overdue tasks stay visible.
+    from: new Date(now.getTime() - 14 * 86_400_000),
+    to: new Date(now.getTime() + 7 * 86_400_000),
+    ...(scope === "mine" ? { memberId: admin.userId } : {}),
+  });
+  upcoming.items = upcoming.items.filter((item) => item.kind !== "event" || item.startsAt >= now);
+
   const stats: Array<{
     label: string;
     value: number;
@@ -215,6 +226,8 @@ export default async function WorkspaceHomePage({
           ))}
         </ul>
       </section>
+
+      <HomeUpcoming items={upcoming.items} timeZone={upcoming.timeZone} />
 
       <div className="grid gap-6 lg:grid-cols-2">
         <div className="space-y-6">

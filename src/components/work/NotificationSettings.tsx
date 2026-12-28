@@ -1,0 +1,69 @@
+"use client";
+
+import { API, Field, Loading, PageHeader, Status, inputClass, primaryClass, send, useAction, useLive } from "./ui";
+
+type Data = {
+  preferences: { inApp: boolean; email: boolean; reminders: boolean; digest: boolean; digestTime: string };
+  staleDays: number;
+  emailConfigured: boolean;
+};
+
+export function NotificationSettings() {
+  const data = useLive<Data>(`${API}/preferences`, 60_000);
+  const action = useAction(data.refresh);
+  if (!data.data) return <Loading error={data.error} />;
+  const { preferences, staleDays, emailConfigured } = data.data;
+  return (
+    <div className="max-w-xl space-y-6">
+      <PageHeader title="Notification preferences" hint="These apply to your account only." />
+      <form
+        className="space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const form = new FormData(event.currentTarget);
+          void action.run(() =>
+            send("preferences", "PUT", {
+              inApp: form.has("inApp"),
+              email: form.has("email"),
+              reminders: form.has("reminders"),
+              digest: form.has("digest"),
+              digestTime: String(form.get("digestTime")),
+            }),
+          );
+        }}
+      >
+        {(
+          [
+            ["inApp", "Show notifications in the app"],
+            ["email", emailConfigured ? "Also send by email" : "Also send by email (email delivery is not configured yet)"],
+            ["reminders", "Remind me 1 day and 1 hour before"],
+            ["digest", "Morning digest"],
+          ] as const
+        ).map(([name, label]) => (
+          <label key={name} className="flex items-center gap-2 text-sm">
+            <input type="checkbox" name={name} defaultChecked={preferences[name]} />
+            {label}
+          </label>
+        ))}
+        <Field label="Digest time (your time zone)">
+          <input type="time" name="digestTime" required defaultValue={preferences.digestTime} className={`${inputClass} !w-auto`} />
+        </Field>
+        <button className={primaryClass} disabled={action.busy}>Save preferences</button>
+      </form>
+      <form
+        className="space-y-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const value = Number(new FormData(event.currentTarget).get("staleDays"));
+          void action.run(() => send("stale-days", "PUT", { staleDays: value }));
+        }}
+      >
+        <Field label="Flag leads as stale after this many days without activity (whole workspace)">
+          <input type="number" name="staleDays" min={1} max={365} required defaultValue={staleDays} className={`${inputClass} !w-32`} />
+        </Field>
+        <button className={primaryClass} disabled={action.busy}>Save</button>
+      </form>
+      <Status error={action.error} message={action.message} />
+    </div>
+  );
+}

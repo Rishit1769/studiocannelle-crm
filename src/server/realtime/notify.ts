@@ -5,7 +5,8 @@ export type CallInvalidationReason =
   | "note.created"
   | "comment.created"
   | "read.changed"
-  | "trash.changed";
+  | "trash.changed"
+  | "work.changed";
 
 /**
  * Best-effort post-commit invalidation to connected clients. MySQL remains the
