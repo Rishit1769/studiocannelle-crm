@@ -21,12 +21,15 @@ export function SignInForm() {
         credentials: "same-origin",
         body: JSON.stringify({ email, password }),
       });
-      const data = (await response.json().catch(() => ({}))) as { error?: unknown };
+      const data = (await response.json().catch(() => ({}))) as {
+        error?: unknown;
+        user?: { mustChangePassword?: unknown };
+      };
       if (!response.ok) {
         setError(typeof data.error === "string" ? data.error : "Unable to sign in.");
         return;
       }
-      router.push("/");
+      router.push(data.user?.mustChangePassword ? "/change-password" : "/");
       router.refresh();
     } catch {
       setError("Unable to sign in right now.");

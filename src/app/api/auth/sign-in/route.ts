@@ -37,7 +37,11 @@ export async function POST(request: Request) {
     });
     const response = jsonNoStore({
       ok: true,
-      user: { name: result.user.name, email: result.user.email },
+      user: {
+        name: result.user.name,
+        email: result.user.email,
+        mustChangePassword: result.user.mustChangePassword,
+      },
     });
     setSessionCookie(response, result.token, Math.floor(SESSION_TTL_MS / 1000));
     return response;

@@ -8,6 +8,7 @@ import {
   issueRecoveryToken,
   resetUserAccess,
   revokeSessionsForUser,
+  setTemporaryPassword,
 } from "@/server/auth/service";
 import { createNodePrismaClient } from "@/server/db/node-client";
 
@@ -29,6 +30,7 @@ Commands:
   reset --email <email> --confirm-reset
   deactivate --email <email> --confirm-deactivate
   revoke-sessions --email <email> --confirm-revoke-sessions
+  set-temp-password --email <email> --password <temp> --confirm-set-temp-password
 `;
 
 function getOption(args: string[], name: string): string | null {
@@ -134,6 +136,17 @@ async function main() {
         if (!user) throw new Error("Member not found.");
         const count = await revokeSessionsForUser(prisma, { userId: user.id });
         console.log(`Revoked ${count} active session(s) for ${user.email}.`);
+        break;
+      }
+      case "set-temp-password": {
+        requireConfirm(args, "--confirm-set-temp-password");
+        const email = requireEmail(args);
+        const temporaryPassword = getOption(args, "--password");
+        if (!temporaryPassword) throw new Error("--password is required.");
+        const result = await setTemporaryPassword(prisma, { email, temporaryPassword });
+        console.log(
+          `Temporary password set (hashed) for ${result.email}; a new password is required at next sign-in.`,
+        );
         break;
       }
       default:

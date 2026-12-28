@@ -95,7 +95,7 @@ export async function signIn(
   token: string;
   sessionId: string;
   expiresAt: Date;
-  user: { id: string; email: string; name: string; role: "ADMIN" };
+  user: { id: string; email: string; name: string; role: "ADMIN"; mustChangePassword: boolean };
 }> {
   const now = input.now ?? new Date();
   const email = typeof input.email === "string" ? normalizeEmail(input.email) : "";
@@ -184,8 +184,131 @@ export async function signIn(
       token: session.token,
       sessionId: session.sessionId,
       expiresAt: session.expiresAt,
-      user: { id: current.id, email: current.email, name: current.name, role: "ADMIN" as const },
+      user: {
+        id: current.id,
+        email: current.email,
+        name: current.name,
+        role: "ADMIN" as const,
+        mustChangePassword: current.mustChangePassword === true,
+      },
     };
+  });
+}
+
+/**
+ * Change the signed-in member's own password. Requires the current password,
+ * enforces the strong-password policy on the new one, clears the temporary-
+ * password flag, and revokes every other session for the account.
+ */
+export async function changePassword(
+  db: AuthDb,
+  input: {
+    userId: string;
+    currentSessionId: string;
+    currentPassword: string;
+    newPassword: string;
+    now?: Date;
+  },
+): Promise<void> {
+  const now = input.now ?? new Date();
+  const policyError = validatePassword(input.newPassword);
+  if (policyError) throw new AuthServiceError(400, policyError);
+  if (typeof input.currentPassword !== "string" || !input.currentPassword) {
+    throw new AuthServiceError(400, "Current password is required.");
+  }
+  const passwordHash = await hashPassword(input.newPassword);
+
+  await db.$transaction(async (tx: AuthDb) => {
+    await tx.$queryRaw`
+      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${input.userId} FOR UPDATE
+    `;
+    const current = await tx.user.findUnique({ where: { id: input.userId } });
+    if (!current || current.state !== "ACTIVE" || current.role !== "ADMIN") {
+      throw new AuthServiceError(401, "Authentication required.");
+    }
+    const currentOk = current.passwordHash
+      ? await verifyPassword(input.currentPassword, current.passwordHash)
+      : false;
+    if (!currentOk) {
+      throw new AuthServiceError(400, "Current password is incorrect.");
+    }
+    if (input.newPassword === input.currentPassword) {
+      throw new AuthServiceError(400, "New password must be different from the current password.");
+    }
+    await tx.user.update({
+      where: { id: current.id },
+      data: { passwordHash, mustChangePassword: false, version: { increment: 1 } },
+    });
+    await tx.session.updateMany({
+      where: {
+        userId: current.id,
+        revokedAt: null,
+        id: { not: input.currentSessionId },
+      },
+      data: { revokedAt: now },
+    });
+    await writeAudit(tx, {
+      actorId: current.id,
+      entityId: current.id,
+      action: "PASSWORD_CHANGED",
+    });
+  });
+}
+
+/**
+ * Assign an administrator-issued temporary password and require a change at
+ * next sign-in. The temporary credential is always stored as a salted PBKDF2
+ * hash; it is deliberately exempt from the interactive password policy so
+ * admins can hand out a short one-time value.
+ */
+export async function setTemporaryPassword(
+  db: AuthDb,
+  input: {
+    email: string;
+    temporaryPassword: string;
+    actorId?: string | null;
+    now?: Date;
+  },
+): Promise<{ userId: string; email: string }> {
+  const now = input.now ?? new Date();
+  const email = requireValidEmail(input.email);
+  if (typeof input.temporaryPassword !== "string" || input.temporaryPassword.length < 8) {
+    throw new AuthServiceError(400, "Temporary password must be at least 8 characters.");
+  }
+  if (input.temporaryPassword.length > PASSWORD_MAX_LENGTH) {
+    throw new AuthServiceError(400, "Temporary password is too long.");
+  }
+  const passwordHash = await hashPassword(input.temporaryPassword);
+  return db.$transaction(async (tx: AuthDb) => {
+    const user = await tx.user.findUnique({ where: { email } });
+    if (!user) throw new AuthServiceError(404, "Member not found.");
+    await tx.$queryRaw`
+      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+    `;
+    const current = await tx.user.findUnique({ where: { id: user.id } });
+    if (!current || current.role !== "ADMIN") {
+      throw new AuthServiceError(404, "Member not found.");
+    }
+    await tx.user.update({
+      where: { id: current.id },
+      data: {
+        passwordHash,
+        mustChangePassword: true,
+        state: "ACTIVE",
+        activatedAt: current.activatedAt ?? now,
+        version: { increment: 1 },
+      },
+    });
+    await tx.session.updateMany({
+      where: { userId: current.id, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    await writeAudit(tx, {
+      actorId: input.actorId ?? null,
+      entityId: current.id,
+      action: "TEMP_PASSWORD_SET",
+    });
+    return { userId: current.id, email: current.email };
   });
 }
 

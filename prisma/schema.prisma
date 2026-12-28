@@ -8,7 +8,7 @@
 generator client {
   provider     = "prisma-client"
   output       = "../src/generated/prisma"
-  runtime      = "cloudflare"
+  runtime      = "nodejs"
   moduleFormat = "esm"
 }
 
@@ -107,6 +107,7 @@ model User {
   passwordHash String?  @db.VarChar(512)
   invitedAt   DateTime? @db.DateTime(3)
   activatedAt DateTime? @db.DateTime(3)
+  mustChangePassword Boolean @default(false)
   createdAt   DateTime  @default(now()) @db.DateTime(3)
   updatedAt   DateTime  @updatedAt @db.DateTime(3)
   version     Int       @default(0)
