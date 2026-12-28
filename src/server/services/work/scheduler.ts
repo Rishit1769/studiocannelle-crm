@@ -1,7 +1,7 @@
 import { getGeneral } from "@/server/services/workspace/general";
 import { getCalendarDayBounds, resolveTimeZone } from "@/lib/validation/clients";
 import { visibleClient, type WorkDb } from "./common";
-import { notify } from "./notifications";
+import { notify, type DeliveryCheck } from "./notifications";
 
 const HOUR = 3_600_000;
 export const REMINDER_OFFSETS = [
@@ -59,11 +59,11 @@ async function queueReminders(db: WorkDb, now: Date): Promise<number> {
         users: e.attendees.map((a) => a.userId), check: { eventId: e.id, startsAt: e.startsAt.toISOString() },
       })),
     ...tasks.map((t: { id: string; title: string; dueAt: Date; assigneeId: string }) => ({
-      ref: `task:${t.id}`, title: t.title, at: t.dueAt, href: `/tasks?task=${t.id}`, users: [t.assigneeId], check: null,
+      ref: `task:${t.id}`, title: t.title, at: t.dueAt, href: `/tasks?task=${t.id}`, users: [t.assigneeId], check: { taskId: t.id, at: t.dueAt.toISOString() },
     })),
     ...followUps.map((c: { id: string; brandName: string; nextActionAt: Date; ownerId: string }) => ({
       ref: `followup:${c.id}`, title: `Follow up with ${c.brandName}`, at: c.nextActionAt, href: `/clients/${c.id}`,
-      users: [c.ownerId], check: null,
+      users: [c.ownerId], check: { clientId: c.id, at: c.nextActionAt.toISOString() },
     })),
   ];
   const optedOut = new Set<string>(
@@ -133,6 +133,35 @@ async function queueDigests(db: WorkDb, now: Date): Promise<number> {
   return created;
 }
 
+/**
+ * Re-reads the record behind a queued reminder. Anything cancelled, finished,
+ * rescheduled, reassigned or blocked since queueing is no longer worth sending.
+ */
+async function isStillDue(db: WorkDb, check: DeliveryCheck, userId: string): Promise<boolean> {
+  if ("eventId" in check) {
+    const event = await db.event.findFirst({
+      where: { id: check.eventId, deletedAt: null, AND: [visibleClient] },
+      include: { attendees: true, client: { select: { doNotContact: true } } },
+    });
+    return Boolean(
+      event &&
+        event.startsAt.toISOString() === check.startsAt &&
+        event.attendees.some((row: { userId: string }) => row.userId === userId) &&
+        !(event.type === "FOLLOW_UP" && event.client?.doNotContact),
+    );
+  }
+  if ("taskId" in check) {
+    const task = await db.task.findFirst({
+      where: { id: check.taskId, deletedAt: null, assigneeId: userId, column: { terminal: false }, AND: [visibleClient] },
+    });
+    return task?.dueAt?.toISOString() === check.at;
+  }
+  const client = await db.client.findFirst({
+    where: { id: check.clientId, deletedAt: null, doNotContact: false, ownerId: userId, stage: { notIn: ["WON", "LOST"] } },
+  });
+  return client?.nextActionAt?.toISOString() === check.at;
+}
+
 export async function deliverEmails(db: WorkDb, transport: EmailTransport | null, appUrl: string, now = new Date()) {
   const jobs = await db.job.findMany({
     where: { type: "email", state: "PENDING", dueAt: { lte: now } },
@@ -147,16 +176,13 @@ export async function deliverEmails(db: WorkDb, transport: EmailTransport | null
       data: { dueAt: new Date(now.getTime() + 10 * 60_000) },
     });
     if (claim.count !== 1) continue;
-    const payload = job.payload as { userId: string; kind: string; href: string; check: { eventId: string; startsAt: string } | null };
+    const payload = job.payload as { userId: string; kind: string; href: string; check: DeliveryCheck | null };
     const user = await db.user.findFirst({ where: { id: payload.userId, state: "ACTIVE" }, include: { notificationPref: true } });
     let skip: string | null = null;
     if (!transport) skip = "Email delivery is not configured.";
     else if (!user || !user.notificationPref?.email) skip = "Recipient is inactive or has email turned off.";
-    else if (payload.check) {
-      const event = await db.event.findFirst({
-        where: { id: payload.check.eventId, deletedAt: null, AND: [visibleClient] },
-      });
-      if (!event || event.startsAt.toISOString() !== payload.check.startsAt) skip = "Event was cancelled or rescheduled.";
+    else if (payload.check && !(await isStillDue(db, payload.check, user.id))) {
+      skip = "The record was cancelled, completed or changed after this reminder was queued.";
     }
     if (skip) {
       await db.job.update({ where: { id: job.id }, data: { state: "SKIPPED", lastError: skip } });

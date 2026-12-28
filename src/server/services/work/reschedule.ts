@@ -34,7 +34,11 @@ export async function reschedule(
     const model = kind === "project" ? db.project : db.milestone;
     const field = kind === "project" ? "deadline" : "dueAt";
     const result = await model.updateMany({
-      where: { id, version: expectedVersion },
+      // Records in Trash, or belonging to a client in Trash, cannot be moved.
+      where:
+        kind === "project"
+          ? { id, version: expectedVersion, deletedAt: null, client: { deletedAt: null } }
+          : { id, version: expectedVersion, project: { deletedAt: null, client: { deletedAt: null } } },
       data: { [field]: startsAt, version: { increment: 1 } },
     });
     if (result.count !== 1) throw stale();

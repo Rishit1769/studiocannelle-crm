@@ -100,7 +100,7 @@ export async function updateEvent(db: WorkDb, actor: Actor, id: string, input: P
   const { expectedVersion, attendeeIds, confirmConflicts, ...data } = input;
   delete data.callLogId;
   await db.$transaction(async (tx: WorkDb) => {
-    const current = await tx.event.findFirst({ where: { id, deletedAt: null }, include: { attendees: true } });
+    const current = await tx.event.findFirst({ where: { id, deletedAt: null, AND: [visibleClient] }, include: { attendees: true } });
     if (!current) throw notFound("Event");
     if (current.version !== expectedVersion) throw stale();
     const startsAt = data.startsAt ?? current.startsAt;

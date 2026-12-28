@@ -352,7 +352,7 @@ export function ClientDetailClient({
       <div
         role="tablist"
         aria-label="Client sections"
-        className="flex gap-1 overflow-x-auto border-b border-border"
+        className="flex flex-wrap gap-1 border-b border-border"
       >
         {TABS.map((entry, index) => {
           const selected = tab === entry.key;

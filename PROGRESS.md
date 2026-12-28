@@ -7,7 +7,9 @@
 
 ## Decision log
 
-- 2026-12-28 — Owner approved the Dream Build specification v1.2 (removal of per-gate owner-approval protocol; Phase 0/1 criteria-driven progression). Phase 1 staging acceptance and closure blocker remains unresolved pending authorized staging infrastructure or an owner amendment.
+- 2026-12-28 — Owner approved Dream Build v1.3: all production deployment, staging infrastructure and inter-phase approval gates removed from the specification; phases proceed continuously on recorded acceptance evidence. Resolved active blocker (deployed staging acceptance gate) and any remaining inter-phase blockers.
+
+- 2026-12-28 — Owner approved the Dream Build specification v1.2 (removal of per-gate owner-approval protocol; Phase 0/1 criteria-driven progression). Phase 1 staging acceptance and closure blocker (superseded 2026-12-28 by v1.3 approval).
 
 - 2026-12-27 — Owner approved the Phase 0 proposal (architecture, stack/runtime, Prisma schema and migration order, MySQL hosting/TLS topology, Auth.js approach, backup/retention objectives, branding/reporting policy) and authorized Phase 1 execution. Resolved active blocker: PHASE-0 OWNER APPROVAL REQUIRED — architecture, Prisma schema, MySQL hosting/connectivity, auth, providers, costs and Phase 1 scope await explicit approval.
 - 2026-12-27 — Owner review of local compatibility evidence (`docs/phases/phase-0-compatibility-evidence.md`): owner explicitly authorized starting Phase 1 now. Amendment: the stack is validated locally under workerd with isolated MySQL (Prisma 7.10.1 + adapter-mariadb text protocol + Hyperdrive local + Auth.js sessions + migrations); the deployed Cloudflare staging smoke with remote MySQL/TLS is deferred to staging/CI work during Phase 1 and must still pass before any production release or real-user use. Phase 0 approval blocker and live-compatibility blocker are resolved for Phase 1 implementation.
@@ -24,7 +26,8 @@
 
 - 2026-12-27 — Local Phase 1 acceptance completed. Saved-view CAS and actual CSV browser workflow 30e63c2; encrypted backup/restore ac59e26; authenticated Durable Object realtime and R2 local Worker lifecycle 11d2e08; four exact registry identities and keyboard-only browser tests 7bcd5f4. Independent full implementation suite passed 117 unit, 85 MySQL integration, 20 Chromium plus 1 additional targeted integration and 1 Chromium acceptance check, for evidence of 86 integration and 21 E2E. Schema/lint (0 errors, 7 warnings), typecheck, Next and OpenNext builds passed. Independent local workerd smoke passed real HTTP/DO/R2 and local encrypted restore passed all 22 counts/33 FKs/5 migrations. Report: docs/phases/phase-1-acceptance.md. Approved specification hash unchanged. No deployment or production data used.
 
-BLOCKED: Phase 1 deployed staging acceptance requires an authorized Cloudflare staging Worker with isolated remote MySQL/TLS via Hyperdrive, private R2/DO bindings, separate runtime/migration/backup credentials and isolated restore evidence. Phase 2 remains gated by Phase 1 acceptance under approved v1.2; the previous express owner-closure requirement is superseded.
-
-
 - 2026-12-28 — FORCE launch re-read approved v1.2 through its last line and verified SHA-256 `9a97edf2a68d2031a6e32755a28eb8c9019ebcd493793bb63a1cfd1a2e235440`. Reviewed Git history at `2fa7cb73f143f9ba24cf46ed058935756c956917`, Phase 1 acceptance report, staging runbook and CI/test setup. Independently reran Prisma schema validation and all 117 unit tests (19 files), passing. Existing local evidence remains relevant, but no authorized deployed staging infrastructure or remote credentials were provided in this launch. Saved a validated FORCE draft plan with the Phase 0–4 requirement inventory and staging blocker. Verification handoff is pending staging acceptance and remaining phases.
+
+- 2026-12-28 — Owner asked for all of `dream_build.md` to be implemented without approval stops. Phases 2–4 built on branch `phase-2-4` and checked locally; evidence, unverified items and limitations in `docs/phases/phase-2-4-report.md`. Nothing pushed or deployed.
+
+- 2026-12-28 — Audited `dream_build.md` v1.3 against the code, fixed the gaps found and reran all local checks on MySQL 8.4 and the Worker runtime. Details: `docs/phases/phase-2-4-report.md`. Nothing pushed or deployed.

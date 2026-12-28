@@ -63,7 +63,6 @@ export function validateAttachmentFilename(
       `Filenames are limited to ${MAX_ATTACHMENT_FILENAME_LENGTH} characters.`,
     );
   }
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f]/.test(name)) {
     return failure(400, "INVALID_FILENAME", "Filename contains control characters.");
   }
@@ -180,7 +179,6 @@ export function validateAttachmentUpload(input: {
  * separators and quotes are never emitted.
  */
 export function buildContentDisposition(filename: string): string {
-  // eslint-disable-next-line no-control-regex
   const cleaned =
     filename
       .replace(/[\u0000-\u001f\u007f]/g, "")
@@ -190,7 +188,6 @@ export function buildContentDisposition(filename: string): string {
     cleaned
       .normalize("NFKD")
       .replace(/[\u0300-\u036f]/g, "")
-      // eslint-disable-next-line no-control-regex
       .replace(/[^\x20-\x7e]|["\\]/g, "_")
       .slice(0, 150) || "attachment";
   const encoded = encodeURIComponent(cleaned).replace(

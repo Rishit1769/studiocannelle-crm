@@ -7,7 +7,12 @@ import { getTestDatabaseUrl } from "./tests/integration/helpers/test-db";
 const testDatabaseUrl = getTestDatabaseUrl();
 // Generated per run, test-only; never logged or committed.
 const testAuthSecret = randomBytes(32).toString("hex");
-const baseURL = "http://127.0.0.1:3100";
+// E2E_BASE_URL points the suite at a server that is already running (for example
+// the built Worker under `wrangler dev`). E2E_RUNTIME_DATABASE_URL runs the app
+// with a narrower database login than the one used for fixtures and migrations.
+const externalURL = process.env.E2E_BASE_URL;
+const baseURL = externalURL ?? "http://127.0.0.1:3100";
+const runtimeDatabaseUrl = process.env.E2E_RUNTIME_DATABASE_URL ?? testDatabaseUrl;
 
 const inheritedEnv = Object.fromEntries(
   Object.entries(process.env).filter(
@@ -33,14 +38,14 @@ export default defineConfig({
       use: { ...devices["Desktop Chrome"] },
     },
   ],
-  webServer: {
+  webServer: externalURL ? undefined : {
     command: "pnpm build && pnpm exec next start -H 127.0.0.1 -p 3100",
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,
     timeout: 180_000,
     env: {
       ...inheritedEnv,
-      DATABASE_URL: testDatabaseUrl,
+      DATABASE_URL: runtimeDatabaseUrl,
       AUTH_SECRET: testAuthSecret,
       APP_BASE_URL: baseURL,
       NODE_ENV: "production",

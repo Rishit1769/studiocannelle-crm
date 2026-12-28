@@ -390,6 +390,8 @@ export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: 
         saveTimerRef.current = null;
       }
     };
+    // startDraftSaveLoop reads only refs, so a new identity each render must not restart the timer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [clientId, form, hydrated, published, submitting, timeZone]);
 
   const changeClient = (nextClientId: string) => {

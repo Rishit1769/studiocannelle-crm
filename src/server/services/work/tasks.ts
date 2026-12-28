@@ -101,7 +101,7 @@ export async function createTask(db: WorkDb, actor: Actor, input: TaskInput & { 
 export async function updateTask(db: WorkDb, actor: Actor, id: string, input: TaskInput & { expectedVersion: number }) {
   const { expectedVersion, ...data } = input;
   return db.$transaction(async (tx: WorkDb) => {
-    const current = await tx.task.findFirst({ where: { id, deletedAt: null } });
+    const current = await tx.task.findFirst({ where: { id, deletedAt: null, AND: [visibleClient] } });
     if (!current) throw notFound("Task");
     await assertLinks(tx, data);
     const result = await tx.task.updateMany({
@@ -118,7 +118,7 @@ export async function updateTask(db: WorkDb, actor: Actor, id: string, input: Ta
 
 export async function moveTask(db: WorkDb, actor: Actor, id: string, input: { expectedVersion: number; columnId: string; index: number }) {
   return db.$transaction(async (tx: WorkDb) => {
-    const current = await tx.task.findFirst({ where: { id, deletedAt: null } });
+    const current = await tx.task.findFirst({ where: { id, deletedAt: null, AND: [visibleClient] } });
     if (!current) throw notFound("Task");
     // Lock in a stable order so opposite moves cannot deadlock.
     for (const columnId of [...new Set([current.columnId, input.columnId])].sort()) await lockColumn(tx, columnId);

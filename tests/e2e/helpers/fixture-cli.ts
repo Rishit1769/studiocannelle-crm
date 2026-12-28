@@ -26,6 +26,9 @@ async function main(): Promise<unknown> {
   try {
     switch (command) {
       case "create-user": {
+        // Under the Worker every browser shares one real client IP, so the
+        // suite would otherwise exhaust the per-IP sign-in limit. `_test` only.
+        if (process.env.E2E_BASE_URL) await prisma.authRateLimit.deleteMany();
         const state = requireString(payload, "state");
         const password = typeof payload.password === "string" ? payload.password : undefined;
         const user = await prisma.user.create({

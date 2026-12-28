@@ -62,6 +62,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
   // detail view loads successfully. Lists and previews never call this. An
   // explicit mark-unread suppresses auto-marking for this mount; a new mount
   // (revisiting the detail page) marks read again.
+  const refreshNote = notePoll.refresh;
   useEffect(() => {
     if (!note || note.isRead || noteTrashed) return;
     if (autoMarkAttemptedRef.current || explicitUnreadRef.current) return;
@@ -72,7 +73,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
       autoMarkAttemptedRef.current = true;
       void apiMutation(`/api/calls/${encodeURIComponent(noteId)}/read`, "POST", {})
         .then(() => {
-          if (!cancelled) notePoll.refresh();
+          if (!cancelled) refreshNote();
         })
         .catch((error) => {
           if (!cancelled) setActionError(describeApiError(error));
@@ -89,7 +90,7 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
     return () => {
       cancelled = true;
     };
-  }, [note, noteId, notePoll.refresh, noteTrashed]);
+  }, [note, noteId, refreshNote, noteTrashed]);
 
   const toggleMention = (memberId: string, name: string) => {
     setSelectedMentions((current) => {

@@ -9,14 +9,12 @@ import { PermissionError } from "@/server/permissions";
 import {
   ATTACHMENT_UPLOAD_RATE_LIMIT_SCOPE,
   AttachmentServiceError,
-  downloadAttachment,
   listClientAttachments,
   uploadAttachment,
 } from "@/server/services/attachments";
 import type { AttachmentStorage } from "@/server/storage/r2";
 import {
   TrashServiceError,
-  listTrash,
   permanentlyDeleteRecord,
   restoreRecord,
   softDeleteRecord,

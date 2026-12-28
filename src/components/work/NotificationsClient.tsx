@@ -15,9 +15,14 @@ export function NotificationBell() {
   const inbox = useLive<Inbox>(`${API}/notifications`, 30_000);
   const unread = inbox.data?.unread ?? 0;
   return (
-    <Link href="/notifications" className={buttonClass} aria-label={`Notifications, ${unread} unread`}>
+    <Link href="/notifications" className={buttonClass}>
       Inbox
-      {unread ? <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">{unread > 99 ? "99+" : unread}</span> : null}
+      {unread ? (
+        <span className="rounded-full bg-primary px-1.5 text-xs text-primary-foreground">
+          {unread > 99 ? "99+" : unread}
+          <span className="sr-only"> unread</span>
+        </span>
+      ) : null}
     </Link>
   );
 }

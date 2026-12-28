@@ -8,8 +8,14 @@ export type NotifyInput = {
   /** Stable per-event key; the recipient id is appended. */
   key: string;
   /** Extra data the email job uses to re-check record state before sending. */
-  check?: { eventId: string; startsAt: string } | null;
+  check?: DeliveryCheck | null;
 };
+
+/** The record and time a reminder was queued for. */
+export type DeliveryCheck =
+  | { eventId: string; startsAt: string }
+  | { taskId: string; at: string }
+  | { clientId: string; at: string };
 
 /**
  * Idempotent fan-out to the in-app inbox and, when the recipient opted in, to

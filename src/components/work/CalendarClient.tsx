@@ -133,7 +133,9 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
             timeZone={zone}
             initialView={typeof window !== "undefined" && window.innerWidth < 640 ? "listWeek" : "dayGridMonth"}
             headerToolbar={{ left: "prev,next today", center: "title", right: "dayGridMonth,timeGridWeek,timeGridDay,listWeek" }}
-            buttonText={{ listWeek: "agenda" }}
+            // Text arrows: the icon font has no accessible name.
+            buttonIcons={false}
+            buttonText={{ prev: "‹", next: "›", listWeek: "agenda" }}
             firstDay={1}
             height="auto"
             editable

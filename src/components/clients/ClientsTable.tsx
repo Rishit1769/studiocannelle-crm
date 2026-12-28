@@ -1,5 +1,6 @@
 "use client";
 
+import { telHref } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Fragment, useMemo } from "react";
 import Link from "next/link";
@@ -528,12 +529,22 @@ export function ClientsTable({
                     Calls blocked — DNC
                   </span>
                 ) : (
+                  <>
+                  {telHref(client.primaryContact?.phone) ? (
+                    <a
+                      href={telHref(client.primaryContact?.phone)!}
+                      className="inline-flex min-h-9 items-center rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      Call
+                    </a>
+                  ) : null}
                   <Link
                     href={`/calls/new?clientId=${encodeURIComponent(client.id)}`}
                     className="inline-flex min-h-9 items-center rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     Log call
                   </Link>
+                  </>
                 )}
                 <Button variant="outline" size="none"
                   type="button"

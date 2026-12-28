@@ -39,7 +39,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: Install dependencies (locked)
@@ -62,6 +62,9 @@ jobs:
 
       - name: Production build
         run: pnpm build
+
+      - name: Cloudflare Worker build
+        run: pnpm cf:build
 
       - name: Install Playwright browser
         run: pnpm exec playwright install --with-deps chromium

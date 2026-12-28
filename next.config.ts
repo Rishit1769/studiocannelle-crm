@@ -3,6 +3,8 @@ import type { NextConfig } from "next";
 const baseSecurityHeaders = [
   { key: "X-Content-Type-Options", value: "nosniff" },
   { key: "X-Frame-Options", value: "DENY" },
+  // Ignored by browsers over plain HTTP, so local development is unaffected.
+  { key: "Strict-Transport-Security", value: "max-age=31536000" },
   // Minimal clickjacking CSP only; no broad script/style CSP that would break
   // Next.js runtime features.
   { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },

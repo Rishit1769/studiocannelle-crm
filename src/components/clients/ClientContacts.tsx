@@ -1,5 +1,6 @@
 "use client";
 
+import { telHref } from "@/lib/utils";
 import { retentionDays } from "@/lib/workspace-general";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -429,7 +430,15 @@ export function ClientContacts({
                         <p className="text-xs text-muted-foreground">{contact.title}</p>
                       ) : null}
                       {contact.phone ? (
-                        <p className="text-xs text-foreground">{contact.phone}</p>
+                        <p className="text-xs text-foreground">
+                          {!client.doNotContact && telHref(contact.phone) ? (
+                            <a className="inline-block py-1 underline" href={telHref(contact.phone)!}>
+                              {contact.phone}
+                            </a>
+                          ) : (
+                            contact.phone
+                          )}
+                        </p>
                       ) : null}
                       {contact.email ? (
                         <p className="text-xs break-all text-muted-foreground">{contact.email}</p>

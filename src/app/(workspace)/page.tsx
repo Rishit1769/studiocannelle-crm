@@ -16,6 +16,7 @@ export const dynamic = "force-dynamic";
 
 const ACTIVITY_LABELS: Record<string, string> = {
   "client.created": "created a client",
+  "enquiry.received": "received a website enquiry",
   "client.updated": "updated a client",
   "client.stage_changed": "moved a client stage",
   "client.primary_contact_changed": "changed a primary contact",
@@ -336,12 +337,12 @@ export default async function WorkspaceHomePage({
                   <li key={item.id} className="flex items-start justify-between gap-3 py-2.5 first:pt-0 last:pb-0">
                     <span className="min-w-0 text-sm">
                       <span className="font-medium text-foreground">
-                        {item.actorName ?? "A team member"}
+                        {item.actorName ?? "System"}
                       </span>{" "}
                       {item.href ? (
                         <Link
                           href={item.href}
-                          className="text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          className="text-muted-foreground underline hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
                           {activityLabel(item)}
                         </Link>

@@ -99,7 +99,7 @@ function createFixtures(f: Fixture) {
 }
 
 async function useClientIp(context: BrowserContext, ip: string): Promise<void> {
-  await context.setExtraHTTPHeaders({ "x-forwarded-for": ip });
+  await context.setExtraHTTPHeaders({ "x-forwarded-for": ip, "cf-connecting-ip": ip });
 }
 
 test("token pages send no-store and no-referrer headers", async ({ request }) => {
@@ -285,6 +285,7 @@ test("oversized sign-in passwords are denied generically without creating a sess
           "Content-Type": "application/json",
           Origin: baseURL!,
           "x-forwarded-for": ip,
+          "cf-connecting-ip": ip,
         },
         data: { email, password: oversized },
       });

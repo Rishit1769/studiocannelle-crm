@@ -108,3 +108,9 @@ pnpm cf:preview
 - CI runs against an ephemeral MySQL 8.4 service database only.
 - No destructive commands, real credentials, deployments or external services
   are part of these workflows.
+
+## Database logins
+
+The running app needs only `SELECT, INSERT, UPDATE, DELETE`; create that login
+with `scripts/db/runtime-grants.sql` and use a separate account for migrations.
+Remote MySQL must use TLS.
