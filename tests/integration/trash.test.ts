@@ -27,6 +27,7 @@ import { GET as listTrashRoute } from "@/app/api/trash/route";
 import { POST as softDeleteRoute } from "@/app/api/trash/soft-delete/route";
 import { POST as restoreRoute } from "@/app/api/trash/restore/route";
 import { POST as permanentDeleteRoute } from "@/app/api/trash/permanent-delete/route";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 vi.mock("@/server/db", () => ({
   getPrismaClient: async () =>
@@ -225,6 +226,7 @@ async function cleanupAll() {
       data: { primaryContactId: null },
     });
     await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+    await deleteDeliveryRows(prisma, clientIds);
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
   }
   if (userIds.length > 0) {

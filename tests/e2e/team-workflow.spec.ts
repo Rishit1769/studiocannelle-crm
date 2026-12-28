@@ -4,9 +4,16 @@ import { fixture } from "./helpers/db";
 
 const password = "E2E-Work-Password-42!";
 
+const userIds: string[] = [];
+const clientIds: string[] = [];
+test.afterAll(() => {
+  if (userIds.length) fixture("cleanup", { userIds, clientIds });
+});
+
 async function signedIn(page: Page, label: string) {
   const email = `e2e-work-${label}-${randomUUID().slice(0, 8)}@example.test`;
-  fixture("create-user", { email, name: `Synthetic ${label}`, state: "ACTIVE", password });
+  const created = fixture<{ id?: string; userId?: string }>("create-user", { email, name: `Synthetic ${label}`, state: "ACTIVE", password });
+  userIds.push((created.userId ?? created.id)!);
   await page.goto("/sign-in");
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(password);
@@ -92,6 +99,67 @@ test("calendar, pipeline, home, inbox and preferences work", async ({ page }) =>
 
   await page.setViewportSize({ width: 390, height: 844 });
   for (const path of ["/", "/tasks", "/pipeline", "/calendar"]) {
+    await page.goto(path);
+    await expect(page.locator("h1")).toBeVisible();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+    expect(overflow, `${path} scrolls sideways`).toBeLessThanOrEqual(1);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("projects, client tabs, templates and integration settings work", async ({ page }) => {
+  const errors = watchErrors(page);
+  await signedIn(page, "delivery");
+  const brand = `Delivery ${randomUUID().slice(0, 6)}`;
+  const created = await page.request.post("/api/clients", {
+    headers: { origin: new URL(page.url()).origin },
+    data: {
+      brandName: brand,
+      ownerId: userIds.at(-1),
+      nextAction: "Call",
+      nextActionAt: new Date(Date.now() + 86_400_000).toISOString(),
+      contacts: [{ name: "Asha", phone: "9876543210" }],
+    },
+  });
+  expect(created.status(), await created.text()).toBeLessThan(300);
+  const { client } = (await created.json()) as { client: { id: string } };
+  clientIds.push(client.id);
+
+  await page.goto(`/projects?new=1&clientId=${client.id}`);
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("Project name").fill(`${brand} website`);
+  await dialog.getByRole("button", { name: "Create project" }).click();
+  await expect(page.getByRole("heading", { name: `${brand} website` })).toBeVisible();
+
+  await page.getByLabel("New checklist item").fill("Collect brief");
+  await page.getByRole("region", { name: "Checklist" }).getByRole("button", { name: "Add" }).click();
+  // The box ticks once the server has saved it.
+  await page.getByRole("checkbox", { name: "Collect brief" }).click();
+  await expect(page.getByRole("checkbox", { name: "Collect brief" })).toBeChecked();
+  await page.getByLabel("New milestone title").fill("Wireframes");
+  await page.getByRole("button", { name: "Add milestone" }).click();
+  await page.getByLabel("State of Wireframes").selectOption("DONE");
+  await expect(page.getByText("2 of 2 checklist items, milestones and tasks done")).toBeVisible();
+
+  await page.goto(`/clients/${client.id}`);
+  await page.getByRole("tab", { name: "Projects" }).click();
+  await expect(page.getByRole("link", { name: `${brand} website` })).toBeVisible();
+  await page.getByRole("tab", { name: "Connect" }).click();
+  await expect(page.getByRole("link", { name: "WhatsApp" })).toHaveAttribute("href", "https://wa.me/919876543210");
+  await page.getByLabel("Link label").fill("Drive folder");
+  await page.getByLabel("Link address").fill("https://example.test/folder");
+  await page.getByRole("button", { name: "Add link" }).click();
+  await expect(page.getByRole("link", { name: "Drive folder" })).toBeVisible();
+
+  await page.goto("/settings");
+  await page.getByRole("link", { name: "Integrations" }).click();
+  await expect(page.getByRole("heading", { name: "Gmail logging" })).toBeVisible();
+  for (const path of ["/settings/email-templates", "/reports", "/proposals", "/settings/templates"]) {
+    await page.goto(path);
+    await expect(page.locator("h1")).toBeVisible();
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const path of ["/projects", `/clients/${client.id}`, "/reports", "/proposals"]) {
     await page.goto(path);
     await expect(page.locator("h1")).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);

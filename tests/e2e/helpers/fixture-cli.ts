@@ -3,6 +3,7 @@ import { createNodePrismaClient } from "../../../src/server/db/node-client";
 import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
 import { generateOpaqueToken, hashAuthToken } from "../../../src/server/auth/tokens";
 import { hashPassword } from "../../../src/server/auth/password";
+import { deleteDeliveryRows } from "../../integration/helpers/delivery-cleanup";
 
 /**
  * Small controlled fixture runner for isolated browser tests. Runs under tsx so
@@ -187,6 +188,10 @@ async function main(): Promise<unknown> {
         }
 
         // FK-safe explicit cleanup order (children before parents).
+        if (userIds.length) {
+          await prisma.task.deleteMany({ where: { createdById: { in: userIds } } });
+          await prisma.event.deleteMany({ where: { createdById: { in: userIds } } });
+        }
         if (commentIds.length || userIds.length) {
           await prisma.mention.deleteMany({
             where: {
@@ -241,6 +246,7 @@ async function main(): Promise<unknown> {
             data: { primaryContactId: null },
           });
           await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+          await deleteDeliveryRows(prisma, clientIds);
           await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
         }
 

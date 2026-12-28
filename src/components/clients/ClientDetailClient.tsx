@@ -6,7 +6,8 @@ import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
 import { CallNotesPanel } from "@/components/calls/CallNotesPanel";
 import { ClientFilesPanel } from "@/components/files";
 import { ProposalsClient } from "@/components/work/ProposalsClient";
-import { ClientMeetingsTab, ClientTasksTab } from "@/components/work/ClientWorkTabs";
+import { ConnectTab } from "@/components/work/ConnectTab";
+import { ClientProjectsTab, ClientMeetingsTab, ClientTasksTab } from "@/components/work/ClientWorkTabs";
 import {
   clientGet,
   clientSend,
@@ -29,7 +30,7 @@ import { ClientContacts } from "./ClientContacts";
 import { ClientDncSection } from "./ClientDncSection";
 import { ClientActivityTab } from "./ClientActivityTab";
 
-type TabKey = "overview" | "call-notes" | "tasks" | "meetings" | "proposals" | "files" | "activity";
+type TabKey = "overview" | "call-notes" | "tasks" | "meetings" | "proposals" | "projects" | "connect" | "files" | "activity";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "Overview" },
@@ -37,6 +38,8 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "tasks", label: "Tasks" },
   { key: "meetings", label: "Meetings" },
   { key: "proposals", label: "Proposals" },
+  { key: "projects", label: "Projects" },
+  { key: "connect", label: "Connect" },
   { key: "files", label: "Files" },
   { key: "activity", label: "Activity" },
 ];
@@ -571,6 +574,8 @@ export function ClientDetailClient({
         ) : null}
         {tab === "tasks" ? <ClientTasksTab clientId={client.id} /> : null}
         {tab === "meetings" ? <ClientMeetingsTab clientId={client.id} /> : null}
+        {tab === "projects" ? <ClientProjectsTab clientId={client.id} /> : null}
+        {tab === "connect" ? <ConnectTab clientId={client.id} key={String(client.doNotContact)} /> : null}
         {tab === "proposals" ? <ProposalsClient clientId={client.id} /> : null}
         {tab === "files" ? <ClientFilesPanel clientId={client.id} /> : null}
         {tab === "activity" ? <ClientActivityTab client={client} timeZone={timeZone} /> : null}

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { apiMutation, describeApiError } from "./api";
+import { CallSummary } from "./CallSummary";
 import { OutcomeBadge, ReadStatus, TeamInputBadge } from "./CallNoteCard";
 import {
   DEFAULT_CALL_TIMEZONE,
@@ -375,6 +376,8 @@ export function CallNoteDetailClient({ noteId }: { noteId: string }) {
               </div>
             </dl>
           </article>
+
+          <CallSummary noteId={noteId} />
 
           <section aria-label="Comments" className="space-y-4 rounded-lg border p-4 sm:p-6">
             <div className="flex flex-wrap items-center justify-between gap-2">

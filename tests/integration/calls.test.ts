@@ -19,6 +19,7 @@ import {
 } from "@/server/services/calls";
 import { publishCallNoteSchema } from "@/lib/validation/calls";
 import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 let databaseUrl: string;
 let prisma: NodePrismaClient;
@@ -152,6 +153,7 @@ async function cleanup() {
       where: { id: { in: clients } },
       data: { primaryContactId: null },
     });
+    await deleteDeliveryRows(prisma, clients);
     await prisma.client.deleteMany({ where: { id: { in: clients } } });
   }
   if (users.length > 0) {

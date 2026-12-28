@@ -11,14 +11,11 @@ describe("workspace navigation", () => {
       { href: "/tasks", label: "Tasks" },
       { href: "/calls", label: "Call notes" },
       { href: "/proposals", label: "Proposals" },
+      { href: "/projects", label: "Projects" },
       { href: "/reports", label: "Reports" },
       { href: "/trash", label: "Trash" },
     ]);
     expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);
-    const hrefs = [...WORKSPACE_NAV, ...UTILITY_NAV].map((item) => item.href);
-    for (const unbuilt of ["/projects"]) {
-      expect(hrefs).not.toContain(unbuilt);
-    }
   });
 
   it("marks active routes without matching sibling prefixes", () => {

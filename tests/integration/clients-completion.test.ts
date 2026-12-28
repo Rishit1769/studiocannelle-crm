@@ -27,6 +27,7 @@ import {
 import { POST as importPreviewRoute } from "@/app/api/clients/import/preview/route";
 import { POST as importCommitRoute } from "@/app/api/clients/import/commit/route";
 import { GET as exportRoute } from "@/app/api/clients/export/route";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 vi.mock("@/server/db", () => ({
   getPrismaClient: async () =>
@@ -120,6 +121,7 @@ async function cleanupAll() {
     await prisma.stageHistory.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.clientService.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+    await deleteDeliveryRows(prisma, clientIds);
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
   }
   if (userIds.length > 0) {

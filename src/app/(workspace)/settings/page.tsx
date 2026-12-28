@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { redirect } from "next/navigation";
 import { getServerSession } from "@/server/auth/server";
 import { requireActiveAdmin } from "@/server/permissions";
@@ -14,5 +15,15 @@ export default async function SettingsPage() {
   const prisma = await getPrismaClient();
   const initial = await getSettingsView(prisma, { userId: admin.userId });
 
-  return <SettingsClient initial={initial} />;
+  return (
+    <div className="space-y-6">
+      <SettingsClient initial={initial} />
+      <nav aria-label="More settings" className="flex flex-wrap gap-4 text-sm">
+        <Link className="underline" href="/settings/notifications">Notifications and reminders</Link>
+        <Link className="underline" href="/settings/templates">Service templates</Link>
+        <Link className="underline" href="/settings/email-templates">Email templates</Link>
+        <Link className="underline" href="/settings/integrations">Integrations</Link>
+      </nav>
+    </div>
+  );
 }

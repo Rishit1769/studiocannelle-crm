@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState } from "react";
+import { ProjectList, type ProjectSummary } from "./ProjectsClient";
 import { API, Empty, Loading, buttonClass, formatWhen, humanize, useLive } from "./ui";
 
 type Feed = { columns: { id: string; name: string }[]; tasks: { id: string; title: string; columnId: string; dueAt: string | null }[]; timeZone: string };
@@ -53,6 +54,18 @@ export function ClientMeetingsTab({ clientId }: { clientId: string }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+export function ClientProjectsTab({ clientId }: { clientId: string }) {
+  const feed = useLive<{ items: ProjectSummary[] }>(`${API}/projects?clientId=${encodeURIComponent(clientId)}`);
+  if (!feed.data) return <Loading error={feed.error} />;
+  return (
+    <div className="space-y-3">
+      <Link className={buttonClass} href={`/projects?new=1&clientId=${clientId}`}>New project</Link>
+      {feed.data.items.length === 0 ? <Empty>No projects for this client yet.</Empty> : null}
+      <ProjectList items={feed.data.items} />
     </div>
   );
 }

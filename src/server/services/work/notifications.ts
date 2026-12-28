@@ -2,7 +2,7 @@ import { actorTimeZone, type Actor, type WorkDb } from "./common";
 
 export type NotifyInput = {
   recipientIds: string[];
-  type: "mention" | "assignment" | "team-input" | "won" | "reminder" | "digest";
+  type: "mention" | "assignment" | "team-input" | "won" | "reminder" | "enquiry" | "digest";
   title: string;
   href: string;
   /** Stable per-event key; the recipient id is appended. */

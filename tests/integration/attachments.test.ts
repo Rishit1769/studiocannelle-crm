@@ -40,6 +40,7 @@ import { POST as permanentDeleteRoute } from "@/app/api/trash/permanent-delete/r
 import { POST as softDeleteRoute } from "@/app/api/trash/soft-delete/route";
 import { POST as restoreRoute } from "@/app/api/trash/restore/route";
 import { GET as listTrashRoute } from "@/app/api/trash/route";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 type TestGlobals = {
   __attachmentTestPrisma?: unknown;
@@ -213,6 +214,7 @@ async function cleanupAll() {
       data: { primaryContactId: null },
     });
     await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+    await deleteDeliveryRows(prisma, clientIds);
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
   }
   if (userIds.length > 0) {

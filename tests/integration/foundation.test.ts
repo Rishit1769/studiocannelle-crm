@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
 import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 let databaseUrl: string;
 let prisma: NodePrismaClient;
@@ -112,6 +113,7 @@ describe("MySQL foundation integration", () => {
         await prisma.contact.deleteMany({ where: { id: contactId } });
       }
       if (clientId) {
+        await deleteDeliveryRows(prisma, [clientId]);
         await prisma.client.deleteMany({ where: { id: clientId } });
       }
       await prisma.user.deleteMany({ where: { id: user.id } });
@@ -156,6 +158,7 @@ describe("MySQL foundation integration", () => {
       await expect(prisma.client.count({ where: { id: client.id } })).resolves.toBe(1);
     } finally {
       if (clientId) {
+        await deleteDeliveryRows(prisma, [clientId]);
         await prisma.client.deleteMany({ where: { id: clientId } });
       }
       await prisma.user.deleteMany({ where: { id: user.id } });

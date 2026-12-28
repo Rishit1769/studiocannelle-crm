@@ -12,6 +12,7 @@ export const WORKSPACE_NAV: NavItem[] = [
   { href: "/tasks", label: "Tasks" },
   { href: "/calls", label: "Call notes" },
   { href: "/proposals", label: "Proposals" },
+  { href: "/projects", label: "Projects" },
   { href: "/reports", label: "Reports" },
   { href: "/trash", label: "Trash" },
 ];

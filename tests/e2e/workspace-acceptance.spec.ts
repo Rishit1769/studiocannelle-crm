@@ -139,6 +139,10 @@ test("keyboard-only accessible skip/navigation, global search and quick-add flow
     await expect(newLeadItem).toBeFocused();
     await page.keyboard.press("ArrowDown");
     await expect(callNoteItem).toBeFocused();
+    for (const name of [/Task/, /Meeting/]) {
+      await page.keyboard.press("ArrowDown");
+      await expect(menu.getByRole("menuitem", { name })).toBeFocused();
+    }
     await page.keyboard.press("ArrowDown");
     await expect(newLeadItem).toBeFocused();
     await page.keyboard.press("Escape");

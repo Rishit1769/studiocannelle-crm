@@ -15,6 +15,7 @@ import {
   PATCH as settingsPatch,
 } from "@/app/api/settings/route";
 import { PATCH as timezonePatch } from "@/app/api/settings/timezone/route";
+import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 vi.mock("@/server/db", () => ({
   getPrismaClient: async () =>
@@ -159,6 +160,7 @@ async function cleanupAll() {
     await prisma.stageHistory.deleteMany({ where: { clientId: { in: clients } } });
     await prisma.clientService.deleteMany({ where: { clientId: { in: clients } } });
     await prisma.contact.deleteMany({ where: { clientId: { in: clients } } });
+    await deleteDeliveryRows(prisma, clients);
     await prisma.client.deleteMany({ where: { id: { in: clients } } });
   }
   const activityEntityIds = [...clients, ...contacts, ...calls, ...users, WORKSPACE_PLAYBOOK_KEY];
