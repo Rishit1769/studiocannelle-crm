@@ -43,6 +43,7 @@ enum AuthTokenPurpose {
 enum ClientStage {
   NEW
   CONTACTED
+  ACTIVE
   INTERESTED
   DISCOVERY_SCHEDULED
   PROPOSAL_SENT
@@ -138,6 +139,7 @@ model User {
   uploadedAttachments    Attachment[]       @relation("AttachmentUploadedBy")
   deletedAttachments     Attachment[]       @relation("AttachmentDeletedBy")
   deletedContacts        Contact[]          @relation("ContactDeletedBy")
+  clientTouches          ClientTouch[]      @relation("ClientTouchTickedBy")
 
   timeEntries TimeEntry[]
 
@@ -276,6 +278,7 @@ model Client {
   attachments    Attachment[]
 
   invoices Invoice[]
+  touches  ClientTouch[]
 
   tasks     Task[]
   events    Event[]
@@ -1051,4 +1054,21 @@ model FollowUpCompletion {
   @@index([clientId, completedAt])
   @@index([completedAt])
   @@index([actorId])
+}
+
+
+model ClientTouch {
+  id          String    @id @default(cuid())
+  clientId    String
+  kind        String    @db.VarChar(24)
+  ticked      Boolean   @default(false)
+  tickedById  String?
+  tickedAt    DateTime? @db.DateTime(3)
+  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+
+  client   Client @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  tickedBy User?  @relation("ClientTouchTickedBy", fields: [tickedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@unique([clientId, kind])
+  @@index([kind, ticked])
 }

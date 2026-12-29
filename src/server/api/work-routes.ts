@@ -6,7 +6,10 @@ import { WorkError, actorTimeZone } from "@/server/services/work/common";
 import * as events from "@/server/services/work/events";
 import * as followups from "@/server/services/work/followups";
 import * as notifications from "@/server/services/work/notifications";
-import { getPipeline, getStaleDays, reorderPipeline, setStaleDays } from "@/server/services/work/pipeline";
+import { getPipeline, getPipelineColumn, getStaleDays, reorderPipeline, setStaleDays, type PipelineSort } from "@/server/services/work/pipeline";
+import { assertPipelineStageAllowed, getAllowedPipelineStages } from "@/server/services/work/pipeline-views";
+import * as touches from "@/server/services/work/touches";
+import { CLIENT_STAGES } from "@/lib/validation/clients";
 import { reschedule } from "@/server/services/work/reschedule";
 import * as notes from "@/server/services/work/notes";
 import * as tasks from "@/server/services/work/tasks";
@@ -89,12 +92,63 @@ export const workRoutes: Routes = {
   "GET events/:": ({ db, params }) => events.getEvent(db, params[0]!),
   "PATCH events/:": ({ db, actor, params, body }) => events.updateEvent(db, actor, params[0]!, v.eventUpdateSchema.parse(body)),
 
-  // Pipeline: moves use the same validation and concurrency path as client edits.
-  "GET pipeline": ({ db, actor, query }) =>
-    getPipeline(db, actor, { ownerId: query.get("mine") === "1" ? actor.userId : param(query, "ownerId"), staleOnly: query.get("stale") === "1" }),
+  // Pipeline: views are enforced from the signed-in account on every request.
+  "GET pipeline": async ({ db, actor, query }) => {
+    const stages = await getAllowedPipelineStages(db, actor);
+    return getPipeline(db, actor, { ownerId: query.get("mine") === "1" ? actor.userId : param(query, "ownerId"), staleOnly: query.get("stale") === "1", stages });
+  },
+  "GET pipeline/stages": async ({ db, actor }) => {
+    const stages = await getAllowedPipelineStages(db, actor);
+    return { stages, staleDays: await getStaleDays(db), timeZone: await actorTimeZone(db, actor.userId) };
+  },
+  "GET pipeline/column/:": async ({ db, actor, params, query }) => {
+    const stage = params[0]!;
+    if (!(CLIENT_STAGES as readonly string[]).includes(stage)) throw new WorkError(400, "INVALID_STAGE", "Unknown pipeline stage.");
+    const allowed = await getAllowedPipelineStages(db, actor);
+    const sortRaw = query.get("sort") ?? "priority";
+    return getPipelineColumn(db, actor, {
+      stage: stage as (typeof CLIENT_STAGES)[number],
+      ownerId: query.get("mine") === "1" ? actor.userId : param(query, "ownerId"),
+      staleOnly: query.get("stale") === "1",
+      q: query.get("q")?.slice(0, 200) ?? "",
+      sort: (["priority", "latest", "oldest", "az"].includes(sortRaw) ? sortRaw : "priority") as PipelineSort,
+      offset: Number(query.get("offset") ?? 0) || 0,
+      limit: Number(query.get("limit") ?? 50) || 50,
+      allowedStages: allowed,
+    });
+  },
   "POST pipeline/:/move": async ({ db, actor, params, body }) => {
     const input = v.stageMoveSchema.parse(body);
+    await assertPipelineStageAllowed(db, actor, input.stage);
     await updateClient(db, actor, params[0]!, input);
+  },
+  "POST clients/:/touch": async ({ db, actor, params, body }) => {
+    const input = z.strictObject({
+      kind: z.enum(touches.CLIENT_TOUCH_KINDS),
+      checked: z.boolean(),
+    }).parse(body);
+    return touches.setClientTouch(db, actor, params[0]!, input);
+  },
+  "GET client-options": async ({ db, query }) => {
+    const q = (query.get("q") ?? "").trim().slice(0, 120);
+    const rows = await db.client.findMany({
+      where: {
+        deletedAt: null,
+        ...(q
+          ? {
+              OR: [
+                { brandName: { contains: q } },
+                { clientCode: { contains: q } },
+                { contacts: { some: { deletedAt: null, OR: [{ name: { contains: q } }, { email: { contains: q } }, { phone: { contains: q } }] } } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: { brandName: "asc" },
+      take: 20,
+      select: { id: true, brandName: true, clientCode: true },
+    });
+    return { items: rows };
   },
   "POST pipeline/:/reorder": async ({ db, actor, params, body }) => {
     const input = z.strictObject({

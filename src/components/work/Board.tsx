@@ -18,7 +18,7 @@ import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalList
 import { CSS } from "@dnd-kit/utilities";
 import { inputClass } from "./ui";
 
-export type BoardColumn<T> = { id: string; title: string; total?: number; header?: ReactNode; items: T[] };
+export type BoardColumn<T> = { id: string; title: string; total?: number; header?: ReactNode; footer?: ReactNode; accentClass?: string; items: T[] };
 
 /**
  * Drag with mouse, touch or keyboard (focus the handle, Space, arrows, Space).
@@ -30,6 +30,7 @@ export function Board<T extends { id: string }>({
   label,
   onMove,
   busy = false,
+  cardClass,
 }: {
   columns: BoardColumn<T>[];
   render: (item: T) => ReactNode;
@@ -37,6 +38,7 @@ export function Board<T extends { id: string }>({
   onMove: (item: T, columnId: string, index: number) => void;
   /** A move is being saved; further moves wait so none is sent with an old version. */
   busy?: boolean;
+  cardClass?: (item: T) => string;
 }) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -62,7 +64,7 @@ export function Board<T extends { id: string }>({
         {columns.map((column) => (
           <Column key={column.id} column={column}>
             {column.items.map((item, index) => (
-              <Card key={item.id} id={item.id} label={label(item)}>
+              <Card key={item.id} id={item.id} label={label(item)} className={cardClass?.(item)}>
                 {render(item)}
                 <NativeSelect
                   aria-label={`Move ${label(item)} to`}
@@ -102,29 +104,33 @@ function Column<T extends { id: string }>({ column, children }: { column: BoardC
     <section
       ref={setNodeRef}
       aria-label={column.title}
-      className={`flex w-full shrink-0 flex-col gap-2 rounded-lg border border-border p-2 md:w-64 ${isOver ? "bg-accent-soft" : "bg-muted/40"}`}
+      className={`flex w-full shrink-0 flex-col gap-2 rounded-lg border border-border p-2 md:w-72 ${column.accentClass ?? ""} ${isOver ? "bg-accent-soft" : "bg-muted/40"}`}
     >
-      <div className="flex items-center justify-between gap-2 px-1">
-        <h2 className="text-sm font-semibold">{column.header ?? column.title}</h2>
-        <span className="text-xs text-muted-foreground">{column.total ?? column.items.length}</span>
+      <div className="flex flex-col gap-2 px-1">
+        {column.header ?? (
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">{column.title}</h2>
+            <span className="text-xs text-muted-foreground">{column.total ?? column.items.length}</span>
+          </div>
+        )}
       </div>
       <SortableContext items={column.items.map((i) => i.id)} strategy={verticalListSortingStrategy}>
         <ul className="min-h-10 space-y-2">{children}</ul>
       </SortableContext>
-      {(column.total ?? 0) > column.items.length ? (
+      {column.footer ?? ((column.total ?? 0) > column.items.length ? (
         <p className="px-1 text-xs text-muted-foreground">Showing the first {column.items.length} by follow-up date.</p>
-      ) : null}
+      ) : null)}
     </section>
   );
 }
 
-function Card({ id, label, children }: { id: string; label: string; children: ReactNode }) {
+function Card({ id, label, children, className = "" }: { id: string; label: string; children: ReactNode; className?: string }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id });
   return (
     <li
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), transition }}
-      className={`rounded-md border border-border bg-card p-2.5 ${isDragging ? "relative z-10 shadow-lg" : ""}`}
+      className={`rounded-md border border-border bg-card p-2.5 ${className} ${isDragging ? "relative z-10 shadow-lg" : ""}`}
     >
       <Button variant="unstyled" size="none"
         ref={setActivatorNodeRef}

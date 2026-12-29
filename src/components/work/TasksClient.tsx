@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useState } from "react";
 import { Board } from "./Board";
+import { ClientPicker } from "./ClientPicker";
 import { API, ChecklistEditor, Field, Files, Loading, Modal, PageHeader, Status, formatWhen, fromLocalInput, humanize, inputClass, send, toLocalInput, useAction, useLive, useOptions, type Options } from "./ui";
 
 type Task = {
@@ -20,6 +21,11 @@ type TaskDetail = Task & {
   files: { id: string; name: string; sizeBytes: number }[];
 };
 type BoardData = { columns: { id: string; name: string; version: number }[]; tasks: Task[]; timeZone: string };
+const PRIORITY_STYLE: Record<string, { badge: string; border: string }> = {
+  HOT: { badge: "bg-red-500/15 text-red-700 dark:text-red-300", border: "border-l-4 border-l-red-500" },
+  WARM: { badge: "bg-amber-500/15 text-amber-800 dark:text-amber-300", border: "border-l-4 border-l-amber-500" },
+  COLD: { badge: "bg-slate-500/15 text-slate-700 dark:text-slate-300", border: "border-l-4 border-l-slate-400" },
+};
 
 export function TasksClient({ initialTaskId, initialNew, initialClientId }: { initialTaskId: string; initialNew: boolean; initialClientId: string }) {
   const [filters, setFilters] = useState({ assigneeId: "", clientId: initialClientId, priority: "", due: "", mine: "" });
@@ -102,6 +108,7 @@ export function TasksClient({ initialTaskId, initialNew, initialClientId }: { in
         busy={action.busy}
         label={(task) => task.title}
         onMove={onMove}
+        cardClass={(task) => PRIORITY_STYLE[task.priority]?.border ?? ""}
         render={(task) => {
           const overdue = task.dueAt && task.columnId !== "done" && new Date(task.dueAt) < new Date();
           return (
@@ -109,8 +116,9 @@ export function TasksClient({ initialTaskId, initialNew, initialClientId }: { in
               <Button variant="unstyled" size="none" type="button" className="text-left text-sm font-medium underline-offset-2 hover:underline" onClick={() => setOpenId(task.id)}>
                 {task.title}
               </Button>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {[task.client?.brandName, task.assignee?.name ?? "Unassigned", humanize(task.priority)].filter(Boolean).join(" · ")}
+              <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                <span className={`rounded-full px-1.5 py-0.5 text-[11px] font-medium ${PRIORITY_STYLE[task.priority]?.badge ?? ""}`}>{humanize(task.priority)}</span>
+                <span>{[task.client?.brandName, task.assignee?.name ?? "Unassigned"].filter(Boolean).join(" · ")}</span>
               </p>
               {task.dueAt ? (
                 <p className={`text-xs ${overdue ? "font-medium text-destructive" : "text-muted-foreground"}`}>
@@ -192,11 +200,11 @@ function TaskForm({ task, options, zone, clientId, onSaved }: { task?: Task; opt
         </NativeSelect>
       </Field>
       <Field label="Due"><Input type="datetime-local" name="dueAt" defaultValue={toLocalInput(task?.dueAt, zone)} className={inputClass} /></Field>
-      <Field label="Client">
-        <NativeSelect name="clientId" defaultValue={task?.clientId ?? clientId ?? ""} className={inputClass}>
-          <option value="">None</option>
-          {options.clients.map((c) => <option key={c.id} value={c.id}>{c.brandName}</option>)}
-        </NativeSelect>
+      <Field label="Client (type to search)">
+        <ClientPicker
+          value={task?.clientId ?? clientId ?? ""}
+          initialLabel={options.clients.find((c) => c.id === (task?.clientId ?? clientId))?.brandName ?? ""}
+        />
       </Field>
       <Field label="Project">
         <NativeSelect name="projectId" defaultValue={task?.projectId ?? ""} className={inputClass}>

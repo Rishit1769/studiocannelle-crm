@@ -1,6 +1,7 @@
 export const CLIENT_STAGES = [
   "NEW",
   "CONTACTED",
+  "ACTIVE",
   "INTERESTED",
   "DISCOVERY_SCHEDULED",
   "PROPOSAL_SENT",

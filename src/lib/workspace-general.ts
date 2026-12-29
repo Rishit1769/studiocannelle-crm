@@ -3,6 +3,7 @@
 export const STAGE_DEFAULTS = {
   NEW: "New",
   CONTACTED: "Contacted",
+  ACTIVE: "Active",
   INTERESTED: "Interested",
   DISCOVERY_SCHEDULED: "Discovery scheduled",
   PROPOSAL_SENT: "Proposal sent",
