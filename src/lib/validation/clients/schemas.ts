@@ -497,6 +497,7 @@ export const importPreviewSchema = z
     mapping: z
       .record(z.string().trim().min(1).max(200), z.string().trim().max(64).nullable())
       .optional(),
+    defaultNextActionAt: z.iso.date().optional(),
   })
   .strict();
 export type ImportPreviewInput = z.infer<typeof importPreviewSchema>;

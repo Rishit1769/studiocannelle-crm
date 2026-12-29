@@ -4,6 +4,7 @@ import {
   applyCsvMapping,
   mapCsvHeaders,
   normalizeImportDate,
+  normalizeLeadSheetValues,
   neutralizeFormula,
   parseCsv,
   serializeCsv,
@@ -134,5 +135,28 @@ describe("lead-sheet regression", () => {
   it("normalizes valid Indian dates without rolling invalid dates forward", () => {
     expect(normalizeImportDate("15/01/2030")).toBe("2030-01-14T18:30:00.000Z");
     expect(normalizeImportDate("31/02/2030")).toBe("31/02/2030");
+  });
+});
+
+describe("lead-sheet value conversion", () => {
+  it("converts the known status, priority, website and multi-contact forms", () => {
+    const result = normalizeLeadSheetValues({
+      stage: "Not contacted",
+      priority: "C - Find contact first",
+      website: "No website (only a link page listed)",
+      contactPhone: "+91 90000 00001; +91 90000 00002",
+      contactEmail: "a@example.test; b@example.test",
+    });
+    expect(result.values).toMatchObject({ stage: "NEW", priority: "COLD", website: "", contactPhone: "+91 90000 00001", contactEmail: "a@example.test" });
+    expect(result.alternatePhones).toEqual(["+91 90000 00002"]);
+    expect(result.alternateEmails).toEqual(["b@example.test"]);
+    expect(result.changes).toHaveLength(5);
+  });
+
+  it("maps each priority grade and leaves unknown values for validation", () => {
+    expect(normalizeLeadSheetValues({ priority: "A - Call first" }).values.priority).toBe("HOT");
+    expect(normalizeLeadSheetValues({ priority: "B - Good" }).values.priority).toBe("WARM");
+    const unknown = { priority: "D - Never", stage: "Maybe", website: "see notes" };
+    expect(normalizeLeadSheetValues(unknown)).toMatchObject({ values: unknown, changes: [] });
   });
 });

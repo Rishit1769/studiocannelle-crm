@@ -63,6 +63,7 @@ export function ImportClient() {
   const [headers, setHeaders] = useState<string[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [mappingDirty, setMappingDirty] = useState(false);
+  const [defaultDate, setDefaultDate] = useState("");
   const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
   const [previewCsv, setPreviewCsv] = useState("");
   const [previewing, setPreviewing] = useState(false);
@@ -138,6 +139,7 @@ export function ImportClient() {
         setMapping(suggested.mapping);
       }
       const body: Record<string, unknown> = { csv };
+      if (defaultDate) body.defaultNextActionAt = defaultDate;
       if (sourceName.trim()) body.sourceName = sourceName.trim();
       if (useExplicitMapping) {
         const explicit: Record<string, string | null> = Object.create(null);
@@ -301,7 +303,7 @@ export function ImportClient() {
               onClick={() => void runPreview(true)}
               className="min-h-9 rounded-md border border-accent px-3 py-1.5 text-sm font-medium text-accent hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
-              Apply mapping &amp; re-preview
+              Apply changes &amp; re-preview
             </Button>
           ) : null}
         </div>
@@ -359,9 +361,28 @@ export function ImportClient() {
               </div>
             ))}
           </div>
+          <div className="space-y-1">
+            <label htmlFor="import-default-date" className="block text-sm font-medium text-foreground">
+              Follow-up date for rows without one (optional)
+            </label>
+            <Input
+              id="import-default-date"
+              type="date"
+              value={defaultDate}
+              disabled={previewing || committing}
+              onChange={(event) => {
+                setDefaultDate(event.target.value);
+                setMappingDirty(true);
+              }}
+              className="max-w-56"
+            />
+            <p className="text-sm text-muted-foreground">
+              Open leads need a follow-up date. Dates already in the file are not changed.
+            </p>
+          </div>
           {mappingDirty ? (
             <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
-              Mapping changed. Apply the mapping to refresh the preview before committing.
+              Import settings changed. Apply them to refresh the preview before committing.
             </p>
           ) : null}
         </section>
@@ -551,6 +572,13 @@ export function ImportClient() {
                             </div>
                           ))}
                         </dl>
+                      ) : null}
+                      {row.notes?.length ? (
+                        <ul className="list-disc space-y-0.5 pl-5 text-xs text-muted-foreground">
+                          {row.notes.map((note) => (
+                            <li key={note}>{note}</li>
+                          ))}
+                        </ul>
                       ) : null}
                       {row.errors.length > 0 ? (
                         <ul className="list-disc space-y-0.5 pl-5 text-xs text-destructive">

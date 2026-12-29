@@ -382,3 +382,53 @@ export function normalizeImportDate(value: string): string {
   }
   return text;
 }
+
+const LEAD_SHEET_PRIORITIES: Record<string, string> = { A: "HOT", B: "WARM", C: "COLD" };
+const NO_WEBSITE = /^(not found|none|n\/?a|-|no website\b.*)$/i;
+
+export type NormalizedLeadValues = {
+  values: Partial<Record<CsvImportField, string>>;
+  /** Fields whose cell text was converted, with a sentence describing the conversion. */
+  changes: Array<{ field: CsvImportField; note: string }>;
+  alternatePhones: string[];
+  alternateEmails: string[];
+};
+
+/**
+ * Converts the studio lead-sheet conventions into CRM values. Only these known
+ * forms are converted; anything else is left for validation to reject.
+ */
+export function normalizeLeadSheetValues(
+  input: Partial<Record<CsvImportField, string>>,
+): NormalizedLeadValues {
+  const values = { ...input };
+  const changes: NormalizedLeadValues["changes"] = [];
+  const set = (field: CsvImportField, next: string, note: string) => {
+    values[field] = next;
+    changes.push({ field, note });
+  };
+
+  const stage = values.stage?.trim() ?? "";
+  if (/^not[\s_-]*contacted$/i.test(stage)) set("stage", "NEW", `Status "${stage}" imports as stage NEW.`);
+
+  const priority = values.priority?.trim() ?? "";
+  const grade = /^([ABC])\s*-\s*\S/i.exec(priority)?.[1]?.toUpperCase();
+  if (grade) {
+    const mapped = LEAD_SHEET_PRIORITIES[grade]!;
+    set("priority", mapped, `Priority "${priority}" imports as ${mapped}.`);
+  }
+
+  const website = values.website?.trim() ?? "";
+  if (NO_WEBSITE.test(website)) set("website", "", `Website "${website}" imports as blank.`);
+
+  const splitContact = (field: "contactPhone" | "contactEmail", label: string): string[] => {
+    const [first, ...rest] = (values[field] ?? "").split(";").map((part) => part.trim()).filter(Boolean);
+    if (!first || rest.length === 0) return [];
+    set(field, first, `Several ${label}s: the first is primary, the rest become alternate contacts.`);
+    return rest;
+  };
+  const alternatePhones = splitContact("contactPhone", "phone number");
+  const alternateEmails = splitContact("contactEmail", "email address");
+
+  return { values, changes, alternatePhones, alternateEmails };
+}

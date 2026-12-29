@@ -645,6 +645,32 @@ describe("CSV import preview and commit", () => {
     expect(await prisma.client.count({ where: { externalLeadId: `${tag}-race` } })).toBe(1);
   });
 
+  it("imports lead-sheet conventions only after a follow-up date is chosen, keeping the original text", async () => {
+    const actor = await makeUser("lead-sheet");
+    const tag = randomUUID().slice(0, 8);
+    const csv = `Lead ID,Business name,Priority,Status,Website,Phone,What to pitch,Next follow-up,Owner\n${tag},Sheet ${tag},A - Call first,Not contacted,Not found,+91 90000 00011; +91 90000 00012,Pitch identity,,${actor.email}`;
+    const cookie = await cookieFor(actor.id);
+    const previewWith = (body: Record<string, unknown>) => importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv, ...body } }));
+
+    const undated = await (await previewWith({})).json();
+    expect(undated.rows[0].errors).toEqual([expect.objectContaining({ code: "NEXT_ACTION_DATE_REQUIRED" })]);
+    expect((await previewWith({ defaultNextActionAt: "2000-01-01" })).status).toBe(400);
+    expect((await previewWith({ defaultNextActionAt: "2030-02-31" })).status).toBe(400);
+
+    const batch = await (await previewWith({ defaultNextActionAt: "2030-01-15" })).json();
+    expect(batch.validRowCount).toBe(1);
+    const commit = await importCommitRoute(jsonRequest("/api/clients/import/commit", { method: "POST", cookie, body: { csv, batchId: batch.batchId, confirm: true } }));
+    const result = await commit.json();
+    expect(result.processedRows).toBe(1);
+    const id = result.importedClientIds[0];
+    createdClientIds.add(id);
+    const { client } = await getClientDetail(prisma, id);
+    expect(client).toMatchObject({ stage: "NEW", priority: "HOT", website: null });
+    expect(new Date(client.nextActionAt!).toISOString()).toBe("2030-01-14T18:30:00.000Z");
+    expect(client.importedDetails).toMatchObject({ Priority: "A - Call first", Status: "Not contacted", Website: "Not found", Phone: "+91 90000 00011; +91 90000 00012" });
+    expect(await prisma.contact.count({ where: { clientId: id } })).toBe(2);
+  });
+
   it("previews without client writes, requires duplicate confirmation, commits transactionally and retries idempotently", async () => {
     const actor = await makeUser("importer");
     const tag = randomUUID().slice(0, 8);

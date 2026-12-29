@@ -3,6 +3,7 @@ import {
   isBlankCsvRecord,
   mapCsvHeaders,
   normalizeImportDate,
+  normalizeLeadSheetValues,
   parseCsv,
   CsvParseError,
   type CsvHeaderMapping,
@@ -10,6 +11,7 @@ import {
 } from "@/lib/csv";
 import {
   DEFAULT_OWNER_EMAIL,
+  DEFAULT_TIMEZONE,
   SERVICE_KEYS,
   createClientSchema,
   normalizeBrandName,
@@ -43,6 +45,7 @@ export type ImportPreviewRow = {
   errors: ImportRowError[];
   duplicateWarnings: DuplicateWarning[];
   valid: boolean;
+  notes?: string[];
   importedDetails?: Record<string, string>;
 };
 
@@ -76,6 +79,7 @@ type ImportBatchStoredMetadata = {
   checksum?: string;
   headers?: string[];
   mapping?: CsvHeaderMapping;
+  defaultNextActionAt?: string;
   rowCount?: number;
   importResult?: {
     state?: "COMPLETED" | "FAILED";
@@ -137,12 +141,13 @@ function splitListCell(raw: string): string[] {
 }
 
 function buildClientPayloadFromFields(
-  fields: Partial<Record<CsvImportField, string>>,
+  rawFields: Partial<Record<CsvImportField, string>>,
   rowNumber: number,
   admins: ActiveAdmin[],
   now: Date,
   validationDb: ClientsDb | null,
 ): { input?: CreateClientInput; errors: ImportRowError[] } {
+  const { values: fields, alternatePhones, alternateEmails } = normalizeLeadSheetValues(rawFields);
   const errors: ImportRowError[] = [];
   if ((fields.externalLeadId?.length ?? 0) > 191) errors.push({ rowNumber, field: "externalLeadId", code: "VALUE_TOO_LONG", message: "External lead ID exceeds 191 characters." });
   const payload: Record<string, unknown> = {};
@@ -314,6 +319,12 @@ function buildClientPayloadFromFields(
           ...(contactEmail ? { email: contactEmail } : {}),
           isPrimary: true,
         },
+        ...Array.from({ length: Math.max(alternatePhones.length, alternateEmails.length) }, (_, i) => ({
+          name: `${contactName.slice(0, 180)} (alternate ${i + 1})`,
+          ...(alternatePhones[i] ? { phone: alternatePhones[i] } : {}),
+          ...(alternateEmails[i] ? { email: alternateEmails[i] } : {}),
+          isPrimary: false,
+        })),
       ];
     }
   }
@@ -427,6 +438,7 @@ async function parseAndValidateImport(
   csv: string,
   mappingInput: Record<string, string | null> | undefined,
   now: Date,
+  defaultNextActionAt?: string,
 ): Promise<ParsedImport> {
   let parsedCsv: ReturnType<typeof parseCsv>;
   try {
@@ -469,7 +481,19 @@ async function parseAndValidateImport(
       continue;
     }
     const values = applyCsvMapping(headers, record, mapping);
+    const { changes } = normalizeLeadSheetValues(values);
+    const notes = changes.map((change) => change.note);
+    if (defaultNextActionAt && !values.nextActionAt?.trim()) {
+      values.nextActionAt = defaultNextActionAt;
+      notes.push(`No follow-up date in the file: using ${defaultNextActionAt}.`);
+    }
     const importedDetails = Object.fromEntries(headers.flatMap((header, i) => !Object.hasOwn(mapping, header) && record[i]?.trim() ? [[header, record[i].trim()]] : []));
+    // Keep the original text of every converted cell alongside the unmapped columns.
+    for (const header of headers) {
+      const field = Object.hasOwn(mapping, header) ? mapping[header] : undefined;
+      const original = record[headers.indexOf(header)]?.trim();
+      if (original && changes.some((change) => change.field === field)) importedDetails[header] = original;
+    }
     if (record.length !== headers.length) {
       rows.push({ rowNumber, values, errors: [{ rowNumber, field: "row", code: "CSV_COLUMN_COUNT", message: `Expected ${headers.length} columns; found ${record.length}.` }], duplicateWarnings: [], valid: false });
       continue;
@@ -494,6 +518,7 @@ async function parseAndValidateImport(
       rowNumber,
       values,
       importedDetails,
+      notes,
       errors,
       duplicateWarnings,
       valid: errors.length === 0,
@@ -510,11 +535,16 @@ export async function previewClientImport(
     csv: string;
     sourceName?: string;
     mapping?: Record<string, string | null>;
+    defaultNextActionAt?: string;
   },
   options: { now?: Date } = {},
 ): Promise<ImportPreviewResponse> {
   const now = options.now ?? new Date();
-  const parsed = await parseAndValidateImport(db, input.csv, input.mapping, now);
+  const today = now.toLocaleDateString("en-CA", { timeZone: DEFAULT_TIMEZONE });
+  if (input.defaultNextActionAt && input.defaultNextActionAt < today) {
+    throw new ClientServiceError(400, "DEFAULT_DATE_PAST", "The follow-up date for blank rows cannot be in the past.");
+  }
+  const parsed = await parseAndValidateImport(db, input.csv, input.mapping, now, input.defaultNextActionAt);
   const checksum = await sha256Hex(input.csv);
   const sourceName = input.sourceName?.trim() || null;
   const metadata: ImportBatchStoredMetadata = {
@@ -522,6 +552,7 @@ export async function previewClientImport(
     headers: parsed.headers,
     mapping: parsed.mapping,
     rowCount: parsed.rows.length,
+    ...(input.defaultNextActionAt ? { defaultNextActionAt: input.defaultNextActionAt } : {}),
   };
   const batch = await db.importBatch.create({
     data: {
@@ -638,6 +669,7 @@ export async function commitClientImport(
       input.csv,
       metadata.mapping as Record<string, string | null>,
       now,
+      metadata.defaultNextActionAt,
     );
 
     const errors: ImportRowError[] = [];

@@ -422,7 +422,7 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     await expect(page.getByRole("heading", { name: "2. Column mapping" })).toBeVisible();
     await page.getByLabel("Organisation", { exact: true }).selectOption("brandName");
     const manualPreviewPromise = page.waitForResponse((response) => response.url().endsWith("/api/clients/import/preview") && response.request().method() === "POST");
-    await page.getByRole("button", { name: "Apply mapping & re-preview" }).click();
+    await page.getByRole("button", { name: "Apply changes & re-preview" }).click();
     const manualPreview = await manualPreviewPromise;
     expect(manualPreview.status()).toBe(200);
     batchIds.push((await manualPreview.json()).batchId);
@@ -446,14 +446,14 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     await page.getByLabel("Contact", { exact: true }).selectOption("contactName");
     await expect(page.getByRole("button", { name: "Commit import" })).toBeDisabled();
     await expect(
-      page.getByText("Mapping changed. Apply the mapping to refresh the preview before committing."),
+      page.getByText("Import settings changed. Apply them to refresh the preview before committing."),
     ).toBeVisible();
     const rePreviewPromise = page.waitForResponse(
       (response) =>
         response.url().endsWith("/api/clients/import/preview") &&
         response.request().method() === "POST",
     );
-    await page.getByRole("button", { name: "Apply mapping & re-preview" }).click();
+    await page.getByRole("button", { name: "Apply changes & re-preview" }).click();
     const rePreview = await rePreviewPromise;
     expect(rePreview.status()).toBe(200);
     const rePreviewBody = (await rePreview.json()) as { batchId: string };
@@ -562,5 +562,36 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     });
     expect(cleanup.ok).toBe(true);
     expect(cleanup.remainingRateKeys).toBe(0);
+  }
+});
+
+test("lead-sheet import asks for a follow-up date and shows each conversion", async ({ page }) => {
+  const tag = randomUUID().slice(0, 8);
+  const email = `e2e-leadsheet-${tag}@example.test`;
+  const ip = `e2e-leadsheet-ip-${tag}`;
+  const password = "E2E-Clients-Password-42!";
+  const rateKeys = [await hashRateLimitKey("sign-in-email", email), await hashRateLimitKey("sign-in-ip", ip)];
+  const user = fixture<{ id: string }>("create-user", { email, name: `Synthetic Sheet ${tag}`, state: "ACTIVE", password });
+  const batchIds: string[] = [];
+  try {
+    await page.context().setExtraHTTPHeaders({ "x-forwarded-for": ip });
+    await signIn(page, "", email, password);
+    await page.goto("/clients/import");
+    await page.getByLabel("CSV content").fill(`Business name,Priority,Status,What to pitch,Next follow-up,Owner\nSheet ${tag},A - Call first,Not contacted,Pitch identity,,${email}`);
+    const preview = async (button: string) => {
+      const response = page.waitForResponse((r) => r.url().endsWith("/api/clients/import/preview"));
+      await page.getByRole("button", { name: button }).click();
+      batchIds.push((await (await response).json()).batchId);
+    };
+    await preview("Preview CSV");
+    await expect(page.getByText(/0 valid · 1 with errors/)).toBeVisible();
+    await page.getByLabel("Follow-up date for rows without one (optional)").fill("2030-01-15");
+    await expect(page.getByRole("button", { name: "Commit import" })).toBeDisabled();
+    await preview("Apply changes & re-preview");
+    await expect(page.getByText(/1 valid · 0 with errors/)).toBeVisible();
+    await expect(page.getByText('Priority "A - Call first" imports as HOT.')).toBeVisible();
+    await expect(page.getByText("No follow-up date in the file: using 2030-01-15.")).toBeVisible();
+  } finally {
+    fixture("cleanup", { userIds: [user.id], emails: [email], batchIds, rateKeys });
   }
 });

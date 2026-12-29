@@ -124,6 +124,24 @@ describe("Phase 2 team workflow", () => {
     expect(titles.filter((t) => t === "Tomorrow: Reminded")).toHaveLength(2);
   });
 
+  it("deduplicates local digests across spring-forward and fall-back days", async () => {
+    for (const [before, due, repeat] of [
+      ["2027-03-14T12:59:00Z", "2027-03-14T13:00:00Z", "2027-03-14T14:00:00Z"],
+      ["2027-11-07T13:59:00Z", "2027-11-07T14:00:00Z", "2027-11-07T15:00:00Z"],
+    ]) {
+      const user = await fx.user();
+      await fx.prisma.user.update({ where: { id: user.id }, data: { timezone: "America/New_York" } });
+      await fx.prisma.notificationPreference.create({ data: { userId: user.id, digest: true, digestTime: "09:00", reminders: false, email: false } });
+      await createTask(fx.prisma, actor(), { title: "DST digest task", columnId: "todo", assigneeId: user.id, dueAt: new Date(due) });
+      const count = () => fx.prisma.notification.count({ where: { recipientId: user.id, type: "digest" } });
+      await runScheduler(fx.prisma, { now: new Date(before) });
+      expect(await count()).toBe(0);
+      await runScheduler(fx.prisma, { now: new Date(due) });
+      await runScheduler(fx.prisma, { now: new Date(repeat) });
+      expect(await count()).toBe(1);
+    }
+  });
+
   it("retries failed email with backoff and skips stale events", async () => {
     const user = await fx.user();
     await fx.prisma.notificationPreference.create({ data: { userId: user.id, email: true, digest: false } });
