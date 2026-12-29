@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import webpush from "web-push";
+import * as webpush from "web-push";
 import { publishCallNote } from "@/server/services/calls";
 import { publishCallNoteSchema } from "@/lib/validation/calls";
 import { createNote } from "@/server/services/work/notes";

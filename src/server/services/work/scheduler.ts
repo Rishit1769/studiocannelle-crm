@@ -2,7 +2,7 @@ import { getGeneral } from "@/server/services/workspace/general";
 import { getCalendarDayBounds, resolveTimeZone } from "@/lib/validation/clients";
 import { visibleClient, type WorkDb } from "./common";
 import { notify, notifyEveryone, type DeliveryCheck } from "./notifications";
-import webpush from "web-push";
+import * as webpush from "web-push";
 import { webPushConfig, type VapidConfig } from "./push";
 
 const HOUR = 3_600_000;
