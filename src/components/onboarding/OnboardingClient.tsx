@@ -19,7 +19,7 @@ const STEPS = [
   },
   {
     title: "Plan your calendar and tasks",
-    body: "Schedule meetings with an optional meeting link and agenda. Keep tasks assigned with due dates, priorities and colour cues, and connect Google Calendar and Google Tasks if you want them in sync.",
+    body: "Schedule meetings with an optional meeting link and agenda. Keep tasks assigned with due dates, priorities and colour cues. Everything lives in the CRM's own calendar and tasks.",
   },
   {
     title: "Capture calls, notes and invoices",

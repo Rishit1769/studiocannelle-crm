@@ -26,7 +26,6 @@ export default async function SettingsPage() {
         <Link className="underline" href="/settings/notifications">Notifications and reminders</Link>
         <Link className="underline" href="/settings/templates">Service templates</Link>
         <Link className="underline" href="/settings/email-templates">Email templates</Link>
-        <Link className="underline" href="/settings/integrations">Integrations</Link>
         <Link className="underline" href="/settings/activity">Audit history and failed jobs</Link>
       </nav>
     </div>

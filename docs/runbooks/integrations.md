@@ -4,32 +4,9 @@ Everything here is off until configured. Set values as Worker secrets (or `.env`
 locally); never commit them. None of the providers has been exercised against its
 real service yet: tests use in-process fakes.
 
-## Google (Calendar sync, Tasks sync, Gmail logging)
+## Google integrations (disabled)
 
-Keys: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `APP_BASE_URL`, and
-`INTEGRATION_KEY` (or `AUTH_SECRET`) to encrypt refresh tokens with AES-GCM.
-Live sync is off until those values are set and each member completes Google's
-consent screen; provider tests in this repository use in-process fakes.
-
-1. In Google Cloud, create a Web OAuth client with redirect URI
-   `<APP_BASE_URL>/api/integrations/google/callback`, and enable the Google
-   Calendar API, Google Tasks API and (if used) Gmail API. `gmail.readonly` and
-   `tasks` are restricted/ sensitive scopes: check Google's verification
-   requirements before using them outside a Workspace-internal app.
-2. Each member connects their own account in Settings → Integrations. Calendar
-   and Tasks can be connected separately; both keep a local mapping in
-   `EventSync`/`TaskSync` so retries do not duplicate Google items.
-
-| Feature | Scope | What is stored |
-|---|---|---|
-| Calendar | `calendar.events` | Link between a CRM event and the Google copy. Personal Google events are never imported. |
-| Tasks | `tasks` | Link between an assigned CRM task and `@default` Google Tasks list; marker in notes and `TaskSync` mapping. CRM edits win on conflict. |
-| Gmail logging | `gmail.readonly` | On demand, per client: date, subject, sender. Up to 25 recent messages with that client's contacts. No bodies or attachments are requested. |
-
-Revoke: Settings → Integrations → Disconnect deletes the stored token and asks
-Google to revoke it. A grant revoked at Google removes the connection on next use.
-Changing the encryption key requires everyone to reconnect. Logged email rows
-are deleted when their client is permanently deleted.
+Google Calendar, Google Tasks and Gmail integrations are intentionally hidden and disabled. The CRM uses its own calendar, tasks and notes. Scheduled calendar/task sync jobs no longer run, and `/api/integrations/google/start` and `/callback` return 404. Existing stored connections/mappings are left untouched in the database; no destructive migration is run. Do not configure `GOOGLE_*` settings for this deployment.
 
 ## Email delivery (Resend) and server-side Web Push
 
@@ -49,8 +26,8 @@ server queues nothing for push and the settings page shows “not configured”.
 ## Scheduled jobs
 
 The Worker cron (every 5 minutes, `wrangler.jsonc`) creates reminders and
-digests, delivers queued email and push, and syncs Google Calendars and Google
-Tasks. Locally: `pnpm jobs:run` (also runs Tasks sync when Google is configured).
+digests and delivers queued email and push. Locally: `pnpm jobs:run`. External
+Google calendar/task sync jobs are disabled.
 
 ## Email templates and WhatsApp
 

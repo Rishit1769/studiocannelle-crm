@@ -152,8 +152,14 @@ test("projects, client tabs, templates and integration settings work", async ({ 
   await expect(page.getByRole("link", { name: "Drive folder" })).toBeVisible();
 
   await page.goto("/settings");
-  await page.getByRole("link", { name: "Integrations" }).click();
-  await expect(page.getByRole("heading", { name: "Gmail logging" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Integrations" })).toHaveCount(0);
+  await page.goto("/settings/integrations");
+  await expect(page.getByRole("heading", { name: "Integrations" })).toBeVisible();
+  await expect(page.getByText("External calendar and email integrations are disabled.")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Connect" })).toHaveCount(0);
+  await page.goto(`/clients/${client.id}`);
+  await page.getByRole("tab", { name: "Connect" }).click();
+  await expect(page.getByRole("button", { name: "Check my Gmail" })).toHaveCount(0);
   for (const path of ["/settings/email-templates", "/reports", "/proposals", "/settings/templates"]) {
     await page.goto(path);
     await expect(page.locator("h1")).toBeVisible();

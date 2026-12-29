@@ -3,7 +3,7 @@
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
-import { API, Empty, Field, Loading, Status, buttonClass, formatWhen, inputClass, send, useAction, useLive } from "./ui";
+import { API, Empty, Field, Loading, Status, buttonClass, inputClass, send, useAction, useLive } from "./ui";
 
 type Outreach = {
   doNotContact: boolean;
@@ -15,7 +15,6 @@ type Outreach = {
 export function ConnectTab({ clientId }: { clientId: string }) {
   const feed = useLive<Outreach>(`${API}/outreach/${encodeURIComponent(clientId)}`, 30_000);
   const action = useAction(feed.refresh);
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const data = feed.data;
   if (!data) return <Loading error={feed.error} />;
 
@@ -79,25 +78,6 @@ export function ConnectTab({ clientId }: { clientId: string }) {
         </form>
       </section>
 
-      <section aria-label="Logged email" className="space-y-2">
-        <h2 className="text-sm font-semibold">Logged email</h2>
-        <Button variant="outline" size="sm" type="button" disabled={action.busy}
-          onClick={() => void action.run(() => send(`outreach/${clientId}/gmail`, "POST", {}), "Gmail checked.")}>
-          Check my Gmail
-        </Button>
-        <p className="text-xs text-muted-foreground">
-          Stores date, subject and sender of messages with these contacts.{" "}
-          <Link href="/settings/integrations" className="underline">Connection settings</Link>
-        </p>
-        <ul className="space-y-1">
-          {data.emails.map((email) => (
-            <li key={email.id} className="text-sm">
-              {email.subject}
-              <span className="block text-xs text-muted-foreground">{email.fromAddr} · {formatWhen(email.sentAt, zone)}</span>
-            </li>
-          ))}
-        </ul>
-      </section>
       <Status error={action.error} message={action.message} />
     </div>
   );
