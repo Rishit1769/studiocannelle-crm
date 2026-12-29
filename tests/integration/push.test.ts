@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import webpush from "web-push";
 import { publishCallNote } from "@/server/services/calls";
 import { publishCallNoteSchema } from "@/lib/validation/calls";
 import { createNote } from "@/server/services/work/notes";
@@ -106,8 +107,9 @@ describe("server-side Web Push", () => {
   it("only enables real Web Push when all VAPID settings are present", async () => {
     expect(webPushConfig({})).toBeNull();
     expect(webPushTransport(null)).toBeNull();
-    const config = { publicKey: "public", privateKey: "private", subject: "mailto:test@example.test" };
-    expect(webPushConfig({ WEB_PUSH_VAPID_PUBLIC_KEY: "public", WEB_PUSH_VAPID_PRIVATE_KEY: "private", WEB_PUSH_SUBJECT: "mailto:test@example.test" })).toEqual(config);
+    const keys = webpush.generateVAPIDKeys();
+    const config = { publicKey: keys.publicKey, privateKey: keys.privateKey, subject: "mailto:test@example.test" };
+    expect(webPushConfig({ WEB_PUSH_VAPID_PUBLIC_KEY: keys.publicKey, WEB_PUSH_VAPID_PRIVATE_KEY: keys.privateKey, WEB_PUSH_SUBJECT: "mailto:test@example.test" })).toEqual(config);
     expect(webPushTransport(config)).not.toBeNull();
     const user = await fx.user();
     const added = await subscribe(user.id, "remove-me");

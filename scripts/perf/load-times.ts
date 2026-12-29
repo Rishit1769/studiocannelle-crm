@@ -108,7 +108,7 @@ async function main() {
       const measurements: Record<string, { ms: number[]; transferKB: number[] }> = {};
       for (const path of SCREENS) {
         measurements[path] = { ms: [], transferKB: [] };
-        for (let run = 0; run < 3; run += 1) {
+        for (let run = 0; run < 5; run += 1) {
           const started = performance.now();
           await page.goto(new URL(path, origin).href, { waitUntil: "domcontentloaded" });
           await page.locator("main h1").first().waitFor();
@@ -130,8 +130,9 @@ async function main() {
     const before = await measureContext("block");
     const after = await measureContext("allow");
     for (const path of SCREENS) {
-      const beforeMs = Math.round(before[path]!.ms.reduce((sum, value) => sum + value, 0) / before[path]!.ms.length);
-      const afterMs = Math.round(after[path]!.ms.reduce((sum, value) => sum + value, 0) / after[path]!.ms.length);
+      const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+      const beforeMs = median(before[path]!.ms);
+      const afterMs = median(after[path]!.ms);
       const beforeTransferKB = Math.round(before[path]!.transferKB.reduce((sum, value) => sum + value, 0) / before[path]!.transferKB.length);
       const afterTransferKB = Math.round(after[path]!.transferKB.reduce((sum, value) => sum + value, 0) / after[path]!.transferKB.length);
       results[path] = {
