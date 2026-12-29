@@ -16,9 +16,14 @@ export class PermissionError extends Error {
  * produced by a fresh database-backed verification, so callers must always
  * obtain/verify the session per request before granting access.
  */
+export const PASSWORD_CHANGE_REQUIRED_MESSAGE = "You must set a new password before continuing.";
+
 export function requireActiveAdmin(session: AuthSession | null | undefined): AuthSession {
   if (!session) throw new PermissionError("Authentication required.", 401);
   if (session.role !== "ADMIN") throw new PermissionError("Access denied.", 403);
+  if (session.mustChangePassword) {
+    throw new PermissionError(PASSWORD_CHANGE_REQUIRED_MESSAGE, 403);
+  }
   return session;
 }
 

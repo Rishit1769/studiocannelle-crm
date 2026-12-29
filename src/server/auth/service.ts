@@ -191,6 +191,63 @@ export async function signIn(
   });
 }
 
+/**
+ * Assign an administrator-issued temporary password and require a change at
+ * next sign-in. The temporary credential is always stored as a salted PBKDF2
+ * hash; it is deliberately exempt from the interactive password policy so
+ * admins can hand out a short one-time value.
+ */
+export async function setTemporaryPassword(
+  db: AuthDb,
+  input: {
+    email: string;
+    temporaryPassword: string;
+    actorId?: string | null;
+    now?: Date;
+  },
+): Promise<{ userId: string; email: string }> {
+  const now = input.now ?? new Date();
+  const email = requireValidEmail(input.email);
+  if (typeof input.temporaryPassword !== "string" || input.temporaryPassword.length < 8) {
+    throw new AuthServiceError(400, "Temporary password must be at least 8 characters.");
+  }
+  if (input.temporaryPassword.length > PASSWORD_MAX_LENGTH) {
+    throw new AuthServiceError(400, "Temporary password is too long.");
+  }
+  const passwordHash = await hashPassword(input.temporaryPassword);
+  return db.$transaction(async (tx: AuthDb) => {
+    const user = await tx.user.findUnique({ where: { email } });
+    if (!user) throw new AuthServiceError(404, "Member not found.");
+    await tx.$queryRaw`
+      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+    `;
+    const current = await tx.user.findUnique({ where: { id: user.id } });
+    if (!current || current.role !== "ADMIN") {
+      throw new AuthServiceError(404, "Member not found.");
+    }
+    await tx.user.update({
+      where: { id: current.id },
+      data: {
+        passwordHash,
+        mustChangePassword: true,
+        state: "ACTIVE",
+        activatedAt: current.activatedAt ?? now,
+        version: { increment: 1 },
+      },
+    });
+    await tx.session.updateMany({
+      where: { userId: current.id, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    await writeAudit(tx, {
+      actorId: input.actorId ?? null,
+      entityId: current.id,
+      action: "TEMP_PASSWORD_SET",
+    });
+    return { userId: current.id, email: current.email };
+  });
+}
+
 export async function signOut(
   db: AuthDb,
   input: { sessionId: string; userId: string; now?: Date },

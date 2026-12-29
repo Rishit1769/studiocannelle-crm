@@ -5,6 +5,7 @@ import {
   createR2AttachmentStorage,
   type AttachmentStorage,
 } from "./r2";
+import { createLocalAttachmentStorage } from "./local";
 
 export {
   StorageUnavailableError,
@@ -30,12 +31,20 @@ export async function resolveAttachmentStorage(): Promise<AttachmentStorage> {
     const context = await getCloudflareContext({ async: true });
     env = (context as unknown as { env?: Record<string, unknown> } | undefined)?.env;
   } catch {
-    throw new StorageUnavailableError();
+    // Not running inside a Cloudflare/OpenNext context (self-hosted Node).
   }
 
   const bucket = asR2BucketLike(env?.[ATTACHMENTS_BINDING]);
-  if (!bucket) {
-    throw new StorageUnavailableError();
+  if (bucket) {
+    return createR2AttachmentStorage(bucket);
   }
-  return createR2AttachmentStorage(bucket);
+
+  // Self-hosted Node fallback: private local-disk storage directory, only
+  // enabled when explicitly configured. Never a public URL or web-root path.
+  const localDir = process.env.LOCAL_ATTACHMENT_STORAGE_DIR?.trim();
+  if (localDir) {
+    return createLocalAttachmentStorage(localDir);
+  }
+
+  throw new StorageUnavailableError();
 }

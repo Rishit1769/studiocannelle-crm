@@ -16,6 +16,8 @@ export type AuthSession = {
   name: string;
   role: "ADMIN";
   expiresAt: Date;
+  /** True while the account still uses an administrator-issued temporary password. */
+  mustChangePassword?: boolean;
 };
 
 type JwtClaims = {
@@ -215,6 +217,7 @@ export async function verifySession(
     name: session.user.name,
     role: "ADMIN",
     expiresAt: session.expiresAt,
+    mustChangePassword: session.user.mustChangePassword === true,
   };
 }
 
