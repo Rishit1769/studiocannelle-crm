@@ -26,7 +26,7 @@ import {
   createClientWithinTransaction,
   ensureServiceCatalog,
   findDuplicateWarnings,
-  validateCreateClientRules,
+  getCreateClientRuleIssues,
   type ClientActor,
   type ClientsDb,
   type DuplicateWarning,
@@ -43,6 +43,7 @@ export type ImportPreviewRow = {
   rowNumber: number;
   values: Partial<Record<CsvImportField, string>>;
   errors: ImportRowError[];
+  flags?: string[];
   duplicateWarnings: DuplicateWarning[];
   valid: boolean;
   notes?: string[];
@@ -329,43 +330,41 @@ function buildClientPayloadFromFields(
     }
   }
 
-  if (errors.length > 0) return { errors };
-
-  const parsed = createClientSchema.safeParse(payload);
-  if (!parsed.success) {
-    for (const issue of parsed.error.issues) {
-      const path = issue.path.map(String);
-      const field = path[0] === "contacts" && path.length > 1 ? `contact${path[path.length - 1] === "email" ? "Email" : path[path.length - 1] === "phone" ? "Phone" : path[path.length - 1] === "title" ? "Title" : "Name"}` : (path[0] ?? "row");
-      errors.push({
-        rowNumber,
-        field,
-        code: "INVALID_FIELD",
-        message: issue.message,
-      });
-    }
-    return { errors };
-  }
-
-  try {
-    validateCreateClientRules(parsed.data, now);
-  } catch (error) {
-    if (error instanceof ClientServiceError) {
-      errors.push({
-        rowNumber,
-        field: typeof error.details?.field === "string" ? error.details.field : "row",
-        code: error.code,
-        message: error.message,
-      });
+  {
+    const parsed = createClientSchema.safeParse(payload);
+    if (!parsed.success) {
+      const coveredFields = new Set(errors.map((error) => error.field));
+      for (const issue of parsed.error.issues) {
+        const path = issue.path.map(String);
+        const field = path[0] === "contacts" && path.length > 1 ? `contact${path[path.length - 1] === "email" ? "Email" : path[path.length - 1] === "phone" ? "Phone" : path[path.length - 1] === "title" ? "Title" : "Name"}` : (path[0] ?? "row");
+        if (coveredFields.has(field)) continue;
+        errors.push({
+          rowNumber,
+          field,
+          code: "INVALID_FIELD",
+          message: issue.message,
+        });
+      }
     } else {
-      throw error;
+      for (const issue of getCreateClientRuleIssues(parsed.data, now)) {
+        errors.push({
+          rowNumber,
+          field: issue.field,
+          code: issue.code,
+          message: issue.message,
+        });
+      }
+      // Keep the validationDb parameter meaningful for callers that resolve owner
+      // rows lazily (owner resolution already used the admin list above).
+      void validationDb;
+      return errors.length > 0 ? { errors } : { input: parsed.data, errors };
     }
   }
 
   // Keep the validationDb parameter meaningful for callers that resolve owner
   // rows lazily (owner resolution already used the admin list above).
   void validationDb;
-
-  return errors.length > 0 ? { errors } : { input: parsed.data, errors };
+  return { errors };
 }
 
 async function computeRowDuplicates(
@@ -481,7 +480,7 @@ async function parseAndValidateImport(
       continue;
     }
     const values = applyCsvMapping(headers, record, mapping);
-    const { changes } = normalizeLeadSheetValues(values);
+    const { changes, flags } = normalizeLeadSheetValues(values);
     const notes = changes.map((change) => change.note);
     if (defaultNextActionAt && !values.nextActionAt?.trim()) {
       values.nextActionAt = defaultNextActionAt;
@@ -494,9 +493,9 @@ async function parseAndValidateImport(
       const original = record[headers.indexOf(header)]?.trim();
       if (original && changes.some((change) => change.field === field)) importedDetails[header] = original;
     }
+    let widthError: ImportRowError | undefined;
     if (record.length !== headers.length) {
-      rows.push({ rowNumber, values, errors: [{ rowNumber, field: "row", code: "CSV_COLUMN_COUNT", message: `Expected ${headers.length} columns; found ${record.length}.` }], duplicateWarnings: [], valid: false });
-      continue;
+      widthError = { rowNumber, field: "row", code: "CSV_COLUMN_COUNT", message: `Expected ${headers.length} columns; found ${record.length}.` };
     }
     const { input, errors } = buildClientPayloadFromFields(
       values,
@@ -505,11 +504,16 @@ async function parseAndValidateImport(
       now,
       db,
     );
+    if (widthError) errors.unshift(widthError);
     const externalId = values.externalLeadId?.trim();
-    if (externalId && (externalIds.has(externalId.toLowerCase()) || await db.client.findUnique({ where: { externalLeadId: externalId }, select: { id: true } }))) {
+    const duplicateInFile = externalId ? externalIds.has(externalId.toLowerCase()) : false;
+    const duplicateInWorkspace = externalId && !duplicateInFile
+      ? Boolean(await db.client.findUnique({ where: { externalLeadId: externalId }, select: { id: true } }))
+      : false;
+    if (externalId && (duplicateInFile || duplicateInWorkspace)) {
       errors.push({ rowNumber, field: "externalLeadId", code: "DUPLICATE_EXTERNAL_ID", message: "External lead ID already exists in this file or workspace." });
     }
-    if (externalId && errors.length === 0) externalIds.add(externalId.toLowerCase());
+    if (externalId && !duplicateInFile && !duplicateInWorkspace) externalIds.add(externalId.toLowerCase());
     let duplicateWarnings: DuplicateWarning[] = [];
     if (input && errors.length === 0) {
       duplicateWarnings = await computeRowDuplicates(db, input, rowNumber, batchSeen);
@@ -519,6 +523,7 @@ async function parseAndValidateImport(
       values,
       importedDetails,
       notes,
+      flags,
       errors,
       duplicateWarnings,
       valid: errors.length === 0,

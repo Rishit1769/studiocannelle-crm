@@ -380,7 +380,7 @@ export function ClientsTable({
 
   return (
     <>
-      <div className="hidden overflow-x-auto rounded-lg border border-border bg-card md:block">
+      <div className="relative hidden overflow-x-auto rounded-lg border border-border bg-card md:block">
         <table className="w-full min-w-[900px] border-collapse text-left text-sm">
           <caption className="sr-only">
             Clients table. Use column headers to sort and quick edit to update a row.

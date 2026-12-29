@@ -57,6 +57,7 @@ export default defineConfig({
       CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: runtimeDatabaseUrl,
       AUTH_SECRET: testAuthSecret,
       APP_BASE_URL: baseURL,
+      SELF_HOSTED: "true",
       NODE_ENV: "production",
     },
   },

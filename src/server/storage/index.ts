@@ -1,4 +1,4 @@
-import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { getRuntimeCloudflareContext } from "@/server/cloudflare-context";
 import {
   StorageUnavailableError,
   asR2BucketLike,
@@ -26,13 +26,8 @@ export const ATTACHMENTS_BINDING = "ATTACHMENTS";
  * unreachable or publicly exposed storage.
  */
 export async function resolveAttachmentStorage(): Promise<AttachmentStorage> {
-  let env: Record<string, unknown> | undefined;
-  try {
-    const context = await getCloudflareContext({ async: true });
-    env = (context as unknown as { env?: Record<string, unknown> } | undefined)?.env;
-  } catch {
-    // Not running inside a Cloudflare/OpenNext context (self-hosted Node).
-  }
+  const context = await getRuntimeCloudflareContext();
+  const env = context?.env;
 
   const bucket = asR2BucketLike(env?.[ATTACHMENTS_BINDING]);
   if (bucket) {

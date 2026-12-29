@@ -384,15 +384,22 @@ export function normalizeImportDate(value: string): string {
 }
 
 const LEAD_SHEET_PRIORITIES: Record<string, string> = { A: "HOT", B: "WARM", C: "COLD" };
-const NO_WEBSITE = /^(not found|none|n\/?a|-|no website\b.*)$/i;
+const NO_WEBSITE = /^(not found|not checked|none|n\/?a|-|no website\b.*)$/i;
 
 export type NormalizedLeadValues = {
   values: Partial<Record<CsvImportField, string>>;
   /** Fields whose cell text was converted, with a sentence describing the conversion. */
   changes: Array<{ field: CsvImportField; note: string }>;
+  /** Non-blocking row flags that need attention before outreach. */
+  flags: string[];
   alternatePhones: string[];
   alternateEmails: string[];
 };
+
+/** Header-only CSV generated from the supported import fields (no sample rows). */
+export function buildImportTemplateCsv(): string {
+  return serializeCsv([[...CSV_IMPORT_FIELDS]]);
+}
 
 /**
  * Converts the studio lead-sheet conventions into CRM values. Only these known
@@ -403,6 +410,7 @@ export function normalizeLeadSheetValues(
 ): NormalizedLeadValues {
   const values = { ...input };
   const changes: NormalizedLeadValues["changes"] = [];
+  const flags: string[] = [];
   const set = (field: CsvImportField, next: string, note: string) => {
     values[field] = next;
     changes.push({ field, note });
@@ -416,6 +424,9 @@ export function normalizeLeadSheetValues(
   if (grade) {
     const mapped = LEAD_SHEET_PRIORITIES[grade]!;
     set("priority", mapped, `Priority "${priority}" imports as ${mapped}.`);
+    if (grade === "C" && /find\s+contact\s+first/i.test(priority)) {
+      flags.push(`Priority "${priority}" needs contact details found before outreach.`);
+    }
   }
 
   const website = values.website?.trim() ?? "";
@@ -430,5 +441,5 @@ export function normalizeLeadSheetValues(
   const alternatePhones = splitContact("contactPhone", "phone number");
   const alternateEmails = splitContact("contactEmail", "email address");
 
-  return { values, changes, alternatePhones, alternateEmails };
+  return { values, changes, flags, alternatePhones, alternateEmails };
 }
