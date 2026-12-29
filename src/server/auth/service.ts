@@ -96,6 +96,7 @@ export async function signIn(
   sessionId: string;
   expiresAt: Date;
   user: { id: string; email: string; name: string; role: "ADMIN" };
+  mustChangePassword: boolean;
 }> {
   const now = input.now ?? new Date();
   const email = typeof input.email === "string" ? normalizeEmail(input.email) : "";
@@ -185,6 +186,7 @@ export async function signIn(
       sessionId: session.sessionId,
       expiresAt: session.expiresAt,
       user: { id: current.id, email: current.email, name: current.name, role: "ADMIN" as const },
+      mustChangePassword: Boolean(current.mustChangePassword),
     };
   });
 }
@@ -360,6 +362,7 @@ export async function activateWithInvite(
       where: { id: user.id, state: "PENDING" },
       data: {
         passwordHash,
+        mustChangePassword: false,
         state: "ACTIVE",
         activatedAt: now,
         version: { increment: 1 },
@@ -426,7 +429,7 @@ export async function recoverWithToken(
     if (consumed.count !== 1) throw new AuthServiceError(400, GENERIC_INVALID_LINK);
     const updated = await tx.user.updateMany({
       where: { id: user.id, state: "ACTIVE" },
-      data: { passwordHash, version: { increment: 1 } },
+      data: { passwordHash, mustChangePassword: false, version: { increment: 1 } },
     });
     if (updated.count !== 1) throw new AuthServiceError(400, GENERIC_INVALID_LINK);
     await tx.session.updateMany({
@@ -439,6 +442,38 @@ export async function recoverWithToken(
       action: "PASSWORD_RECOVERED",
     });
     return { userId: user.id, email: user.email };
+  });
+}
+
+/**
+ * Replace the default password. Only valid while the account is flagged; every
+ * other session is revoked, since anyone could have opened one with the default.
+ */
+export async function changeDefaultPassword(
+  db: AuthDb,
+  input: { userId: string; sessionId: string; password: string; now?: Date },
+): Promise<void> {
+  const now = input.now ?? new Date();
+  const passwordError = validatePassword(input.password);
+  if (passwordError) throw new AuthServiceError(400, passwordError);
+  const passwordHash = await hashPassword(input.password);
+  await db.$transaction(async (tx: AuthDb) => {
+    const updated = await tx.user.updateMany({
+      where: { id: input.userId, state: "ACTIVE", mustChangePassword: true },
+      data: { passwordHash, mustChangePassword: false, version: { increment: 1 } },
+    });
+    if (updated.count !== 1) {
+      throw new AuthServiceError(409, "This password has already been changed.");
+    }
+    await tx.session.updateMany({
+      where: { userId: input.userId, id: { not: input.sessionId }, revokedAt: null },
+      data: { revokedAt: now },
+    });
+    await writeAudit(tx, {
+      actorId: input.userId,
+      entityId: input.userId,
+      action: "DEFAULT_PASSWORD_CHANGED",
+    });
   });
 }
 

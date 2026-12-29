@@ -5,10 +5,10 @@ import type { AttachmentStorage } from "@/server/storage/r2";
 import { getGeneral } from "@/server/services/workspace/general";
 import { audit, notFound, stale, WorkError, type Actor, type WorkDb } from "./common";
 
-export const WORK_TRASH_TYPES = ["Task", "Event", "Proposal", "Project"] as const;
+export const WORK_TRASH_TYPES = ["Task", "Event", "Proposal", "Project", "GeneralNote"] as const;
 export type WorkTrashType = (typeof WORK_TRASH_TYPES)[number];
 
-const MODELS = { Task: "task", Event: "event", Proposal: "proposal", Project: "project" } as const;
+const MODELS = { Task: "task", Event: "event", Proposal: "proposal", Project: "project", GeneralNote: "generalNote" } as const;
 const FILE_KEYS = { Task: "taskId", Proposal: "proposalId", Project: "projectId" } as const;
 
 const labelOf = (type: WorkTrashType, row: { title?: string; name?: string; number?: number; client?: { brandName: string } | null }) =>
@@ -55,6 +55,10 @@ export async function restoreWork(db: WorkDb, actor: Actor, type: WorkTrashType,
   await db.$transaction(async (tx: WorkDb) => {
     const row = await tx[MODELS[type]].findUnique({ where: { id } });
     if (!row?.deletedAt) throw notFound();
+    if (type === "GeneralNote" && row.clientId) {
+      const client = await tx.client.findFirst({ where: { id: row.clientId, deletedAt: null } });
+      if (!client) throw new WorkError(409, "PARENT_DELETED", "Restore the client before restoring its note.");
+    }
     if (!isWithinTrashRetention(row.deletedAt, now, days)) {
       throw new WorkError(409, "EXPIRED", "The restore window has ended.");
     }
@@ -93,7 +97,7 @@ export async function purgeWork(
   if (!row?.deletedAt) throw notFound();
   if (row.version !== expectedVersion) throw stale();
 
-  if (type !== "Event") {
+  if (type !== "Event" && type !== "GeneralNote") {
     const where = { [FILE_KEYS[type]]: id };
     const files = await db.workFile.findMany({ where });
     if (files.length) {

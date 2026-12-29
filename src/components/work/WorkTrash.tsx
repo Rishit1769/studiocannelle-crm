@@ -15,7 +15,7 @@ export function WorkTrash() {
   const target = (item: Item) => ({ entityType: item.entityType, id: item.id, expectedVersion: item.version });
   return (
     <section aria-labelledby="work-trash" className="space-y-3">
-      <h2 id="work-trash" className="text-lg font-semibold">Tasks, events, proposals and projects</h2>
+      <h2 id="work-trash" className="text-lg font-semibold">Tasks, events, proposals, projects and general notes</h2>
       {data.data.items.length === 0 ? (
         <Empty>Nothing here.</Empty>
       ) : (

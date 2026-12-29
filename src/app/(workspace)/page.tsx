@@ -7,6 +7,7 @@ import { requireActiveAdmin } from "@/server/permissions";
 import { getPrismaClient } from "@/server/db";
 import {
   clientStageLabel,
+  clientFilterHref,
   getHomeOverview,
   type HomeActivityItem,
   type HomeFollowUpItem,
@@ -135,6 +136,14 @@ export default async function WorkspaceHomePage({
     href: string;
     tone?: "danger";
   }> = [
+    ...([
+      ["Total clients", "total", "all", "Active client records"],
+      ["Clients attended", "attended", "contacted", "At least one logged call"],
+      ["Yet to be contacted", "uncontacted", "uncontacted", "No logged calls"],
+      ["Pending follow-ups", "pending", "pending", "Open clients with a due date"],
+      ["Upcoming follow-ups", "upcoming", "upcoming", "Due after today"],
+    ] as const).map(([label, key, view, hint]) => ({ label, value: overview.contactOverview[key], hint, href: clientFilterHref({ view, ownerId: scope === "mine" ? admin.userId : undefined }) })),
+    { label: "Completed follow-ups", value: overview.contactOverview.completed, hint: "Recorded completions", href: `/follow-ups${scope === "mine" ? `?ownerId=${encodeURIComponent(admin.userId)}` : ""}` },
     {
       label: "Follow-ups today",
       value: overview.counts.followUpsToday,
@@ -291,7 +300,7 @@ export default async function WorkspaceHomePage({
                 Stage snapshot
               </h2>
               <Link
-                href={overview.links.openLeads}
+                href={clientFilterHref({ ownerId: scope === "mine" ? admin.userId : undefined })}
                 className="text-xs font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
                 View all clients

@@ -95,6 +95,7 @@ export function clearSessionCookie(response: NextResponse): void {
 export async function getSessionFromRequest(
   request: Request,
   db?: PrismaClient,
+  options: { allowPasswordChange?: boolean } = {},
 ): Promise<AuthSession | null> {
   const token = readSessionCookie(request);
   if (!token) return null;
@@ -102,7 +103,7 @@ export async function getSessionFromRequest(
     const prisma = db ?? (await getPrismaClient());
     const secret = getAuthSecret();
     const salt = sessionCookieName(shouldUseSecureCookie());
-    return await verifySession(prisma, { token, secret, salt });
+    return await verifySession(prisma, { token, secret, salt, ...options });
   } catch {
     return null;
   }

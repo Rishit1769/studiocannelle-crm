@@ -23,6 +23,10 @@ export const CLIENT_VIEW_OPTIONS = [
   { value: "open", label: "Open" },
   { value: "today", label: "Follow-ups today" },
   { value: "overdue", label: "Overdue" },
+  { value: "upcoming", label: "Upcoming follow-ups" },
+  { value: "pending", label: "Pending follow-ups" },
+  { value: "contacted", label: "Clients attended" },
+  { value: "uncontacted", label: "Yet to be contacted" },
   { value: "hot", label: "Hot leads" },
   { value: "team-input", label: "Needs team input" },
 ] as const;

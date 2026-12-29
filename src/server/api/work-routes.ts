@@ -1,11 +1,13 @@
 import { z } from "zod";
+import { updateClientSchema } from "@/lib/validation/clients";
 import * as v from "@/lib/validation/work";
 import { listActiveMembers, updateClient } from "@/server/services/clients";
-import { WorkError } from "@/server/services/work/common";
+import { WorkError, actorTimeZone } from "@/server/services/work/common";
 import * as events from "@/server/services/work/events";
 import * as notifications from "@/server/services/work/notifications";
 import { getPipeline, getStaleDays, setStaleDays } from "@/server/services/work/pipeline";
 import { reschedule } from "@/server/services/work/reschedule";
+import * as notes from "@/server/services/work/notes";
 import * as tasks from "@/server/services/work/tasks";
 import * as trash from "@/server/services/work/trash";
 import { resolveAttachmentStorage } from "@/server/storage";
@@ -36,6 +38,18 @@ export const workRoutes: Routes = {
       db.service.findMany({ select: { id: true, key: true, name: true }, orderBy: { position: "asc" } }),
     ]);
     return { members: members.members, clients, projects, services };
+  },
+
+  "GET notes": async ({ db, actor, query }) => ({ ...await notes.listNotes(db, param(query, "clientId"), z.coerce.number().int().min(1).max(10000).parse(query.get("page") ?? 1)), timeZone: await actorTimeZone(db, actor.userId) }),
+  "POST notes": ({ db, actor, body }) => notes.createNote(db, actor, notes.createNoteSchema.parse(body)),
+  "PATCH notes/:": ({ db, actor, params, body }) => notes.updateNote(db, actor, params[0]!, notes.updateNoteSchema.parse(body)),
+
+  "POST followups/:/complete": ({ db, actor, params, body }) => updateClient(db, actor, params[0]!, updateClientSchema.parse(body), { completeFollowUp: true }),
+  "GET followups/completed": async ({ db, actor, query }) => {
+    const page = z.coerce.number().int().min(1).max(10000).parse(query.get("page") ?? 1);
+    const where = { client: { deletedAt: null, ...(query.get("ownerId") ? { ownerId: param(query, "ownerId") } : {}) } };
+    const [items, total] = await Promise.all([db.followUpCompletion.findMany({ where, include: { client: { select: { id: true, brandName: true } }, actor: { select: { name: true } } }, orderBy: [{ completedAt: "desc" }, { id: "desc" }], take: 50, skip: (page - 1) * 50 }), db.followUpCompletion.count({ where })]);
+    return { items, total, timeZone: await actorTimeZone(db, actor.userId) };
   },
 
   // Tasks

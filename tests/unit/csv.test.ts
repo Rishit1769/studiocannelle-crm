@@ -3,6 +3,7 @@ import {
   CsvParseError,
   applyCsvMapping,
   mapCsvHeaders,
+  normalizeImportDate,
   neutralizeFormula,
   parseCsv,
   serializeCsv,
@@ -109,5 +110,29 @@ describe("CSV serialization and formula neutralization", () => {
     const parsed = parseCsv(csv);
     expect(parsed.records[1]).toEqual(["Acme, Inc.", 'says "hi"\nnext line']);
     expect(parsed.records[2]).toEqual(["' =formula", "ok"]);
+  });
+});
+
+import { readFileSync } from "node:fs";
+
+describe("lead-sheet regression", () => {
+  it("maps screenshot-shaped synthetic headers and parses multiline notes", () => {
+    const { records } = parseCsv(readFileSync(new URL("../fixtures/synthetic-leads.csv", import.meta.url), "utf8"));
+    const mapped = mapCsvHeaders(records[0]);
+    expect(mapped.mapping["Business name"]).toBe("brandName");
+    expect(mapped.mapping["Lead ID"]).toBe("externalLeadId");
+    expect(mapped.mapping["Email (sales-safe)"]).toBe("contactEmail");
+    expect(applyCsvMapping(records[0], records[1], mapped.mapping).brandName).toBe("Sample, Studio");
+    expect(records[1][19]).toBe("First line\nSecond line");
+  });
+  it("suggests mappings even when brand is unknown and allows correction", () => {
+    const headers = ["Organisation", "Email", "Contact Email"];
+    expect(mapCsvHeaders(headers, undefined, false).mapping).toEqual({ Email: "contactEmail" });
+    expect(mapCsvHeaders(headers, { Organisation: "brandName", Email: "contactEmail" }).mapping.Organisation).toBe("brandName");
+    expect(() => mapCsvHeaders(["Business name", " BUSINESS-NAME "])).toThrow(/Duplicate header/);
+  });
+  it("normalizes valid Indian dates without rolling invalid dates forward", () => {
+    expect(normalizeImportDate("15/01/2030")).toBe("2030-01-14T18:30:00.000Z");
+    expect(normalizeImportDate("31/02/2030")).toBe("31/02/2030");
   });
 });

@@ -95,7 +95,7 @@ test("calendar, pipeline, home, inbox and preferences work", async ({ page }) =>
   await page.getByRole("button", { name: "Save preferences" }).click();
   await expect(page.getByText("Saved.")).toBeVisible();
   await page.goto("/trash");
-  await expect(page.getByRole("heading", { name: "Tasks, events, proposals and projects" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Tasks, events, proposals, projects and general notes" })).toBeVisible();
 
   await page.setViewportSize({ width: 390, height: 844 });
   for (const path of ["/", "/tasks", "/pipeline", "/calendar"]) {

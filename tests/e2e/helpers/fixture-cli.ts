@@ -282,8 +282,11 @@ async function main(): Promise<unknown> {
         if (rateKeys.length) {
           await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
         }
-        if (importBatchIds.length) {
-          await prisma.importBatch.deleteMany({ where: { id: { in: importBatchIds } } });
+        if (importBatchIds.length || userIds.length) {
+          await prisma.importBatch.deleteMany({ where: { OR: [
+            ...(importBatchIds.length ? [{ id: { in: importBatchIds } }] : []),
+            ...(userIds.length ? [{ actorId: { in: userIds } }] : []),
+          ] } });
         }
         if (userIds.length) {
           await prisma.user.deleteMany({ where: { id: { in: userIds } } });

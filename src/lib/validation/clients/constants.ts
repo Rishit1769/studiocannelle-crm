@@ -24,7 +24,7 @@ export const LOST_REASONS = [
 ] as const;
 export type LostReasonValue = (typeof LOST_REASONS)[number];
 
-export const CLIENT_VIEWS = ["all", "open", "today", "overdue", "hot", "team-input"] as const;
+export const CLIENT_VIEWS = ["all", "open", "today", "overdue", "upcoming", "pending", "contacted", "uncontacted", "hot", "team-input"] as const;
 export type ClientViewValue = (typeof CLIENT_VIEWS)[number];
 
 export const CLIENT_SORTS = [

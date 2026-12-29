@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { NativeSelect } from "@/components/ui/native-select";
 import { useRef, useState, type ChangeEvent } from "react";
 import Link from "next/link";
-import { CSV_IMPORT_FIELDS, type CsvImportField } from "@/lib/csv";
+import { CSV_IMPORT_FIELDS, mapCsvHeaders, parseCsv, type CsvImportField } from "@/lib/csv";
 import { CSV_LIMITS } from "@/lib/validation/clients/constants";
 import type {
   ImportCommitResponse,
@@ -24,6 +24,7 @@ import {
 
 const FIELD_LABELS: Partial<Record<CsvImportField, string>> = {
   brandName: "Brand name (required)",
+  externalLeadId: "External lead ID",
   website: "Website",
   socialLinks: "Social links",
   industry: "Industry",
@@ -128,10 +129,18 @@ export function ImportClient() {
     setCommitIssues([]);
     setCommitResult(null);
     try {
+      setPreview(null);
+      setConfirmValid(false);
+      setConfirmDuplicates(false);
+      if (!useExplicitMapping) {
+        const suggested = mapCsvHeaders(parseCsv(csv).records[0] ?? [], undefined, false);
+        setHeaders(suggested.headers);
+        setMapping(suggested.mapping);
+      }
       const body: Record<string, unknown> = { csv };
       if (sourceName.trim()) body.sourceName = sourceName.trim();
       if (useExplicitMapping) {
-        const explicit: Record<string, string | null> = {};
+        const explicit: Record<string, string | null> = Object.create(null);
         for (const header of headers) {
           const value = mapping[header] ?? "";
           explicit[header] = value ? value : null;
@@ -144,10 +153,10 @@ export function ImportClient() {
         body,
       );
       setHeaders(res.headers);
-      const nextMapping: Record<string, string> = {};
+      const nextMapping: Record<string, string> = Object.create(null);
       const resMapping = (res.mapping ?? {}) as Record<string, string>;
       for (const header of res.headers) {
-        nextMapping[header] = resMapping[header] ?? "";
+        nextMapping[header] = Object.hasOwn(resMapping, header) ? resMapping[header] : "";
       }
       setMapping(nextMapping);
       setMappingDirty(false);
@@ -176,6 +185,7 @@ export function ImportClient() {
       };
       if (preview.duplicateRowCount > 0) {
         body.confirmDuplicates = confirmDuplicates;
+        body.skipDuplicates = !confirmDuplicates;
       }
       const res = await clientSend<ImportCommitResponse>(
         "/api/clients/import/commit",
@@ -200,10 +210,10 @@ export function ImportClient() {
   const commitDisabled =
     committing ||
     previewing ||
+    mappingDirty ||
     !preview ||
     !confirmValid ||
-    preview.validRowCount === 0 ||
-    (preview.duplicateRowCount > 0 && !confirmDuplicates);
+    preview.validRowCount === 0;
 
   return (
     <div className="space-y-6">
@@ -238,6 +248,7 @@ export function ImportClient() {
             id="import-file"
             type="file"
             accept=".csv,text/csv"
+            disabled={previewing || committing}
             onChange={(event) => void handleFileChange(event)}
             className="block w-full text-sm text-foreground"
           />
@@ -268,6 +279,7 @@ export function ImportClient() {
             id="import-csv-text"
             rows={6}
             value={csvText}
+            disabled={previewing || committing}
             onChange={(event) => handleCsvTextChange(event.target.value)}
             placeholder="Brand Name,Contact Name,Contact Phone,Contact Email,Next Action,Next Action At"
             className="w-full rounded-md border border-border bg-background px-3 py-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -276,16 +288,16 @@ export function ImportClient() {
         <div className="flex flex-wrap items-center gap-2">
           <Button size="none"
             type="button"
-            disabled={previewing}
+            disabled={previewing || committing}
             onClick={() => void runPreview(headers.length > 0)}
             className="min-h-9 rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
           >
             {previewing ? "Previewing…" : preview ? "Re-preview CSV" : "Preview CSV"}
           </Button>
-          {preview && mappingDirty ? (
+          {headers.length > 0 && mappingDirty ? (
             <Button variant="outline" size="none"
               type="button"
-              disabled={previewing}
+              disabled={previewing || committing}
               onClick={() => void runPreview(true)}
               className="min-h-9 rounded-md border border-accent px-3 py-1.5 text-sm font-medium text-accent hover:bg-accent-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
             >
@@ -328,6 +340,7 @@ export function ImportClient() {
                 </label>
                 <NativeSelect
                   id={`import-map-${header}`}
+                  disabled={previewing || committing}
                   value={mapping[header] ?? ""}
                   onChange={(event) => {
                     const value = event.target.value;
@@ -336,7 +349,7 @@ export function ImportClient() {
                   }}
                   className="min-h-9 w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  <option value="">Ignore column</option>
+                  <option value="">Keep as imported detail</option>
                   {CSV_IMPORT_FIELDS.map((field) => (
                     <option key={field} value={field}>
                       {importFieldLabel(field)}
@@ -379,7 +392,7 @@ export function ImportClient() {
                 className="mt-0.5 h-4 w-4 rounded border-border"
               />
               I have reviewed the preview and confirm importing the {preview.validRowCount} valid{" "}
-              {preview.validRowCount === 1 ? "row" : "rows"}. Rows with errors are not imported.
+              {preview.validRowCount === 1 ? "row" : "rows"}. Rows with errors are not imported. Possible duplicates are skipped unless you explicitly override the warnings.
             </label>
             {preview.duplicateRowCount > 0 ? (
               <label className="flex items-start gap-2 text-sm text-foreground">
@@ -389,7 +402,7 @@ export function ImportClient() {
                   onChange={(event) => setConfirmDuplicates(event.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-border"
                 />
-                Override duplicate warnings for the {preview.duplicateRowCount} flagged{" "}
+                Import possible duplicates anyway (otherwise skip) — {preview.duplicateRowCount} flagged{" "}
                 {preview.duplicateRowCount === 1 ? "row" : "rows"}.
               </label>
             ) : null}
@@ -450,7 +463,8 @@ export function ImportClient() {
                 {commitResult.state === "COMPLETED"
                   ? `Import completed: ${commitResult.processedRows} of ${commitResult.totalRows} rows imported`
                   : `Import failed: ${commitResult.processedRows} of ${commitResult.totalRows} rows imported`}
-                {commitResult.failedRows > 0 ? `, ${commitResult.failedRows} failed` : ""}.
+                {commitResult.failedRows > 0 ? `, ${commitResult.failedRows} failed` : ""}
+                {commitResult.skippedRows > 0 ? `, ${commitResult.skippedRows} duplicates skipped` : ""}.
                 {commitResult.retried ? " (Existing batch result returned — retry was idempotent.)" : ""}
               </p>
               {commitResult.importedClientIds.length > 0 ? (
@@ -500,7 +514,7 @@ export function ImportClient() {
             ) : (
               <ul className="space-y-2">
                 {rowsToShow.map((row) => {
-                  const values = Object.entries(row.values ?? {}).filter(
+                  const values = Object.entries({ ...row.importedDetails, ...row.values }).filter(
                     ([, value]) => typeof value === "string" && value.trim() !== "",
                   ) as Array<[string, string]>;
                   return (

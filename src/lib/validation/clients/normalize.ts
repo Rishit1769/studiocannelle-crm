@@ -24,5 +24,11 @@ export function isLikelyEmail(raw: string): boolean {
 
 export function isLikelyPhone(raw: string): boolean {
   const digits = normalizePhone(raw);
-  return digits.length >= 6 && digits.length <= 20;
+  return /^(?:\+|\(\+)?[\d\s().-]+$/.test(raw.trim()) && digits.length >= 6 && digits.length <= 20;
+}
+
+/** Match common Indian mobile dialing forms without rewriting stored phone values. */
+export function phoneDuplicateVariants(digits: string): string[] {
+  const local = /^(?:0091|91|0)?([6-9]\d{9})$/.exec(digits)?.[1];
+  return local ? [local, `91${local}`, `0091${local}`, `0${local}`] : [digits];
 }

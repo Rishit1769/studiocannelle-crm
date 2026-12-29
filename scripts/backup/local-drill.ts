@@ -545,6 +545,8 @@ async function seedSyntheticSource(
       data: {
         id: clientId,
         clientCode: "CL-9001",
+        externalLeadId: `synthetic-${runId}`,
+        importedDetails: { "My notes": "Synthetic lead note" },
         brandName: `${marker} Alpha`,
         normalizedBrandName: `${marker} alpha`.toLowerCase(),
         stage: "NEW",
@@ -575,6 +577,8 @@ async function seedSyntheticSource(
         deletedById: activeUserId,
       },
     });
+    await tx.generalNote.create({ data: { clientId, authorId: activeUserId, body: "Synthetic shared note" } });
+    await tx.followUpCompletion.create({ data: { clientId, actorId: activeUserId, dueAt: now, completedAt: now, action: "Synthetic completed follow-up" } });
     await tx.contact.create({
       data: {
         id: contactId,

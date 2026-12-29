@@ -11,7 +11,7 @@ test("call pages redirect unauthenticated visitors to sign-in", async ({ page })
   }
 });
 
-test("call API endpoints deny unauthenticated access without leaking data", async ({ request }) => {
+test("call API endpoints deny unauthenticated access without leaking data", async ({ request, baseURL }) => {
   for (const path of [
     "/api/calls",
     "/api/calls?unseen=true",
@@ -27,7 +27,7 @@ test("call API endpoints deny unauthenticated access without leaking data", asyn
   }
 
   const mutation = await request.post("/api/calls", {
-    headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3100" },
+    headers: { "Content-Type": "application/json", Origin: baseURL ?? "http://127.0.0.1:3100" },
     data: {},
   });
   expect(mutation.status()).toBe(401);

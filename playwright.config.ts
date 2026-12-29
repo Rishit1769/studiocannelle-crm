@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { defineConfig, devices } from "@playwright/test";
+import { assertSafeTestDatabaseUrl } from "./scripts/test-db/guard";
 import { getTestDatabaseUrl } from "./tests/integration/helpers/test-db";
 
 // Guarded isolated test database only: refuses anything that is not a
@@ -11,8 +12,14 @@ const testAuthSecret = randomBytes(32).toString("hex");
 // the built Worker under `wrangler dev`). E2E_RUNTIME_DATABASE_URL runs the app
 // with a narrower database login than the one used for fixtures and migrations.
 const externalURL = process.env.E2E_BASE_URL;
+if (externalURL) {
+  const url = new URL(externalURL);
+  if (!["http:", "https:"].includes(url.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || url.username || url.password) {
+    throw new Error("E2E_BASE_URL must target a loopback test application.");
+  }
+}
 const baseURL = externalURL ?? "http://127.0.0.1:3100";
-const runtimeDatabaseUrl = process.env.E2E_RUNTIME_DATABASE_URL ?? testDatabaseUrl;
+const runtimeDatabaseUrl = assertSafeTestDatabaseUrl(process.env.E2E_RUNTIME_DATABASE_URL ?? testDatabaseUrl);
 
 const inheritedEnv = Object.fromEntries(
   Object.entries(process.env).filter(
@@ -46,6 +53,8 @@ export default defineConfig({
     env: {
       ...inheritedEnv,
       DATABASE_URL: runtimeDatabaseUrl,
+      DIRECT_DATABASE_URL: testDatabaseUrl,
+      CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: runtimeDatabaseUrl,
       AUTH_SECRET: testAuthSecret,
       APP_BASE_URL: baseURL,
       NODE_ENV: "production",

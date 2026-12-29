@@ -42,6 +42,7 @@ export type HomeOverview = {
     unreadCallNotes: number;
     needsTeamInput: number;
   };
+  contactOverview: { total: number; attended: number; uncontacted: number; pending: number; upcoming: number; completed: number };
   links: {
     today: string;
     overdue: string;
@@ -62,7 +63,7 @@ export type HomeOverview = {
 
 const OPEN_STAGE_FILTER = { notIn: ["WON", "LOST"] };
 
-const ACTIVITY_ENTITY_TYPES = ["Client", "Contact", "CallLog", "Comment"];
+const ACTIVITY_ENTITY_TYPES = ["Client", "Contact", "CallLog", "Comment", "GeneralNote", "Task", "TaskComment", "Event", "Proposal", "Project", "Milestone"];
 
 function mapFollowUp(row: {
   id: string;
@@ -132,6 +133,10 @@ export async function getHomeOverview(
     overdueRows,
     stageGroups,
     activityRows,
+    attended,
+    pending,
+    upcoming,
+    completed,
   ] = await Promise.all([
     db.client.count({ where: todayWhere }),
     db.client.count({ where: overdueWhere }),
@@ -190,6 +195,10 @@ export async function getHomeOverview(
         actor: { select: { name: true } },
       },
     }),
+    db.client.count({ where: { ...baseClientWhere, callLogs: { some: { deletedAt: null } } } }),
+    db.client.count({ where: { ...openClientWhere, nextActionAt: { not: null } } }),
+    db.client.count({ where: { ...openClientWhere, nextActionAt: { gte: todayEnd } } }),
+    db.followUpCompletion.count({ where: { client: baseClientWhere } }),
   ]);
 
   const countByStage = new Map<string, number>();
@@ -245,6 +254,7 @@ export async function getHomeOverview(
       unreadCallNotes: Number(unreadCallNotes ?? 0),
       needsTeamInput: Number(needsTeamInput ?? 0),
     },
+    contactOverview: { total: stageSnapshot.reduce((sum, row) => sum + row.count, 0), attended, uncontacted: stageSnapshot.reduce((sum, row) => sum + row.count, 0) - attended, pending, upcoming, completed },
     links,
     todayItems: (todayRows as Parameters<typeof mapFollowUp>[0][]).map(mapFollowUp),
     overdueItems: (overdueRows as Parameters<typeof mapFollowUp>[0][]).map(mapFollowUp),

@@ -9,11 +9,15 @@ export function PasswordSetupForm({
   token,
   submitLabel,
   successMessage,
+  continueHref = "/sign-in",
+  continueLabel = "Continue to sign in",
 }: {
-  endpoint: "/api/auth/activate" | "/api/auth/recover";
-  token: string;
+  endpoint: "/api/auth/activate" | "/api/auth/recover" | "/api/auth/change-password";
+  token?: string;
   submitLabel: string;
   successMessage: string;
+  continueHref?: string;
+  continueLabel?: string;
 }) {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -53,8 +57,8 @@ export function PasswordSetupForm({
     return (
       <div className="space-y-3" role="status">
         <p className="text-sm">{successMessage}</p>
-        <a className="text-sm underline underline-offset-4" href="/sign-in">
-          Continue to sign in
+        <a className="text-sm underline underline-offset-4" href={continueHref}>
+          {continueLabel}
         </a>
       </div>
     );

@@ -25,3 +25,8 @@ blob-report/
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+
+# Private acceptance fixtures
+/test-data/
+/tests/fixtures/Studio_Cannelle_Master_Leads*.csv
+Studio_Cannelle_Master_Leads*.csv

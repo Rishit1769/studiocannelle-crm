@@ -2,6 +2,7 @@ import {
   applyCsvMapping,
   isBlankCsvRecord,
   mapCsvHeaders,
+  normalizeImportDate,
   parseCsv,
   CsvParseError,
   type CsvHeaderMapping,
@@ -14,6 +15,7 @@ import {
   normalizeBrandName,
   normalizeEmail,
   normalizePhone,
+  phoneDuplicateVariants,
   type CreateClientInput,
   type ServiceKey,
 } from "@/lib/validation/clients";
@@ -41,6 +43,7 @@ export type ImportPreviewRow = {
   errors: ImportRowError[];
   duplicateWarnings: DuplicateWarning[];
   valid: boolean;
+  importedDetails?: Record<string, string>;
 };
 
 export type ImportPreviewResponse = {
@@ -62,6 +65,7 @@ export type ImportCommitResponse = {
   totalRows: number;
   processedRows: number;
   failedRows: number;
+  skippedRows: number;
   importedClientIds: string[];
   errors: ImportRowError[];
   duplicateWarnings: DuplicateWarning[];
@@ -77,6 +81,7 @@ type ImportBatchStoredMetadata = {
     state?: "COMPLETED" | "FAILED";
     processedRows?: number;
     failedRows?: number;
+    skippedRows?: number;
     clientIds?: string[];
   };
 };
@@ -139,6 +144,7 @@ function buildClientPayloadFromFields(
   validationDb: ClientsDb | null,
 ): { input?: CreateClientInput; errors: ImportRowError[] } {
   const errors: ImportRowError[] = [];
+  if ((fields.externalLeadId?.length ?? 0) > 191) errors.push({ rowNumber, field: "externalLeadId", code: "VALUE_TOO_LONG", message: "External lead ID exceeds 191 characters." });
   const payload: Record<string, unknown> = {};
 
   const brandName = fields.brandName?.trim() ?? "";
@@ -177,7 +183,7 @@ function buildClientPayloadFromFields(
       });
       continue;
     }
-    payload[key] = raw;
+    payload[key] = field === "nextActionAt" ? normalizeImportDate(raw) : raw;
   }
 
   if (fields.socialLinks?.trim()) {
@@ -195,7 +201,7 @@ function buildClientPayloadFromFields(
   }
 
   if (fields.currency?.trim()) payload.currency = fields.currency.trim();
-  if (fields.stage?.trim()) payload.stage = fields.stage.trim().toUpperCase();
+  if (fields.stage?.trim()) payload.stage = fields.stage.trim().toUpperCase().replace(/[\s-]+/g, "_");
   if (fields.priority?.trim()) payload.priority = fields.priority.trim().toUpperCase();
   if (fields.lostReason?.trim()) payload.lostReason = fields.lostReason.trim().toUpperCase();
 
@@ -287,7 +293,7 @@ function buildClientPayloadFromFields(
     if (selections.length > 0) payload.services = selections;
   }
 
-  const contactName = fields.contactName?.trim() ?? "";
+  const contactName = fields.contactName?.trim() || (fields.contactPhone?.trim() || fields.contactEmail?.trim() ? brandName : "");
   const contactTitle = fields.contactTitle?.trim() ?? "";
   const contactPhone = fields.contactPhone?.trim() ?? "";
   const contactEmail = fields.contactEmail?.trim() ?? "";
@@ -399,7 +405,7 @@ async function computeRowDuplicates(
   };
 
   addBatchWarning("brand", brandNormalized, batchSeen.brand.get(brandNormalized));
-  for (const phone of phones) addBatchWarning("phone", phone, batchSeen.phone.get(phone));
+  for (const phone of phones) addBatchWarning("phone", phone, phoneDuplicateVariants(phone).map((variant) => batchSeen.phone.get(variant)).find((row) => row !== undefined));
   for (const email of emails) addBatchWarning("email", email, batchSeen.email.get(email));
 
   if (!batchSeen.brand.has(brandNormalized)) batchSeen.brand.set(brandNormalized, rowNumber);
@@ -450,6 +456,7 @@ async function parseAndValidateImport(
     phone: new Map<string, number>(),
     email: new Map<string, number>(),
   };
+  const externalIds = new Set<string>();
   const rows: ImportPreviewRow[] = [];
   let skippedBlankRows = 0;
 
@@ -462,6 +469,11 @@ async function parseAndValidateImport(
       continue;
     }
     const values = applyCsvMapping(headers, record, mapping);
+    const importedDetails = Object.fromEntries(headers.flatMap((header, i) => !Object.hasOwn(mapping, header) && record[i]?.trim() ? [[header, record[i].trim()]] : []));
+    if (record.length !== headers.length) {
+      rows.push({ rowNumber, values, errors: [{ rowNumber, field: "row", code: "CSV_COLUMN_COUNT", message: `Expected ${headers.length} columns; found ${record.length}.` }], duplicateWarnings: [], valid: false });
+      continue;
+    }
     const { input, errors } = buildClientPayloadFromFields(
       values,
       rowNumber,
@@ -469,6 +481,11 @@ async function parseAndValidateImport(
       now,
       db,
     );
+    const externalId = values.externalLeadId?.trim();
+    if (externalId && (externalIds.has(externalId.toLowerCase()) || await db.client.findUnique({ where: { externalLeadId: externalId }, select: { id: true } }))) {
+      errors.push({ rowNumber, field: "externalLeadId", code: "DUPLICATE_EXTERNAL_ID", message: "External lead ID already exists in this file or workspace." });
+    }
+    if (externalId && errors.length === 0) externalIds.add(externalId.toLowerCase());
     let duplicateWarnings: DuplicateWarning[] = [];
     if (input && errors.length === 0) {
       duplicateWarnings = await computeRowDuplicates(db, input, rowNumber, batchSeen);
@@ -476,6 +493,7 @@ async function parseAndValidateImport(
     rows.push({
       rowNumber,
       values,
+      importedDetails,
       errors,
       duplicateWarnings,
       valid: errors.length === 0,
@@ -549,6 +567,7 @@ function storedResult(batch: {
     totalRows: batch.totalRows,
     processedRows: batch.processedRows,
     failedRows: batch.failedRows,
+    skippedRows: result.skippedRows ?? 0,
     importedClientIds: result.clientIds ?? [],
     errors: Array.isArray(batch.errors) ? (batch.errors as ImportRowError[]) : [],
     duplicateWarnings: [],
@@ -564,12 +583,15 @@ export async function commitClientImport(
     csv: string;
     confirm: true;
     confirmDuplicates?: boolean;
+    skipDuplicates?: boolean;
   },
   options: { now?: Date } = {},
 ): Promise<ImportCommitResponse> {
   const now = options.now ?? new Date();
 
   return db.$transaction(async (tx: ClientsDb) => {
+    // Serialize import commits before duplicate queries take their snapshot.
+    await tx.$executeRaw`INSERT INTO ClientCodeSequence (id, lastValue, updatedAt) VALUES ('client', 0, CURRENT_TIMESTAMP(3)) ON DUPLICATE KEY UPDATE id = id`;
     const locked = await tx.$queryRaw`
       SELECT id FROM ImportBatch WHERE id = ${input.batchId} AND actorId = ${actor.userId} FOR UPDATE
     `;
@@ -619,8 +641,9 @@ export async function commitClientImport(
     );
 
     const errors: ImportRowError[] = [];
-    const validRows: Array<{ rowNumber: number; input: CreateClientInput }> = [];
+    const validRows: Array<{ rowNumber: number; input: CreateClientInput; externalLeadId?: string; importedDetails?: Record<string, string> }> = [];
     const unconfirmedDuplicates: DuplicateWarning[] = [];
+    let skippedRows = 0;
     const admins = await loadActiveAdmins(tx);
 
     // Two-pass inside the transaction: first revalidate and collect warnings so
@@ -628,6 +651,11 @@ export async function commitClientImport(
     for (const row of parsed.rows) {
       if (row.errors.length > 0) {
         errors.push(...row.errors);
+        continue;
+      }
+      if (row.duplicateWarnings.length > 0 && input.skipDuplicates) {
+        skippedRows += 1;
+        errors.push({ rowNumber: row.rowNumber, field: "row", code: "DUPLICATE_SKIPPED", message: "Skipped possible duplicate." });
         continue;
       }
       if (row.duplicateWarnings.length > 0 && input.confirmDuplicates !== true) {
@@ -640,7 +668,7 @@ export async function commitClientImport(
         errors.push(...rebuilt.errors);
         continue;
       }
-      validRows.push({ rowNumber: row.rowNumber, input: rebuilt.input });
+      validRows.push({ rowNumber: row.rowNumber, input: rebuilt.input, externalLeadId: row.values.externalLeadId, importedDetails: row.importedDetails });
     }
 
     if (unconfirmedDuplicates.length > 0) {
@@ -656,40 +684,26 @@ export async function commitClientImport(
     if (validRows.length > 0) {
       await ensureServiceCatalog(tx);
       for (const row of validRows) {
-        try {
-          const clientId = await createClientWithinTransaction(
-            tx,
-            actor,
-            {
-              ...row.input,
-              confirmDuplicate: input.confirmDuplicates === true,
-            },
-            { now },
-          );
-          importedIds.push(clientId);
-        } catch (error) {
-          if (error instanceof ClientServiceError) {
-            errors.push({
-              rowNumber: row.rowNumber,
-              field: typeof error.details?.field === "string" ? error.details.field : "row",
-              code: error.code,
-              message: error.message,
-            });
-          } else {
-            throw error;
-          }
-        }
+        const clientId = await createClientWithinTransaction(
+          tx,
+          actor,
+          { ...row.input, confirmDuplicate: input.confirmDuplicates === true },
+          { now },
+        );
+        await tx.client.update({ where: { id: clientId }, data: { externalLeadId: row.externalLeadId || null, importedDetails: row.importedDetails ?? {} } });
+        importedIds.push(clientId);
       }
     }
 
-    const state: "COMPLETED" | "FAILED" = importedIds.length > 0 ? "COMPLETED" : "FAILED";
-    const failedRows = parsed.rows.length - importedIds.length;
+    const state: "COMPLETED" | "FAILED" = importedIds.length > 0 || skippedRows > 0 ? "COMPLETED" : "FAILED";
+    const failedRows = parsed.rows.length - importedIds.length - skippedRows;
     const nextMetadata: ImportBatchStoredMetadata = {
       ...metadata,
       importResult: {
         state,
         processedRows: importedIds.length,
         failedRows,
+        skippedRows,
         clientIds: importedIds,
       },
     };
@@ -716,6 +730,7 @@ export async function commitClientImport(
           totalRows: parsed.rows.length,
           processedRows: importedIds.length,
           failedRows,
+          skippedRows,
         },
       },
     });
@@ -726,10 +741,11 @@ export async function commitClientImport(
       totalRows: parsed.rows.length,
       processedRows: importedIds.length,
       failedRows,
+      skippedRows,
       importedClientIds: importedIds,
       errors,
       duplicateWarnings: [],
       retried: false,
     };
-  });
+  }, { maxWait: 10000, timeout: 60000 });
 }

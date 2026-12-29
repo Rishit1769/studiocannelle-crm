@@ -162,6 +162,7 @@ describe("admin bootstrap", () => {
       users.forEach((u) => {
         expect(u.state).toBe("PENDING");
         expect(u.role).toBe("ADMIN");
+        expect(u.mustChangePassword).toBe(false);
         expect(u.passwordHash).toBeNull();
         expect(u.email).toBe(u.email.toLowerCase());
         track(c, u);
@@ -1043,7 +1044,7 @@ describe("recovery, reset and sign-out safety", () => {
 });
 
 describe("admin member lifecycle and last-admin safeguard", () => {
-  it("adds a pending member with explicit normalized identity", async () => {
+  it("adds a pending member without credentials with explicit normalized identity", async () => {
     const c = newCleanup();
     const email = syntheticEmail("add");
     c.emails.add(email);
@@ -1052,6 +1053,8 @@ describe("admin member lifecycle and last-admin safeguard", () => {
       track(c, added);
       expect(added.email).toBe(email);
       expect(added.state).toBe("PENDING");
+      expect(added.mustChangePassword).toBe(false);
+      expect(added.passwordHash).toBeNull();
       expect(added.role).toBe("ADMIN");
       await expect(addMember(prisma, { name: "Duplicate", email })).rejects.toBeInstanceOf(
         AuthServiceError,

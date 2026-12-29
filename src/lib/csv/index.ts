@@ -1,3 +1,4 @@
+import { DateTime } from "luxon";
 import { CSV_LIMITS } from "@/lib/validation/clients/constants";
 
 export class CsvParseError extends Error {
@@ -187,6 +188,7 @@ export function serializeCsv(
 
 export const CSV_IMPORT_FIELDS = [
   "brandName",
+  "externalLeadId",
   "website",
   "socialLinks",
   "industry",
@@ -219,6 +221,10 @@ export const REQUIRED_CSV_FIELDS: CsvImportField[] = ["brandName"];
 
 const HEADER_ALIASES: Record<string, CsvImportField> = {
   brandname: "brandName",
+  businessname: "brandName",
+  leadid: "externalLeadId",
+  externalleadid: "externalLeadId",
+  companyname: "brandName",
   brand: "brandName",
   client: "brandName",
   clientname: "brandName",
@@ -231,7 +237,11 @@ const HEADER_ALIASES: Record<string, CsvImportField> = {
   city: "city",
   source: "source",
   leadsource: "source",
+  foundin: "source",
+  district: "city",
+  category: "industry",
   stage: "stage",
+  status: "stage",
   priority: "priority",
   owneremail: "ownerEmail",
   owner: "ownerEmail",
@@ -255,6 +265,9 @@ const HEADER_ALIASES: Record<string, CsvImportField> = {
   phone: "contactPhone",
   contactemail: "contactEmail",
   email: "contactEmail",
+  emailsalessafe: "contactEmail",
+  nextfollowup: "nextActionAt",
+  whattopitch: "nextAction",
   services: "services",
   service: "services",
   serviceotherdetail: "serviceOtherDetail",
@@ -265,7 +278,7 @@ export function normalizeCsvHeader(header: string): string {
   return header
     .trim()
     .toLowerCase()
-    .replace(/[\s_-]+/g, "");
+    .replace(/[^\p{L}\p{N}]/gu, "");
 }
 
 export type CsvHeaderMapping = Record<string, CsvImportField>;
@@ -277,17 +290,22 @@ export type CsvHeaderMapping = Record<string, CsvImportField>;
 export function mapCsvHeaders(
   rawHeaders: string[],
   explicitMapping?: Record<string, string | null>,
+  requireBrand = true,
 ): { headers: string[]; mapping: CsvHeaderMapping } {
   const headers = rawHeaders.map((header) => header.trim());
   const seenHeaders = new Set<string>();
+  const seenNormalized = new Set<string>();
   for (const header of headers) {
-    if (seenHeaders.has(header)) {
+    const normalized = normalizeCsvHeader(header);
+    if (!normalized) throw new CsvParseError("CSV_INVALID_HEADER", "CSV contains an empty header.");
+    if (seenNormalized.has(normalized)) {
       throw new CsvParseError("CSV_DUPLICATE_HEADER", `Duplicate header "${header}".`);
     }
     seenHeaders.add(header);
+    seenNormalized.add(normalized);
   }
 
-  const mapping: CsvHeaderMapping = {};
+  const mapping: CsvHeaderMapping = Object.create(null);
   const usedFields = new Set<CsvImportField>();
 
   if (explicitMapping) {
@@ -316,20 +334,15 @@ export function mapCsvHeaders(
   } else {
     for (const header of headers) {
       const field = HEADER_ALIASES[normalizeCsvHeader(header)];
-      if (!field) continue;
-      if (usedFields.has(field)) {
-        throw new CsvParseError(
-          "CSV_MAPPING_INVALID",
-          `Header "${header}" maps to a field that is already mapped.`,
-        );
-      }
+      if (!field || !Object.hasOwn(HEADER_ALIASES, normalizeCsvHeader(header))) continue;
+      if (usedFields.has(field)) continue;
       mapping[header] = field;
       usedFields.add(field);
     }
   }
 
   for (const required of REQUIRED_CSV_FIELDS) {
-    if (!usedFields.has(required)) {
+    if (requireBrand && !usedFields.has(required)) {
       throw new CsvParseError(
         "CSV_MAPPING_INVALID",
         `Required field "${required}" must be mapped to a CSV column.`,
@@ -348,7 +361,7 @@ export function applyCsvMapping(
   const result: Partial<Record<CsvImportField, string>> = {};
   headerRow.forEach((rawHeader, columnIndex) => {
     const header = rawHeader.trim();
-    const field = mapping[header];
+    const field = Object.hasOwn(mapping, header) ? mapping[header] : undefined;
     if (!field) return;
     result[field] = (record[columnIndex] ?? "").trim();
   });
@@ -357,4 +370,15 @@ export function applyCsvMapping(
 
 export function isBlankCsvRecord(record: string[]): boolean {
   return record.every((cell) => cell.trim().length === 0);
+}
+
+/** Date-only lead-sheet values use midnight in the studio's business timezone. */
+export function normalizeImportDate(value: string): string {
+  const text = value.trim();
+  const formats = ["yyyy-MM-dd", "d/M/yyyy", "d-M-yyyy", "d MMM yyyy", "d MMMM yyyy", "yyyy-MM-dd HH:mm", "d/M/yyyy HH:mm"];
+  for (const format of formats) {
+    const date = DateTime.fromFormat(text, format, { zone: "Asia/Kolkata", locale: "en-IN" });
+    if (date.isValid) return date.toUTC().toISO()!;
+  }
+  return text;
 }

@@ -13,6 +13,8 @@ import {
 type ExportRow = {
   id: string;
   clientCode: string;
+  externalLeadId: string | null;
+  importedDetails: unknown;
   brandName: string;
   website: string | null;
   socialLinks: unknown;
@@ -74,6 +76,8 @@ const EXPORT_HEADERS = [
   "Do Not Contact Reason",
   "Created At",
   "Updated At",
+  "External Lead ID",
+  "Imported Details",
 ];
 
 const EXPORT_BATCH_SIZE = 100;
@@ -128,6 +132,8 @@ function rowToCells(row: ExportRow): string[] {
     row.doNotContactReason ?? "",
     iso(row.createdAt),
     iso(row.updatedAt),
+    row.externalLeadId ?? "",
+    row.importedDetails ? JSON.stringify(row.importedDetails) : "",
   ];
 }
 

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
@@ -10,7 +11,11 @@ import {
   createClient,
   getClientDetail,
   listClients,
+  updateClient,
 } from "@/server/services/clients";
+import { softDeleteWork, restoreWork } from "@/server/services/work/trash";
+import { getCalendar } from "@/server/services/work/events";
+import { createNote, listNotes, updateNote } from "@/server/services/work/notes";
 import { issueSession } from "@/server/auth/session";
 import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
 import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
@@ -583,6 +588,44 @@ describe("CSV import preview and commit", () => {
     return `${header}\r\n${rows.join("\r\n")}\r\n`;
   }
 
+  it("imports the screenshot-shaped synthetic fixture, preserves unmapped details and rejects repeat lead IDs", async () => {
+    const actor = await makeUser("synthetic-import");
+    const tag = randomUUID();
+    const fixture = readFileSync(new URL("../fixtures/synthetic-leads.csv", import.meta.url), "utf8");
+    const csv = fixture.replace("My notes\n", "My notes,Owner Email\n").replace("SYN-001", tag).trimEnd() + `,${actor.email}\n`;
+    const cookie = await cookieFor(actor.id);
+    const preview = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }));
+    expect(preview.status).toBe(200);
+    const batch = await preview.json();
+    expect(batch.validRowCount).toBe(1);
+    const commit = await importCommitRoute(jsonRequest("/api/clients/import/commit", { method: "POST", cookie, body: { csv, batchId: batch.batchId, confirm: true, skipDuplicates: true } }));
+    expect(commit.status).toBe(200);
+    const result = await commit.json();
+    expect(result.processedRows).toBe(1);
+    const id = result.importedClientIds[0];
+    createdClientIds.add(id);
+    const detail = await getClientDetail(prisma, id);
+    expect(detail.client.externalLeadId).toBe(tag);
+    expect(detail.client.importedDetails).toMatchObject({ "My notes": "First line\nSecond line", "Area group": "North" });
+    const repeat = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }));
+    expect((await repeat.json()).rows[0].errors).toContainEqual(expect.objectContaining({ code: "DUPLICATE_EXTERNAL_ID" }));
+    const malformed = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv: "Business name,Phone\nExtra,123,extra" } }));
+    expect((await malformed.json()).rows[0].errors).toContainEqual(expect.objectContaining({ code: "CSV_COLUMN_COUNT" }));
+    const invalidCsv = `Business name,Phone,Owner,Next Action,Next Action At\nInvalid date,123456abc,${actor.email},Call,31/02/2030`;
+    const invalid = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv: invalidCsv } }));
+    expect((await invalid.json()).rows[0].errors).toEqual(expect.arrayContaining([expect.objectContaining({ field: "contactPhone" }), expect.objectContaining({ field: "nextActionAt" })]));
+
+    const raceCsv = `Business name,Lead ID,Owner,Next Action,Next Action At\nConcurrent ${tag},${tag}-race,${actor.email},Call,2030-01-01T10:00:00.000Z`;
+    const racePreviews = await Promise.all([1, 2].map(() => importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv: raceCsv } }))));
+    const raceBatches = await Promise.all(racePreviews.map((response) => response.json()));
+    const raceCommits = await Promise.all(raceBatches.map((batch) => importCommitRoute(jsonRequest("/api/clients/import/commit", { method: "POST", cookie, body: { csv: raceCsv, batchId: batch.batchId, confirm: true, skipDuplicates: true } }))));
+    const raceResults = await Promise.all(raceCommits.map((response) => response.json()));
+    for (const raceResult of raceResults) for (const clientId of raceResult.importedClientIds ?? []) createdClientIds.add(clientId);
+    expect(raceCommits.map((response) => response.status)).toEqual([200, 200]);
+    expect(raceResults.reduce((total, result) => total + result.processedRows, 0)).toBe(1);
+    expect(await prisma.client.count({ where: { externalLeadId: `${tag}-race` } })).toBe(1);
+  });
+
   it("previews without client writes, requires duplicate confirmation, commits transactionally and retries idempotently", async () => {
     const actor = await makeUser("importer");
     const tag = randomUUID().slice(0, 8);
@@ -714,6 +757,12 @@ describe("CSV import preview and commit", () => {
     expect(retried.retried).toBe(true);
     expect(retried.importedClientIds).toEqual(committed.importedClientIds);
     expect(await prisma.client.count({ where: { brandName: alphaBrand } })).toBe(1);
+    const repeat = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }));
+    const repeatBatch = await repeat.json();
+    const skipped = await importCommitRoute(jsonRequest("/api/clients/import/commit", { method: "POST", cookie, body: { batchId: repeatBatch.batchId, csv, confirm: true, skipDuplicates: true } }));
+    expect(skipped.status).toBe(200);
+    expect(await skipped.json()).toMatchObject({ state: "COMPLETED", processedRows: 0, skippedRows: 2, failedRows: 2 });
+    expect(await prisma.client.count({ where: { brandName: alphaBrand } })).toBe(1);
   });
 });
 
@@ -817,5 +866,30 @@ describe("CSV export", () => {
     expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("Export Active");
     expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("export@example.test");
     expect(won.client.id).toBeTruthy();
+  });
+});
+
+
+describe("shared general notes and follow-up completion", () => {
+  it("shares notes, guards edits and completes the current follow-up with a new action", async () => {
+    const a = await makeUser("notes-a");
+    const b = await makeUser("notes-b");
+    const { client } = await makeClient(a.id, `Notes ${randomUUID()}`);
+    const note = await createNote(prisma, { userId: a.id }, { clientId: client.id, body: "Synthetic note" });
+    expect((await listNotes(prisma, client.id)).notes[0].author.name).toBe(a.name);
+    await updateNote(prisma, { userId: b.id }, note.id, { body: "Edited by colleague", expectedVersion: 0 });
+    await expect(updateNote(prisma, { userId: a.id }, note.id, { body: "Stale", expectedVersion: 0 })).rejects.toMatchObject({ code: "STALE_VERSION" });
+    await softDeleteWork(prisma, { userId: b.id }, "GeneralNote", note.id, 1);
+    expect((await listNotes(prisma, client.id)).total).toBe(0);
+    await restoreWork(prisma, { userId: a.id }, "GeneralNote", note.id, 2);
+    expect((await listNotes(prisma, client.id)).notes[0].body).toBe("Edited by colleague");
+    const detail = await updateClient(prisma, { userId: b.id }, client.id, { expectedVersion: client.version, nextAction: "Send recap", nextActionAt: new Date(IMPORT_FUTURE_ISO) }, { completeFollowUp: true });
+    expect(detail.client.nextAction).toBe("Send recap");
+    const calendar = await getCalendar(prisma, { userId: a.id }, { from: new Date("2029-12-31T00:00:00Z"), to: new Date("2030-01-03T00:00:00Z"), clientId: client.id });
+    expect(calendar.items).toContainEqual(expect.objectContaining({ kind: "followup", clientId: client.id, startsAt: new Date(IMPORT_FUTURE_ISO) }));
+    expect(await prisma.followUpCompletion.count({ where: { clientId: client.id, actorId: b.id } })).toBe(1);
+    expect(detail.client.activity.map((entry) => entry.action)).toContain("note.updated");
+    await expect(updateClient(prisma, { userId: a.id }, client.id, { expectedVersion: client.version, nextAction: "Duplicate", nextActionAt: new Date(IMPORT_FUTURE_ISO) }, { completeFollowUp: true })).rejects.toMatchObject({ code: "STALE_VERSION" });
+    expect(await prisma.followUpCompletion.count({ where: { clientId: client.id } })).toBe(1);
   });
 });

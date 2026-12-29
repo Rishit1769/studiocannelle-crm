@@ -470,6 +470,7 @@ describe("workspace Home overview", () => {
 
     const shared = await getHomeOverview(prisma, { userId: user.id }, { now, scope: "shared" });
     expect(shared.timeZone).toBe("Asia/Kolkata");
+    expect(shared.contactOverview).toMatchObject({ total: 8, attended: 3, uncontacted: 5, upcoming: 1, completed: 0 });
     expect(shared.counts).toEqual({
       followUpsToday: 2,
       overdue: 1,

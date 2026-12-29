@@ -105,6 +105,8 @@ model User {
   state        UserState @default(PENDING)
   timezone     String    @default("Asia/Kolkata") @db.VarChar(64)
   passwordHash String?   @db.VarChar(512)
+  /// Legacy forced-password-change flag; blocks access until changed.
+  mustChangePassword Boolean @default(false)
   invitedAt    DateTime? @db.DateTime(3)
   activatedAt  DateTime? @db.DateTime(3)
   createdAt    DateTime  @default(now()) @db.DateTime(3)
@@ -122,6 +124,8 @@ model User {
   callLogs               CallLog[]          @relation("CallLogAuthor")
   deletedCallLogs        CallLog[]          @relation("CallLogDeletedBy")
   callDrafts             CallDraft[]
+  generalNotes           GeneralNote[]
+  followUpCompletions    FollowUpCompletion[]
   noteReads              NoteRead[]
   comments               Comment[]          @relation("CommentAuthor")
   deletedComments        Comment[]          @relation("CommentDeletedBy")
@@ -224,6 +228,8 @@ model ClientCodeSequence {
 model Client {
   id                  String      @id @default(cuid())
   clientCode          String      @unique @db.VarChar(16)
+  externalLeadId      String?     @unique @db.VarChar(191)
+  importedDetails     Json?
   brandName           String      @db.VarChar(200)
   normalizedBrandName String      @db.VarChar(200)
   website             String?     @db.VarChar(500)
@@ -261,6 +267,8 @@ model Client {
 
   contacts       Contact[]
   clientServices ClientService[]
+  generalNotes   GeneralNote[]
+  followUpCompletions FollowUpCompletion[]
   callLogs       CallLog[]
   callDrafts     CallDraft[]
   stageHistory   StageHistory[]
@@ -1009,4 +1017,35 @@ model Invoice {
   @@index([clientId])
   @@index([projectId])
   @@index([status, dueOn])
+}
+
+model GeneralNote {
+  id        String   @id @default(cuid())
+  clientId  String?
+  authorId  String?
+  body      String   @db.Text
+  version   Int      @default(0)
+  deletedAt DateTime? @db.DateTime(3)
+  deletedById String?
+  createdAt DateTime @default(now()) @db.DateTime(3)
+  updatedAt DateTime @updatedAt @db.DateTime(3)
+  client    Client?  @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  @@index([clientId, createdAt])
+  @@index([authorId])
+  @@index([deletedAt])
+}
+
+model FollowUpCompletion {
+  id          String   @id @default(cuid())
+  clientId    String
+  actorId     String?
+  dueAt       DateTime @db.DateTime(3)
+  completedAt DateTime @default(now()) @db.DateTime(3)
+  action      String   @db.Text
+  client      Client   @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  actor       User?    @relation(fields: [actorId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  @@index([clientId, completedAt])
+  @@index([completedAt])
+  @@index([actorId])
 }

@@ -11,6 +11,7 @@ import { generateOpaqueToken, hashAuthToken } from "@/server/auth/tokens";
 import { hashPassword } from "@/server/auth/password";
 import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
 import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+import { POST as changePasswordRoute } from "@/app/api/auth/change-password/route";
 import { POST as activateRoute } from "@/app/api/auth/activate/route";
 import { POST as signInRoute } from "@/app/api/auth/sign-in/route";
 import { GET as clientsListRoute, POST as clientsCreateRoute } from "@/app/api/clients/route";
@@ -295,6 +296,23 @@ describe("Phase 1 acceptance — four equal pinned admins on an isolated fresh d
       expect(activated.role).toBe("ADMIN");
       expect(activated.activatedAt).not.toBeNull();
       expect(activated.passwordHash).toMatch(/^pbkdf2_sha256\$600000\$/);
+
+      // Preserve regression coverage for legacy accounts already flagged for a forced change.
+      const temporary = `Legacy-${randomBytes(16).toString("base64url")}9!aA`;
+      await prisma.user.update({ where: { id: identity.userId }, data: { mustChangePassword: true, passwordHash: await hashPassword(temporary) } });
+      const first = await signInViaApi(identity.email, temporary, uniqueIp("first"));
+      const second = await signInViaApi(identity.email, temporary, uniqueIp("second"));
+      expect(await first.response.json()).toMatchObject({ mustChangePassword: true });
+      const listAs = (cookie: string) => clientsListRoute(jsonRequest("/api/clients", { cookie }));
+      expect((await listAs(first.cookie!)).status).toBe(401);
+      const change = (password: string) => changePasswordRoute(jsonRequest("/api/auth/change-password", { method: "POST", body: { password }, cookie: first.cookie! }));
+      expect((await change("short")).status).toBe(400);
+      expect((await change(identity.password)).status).toBe(200);
+      expect((await change(identity.password)).status).toBe(409);
+      expect((await listAs(first.cookie!)).status).toBe(200);
+      expect((await listAs(second.cookie!)).status).toBe(401);
+      expect((await signInViaApi(identity.email, temporary, uniqueIp("old"))).response.status).toBe(401);
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: identity.userId } })).mustChangePassword).toBe(false);
 
       const signedIn = await signInViaApi(
         identity.email,

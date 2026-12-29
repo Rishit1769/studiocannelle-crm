@@ -4,7 +4,7 @@ import type { CalendarItem } from "@/server/services/work/events";
 export function HomeUpcoming({ items, timeZone }: { items: CalendarItem[]; timeZone: string }) {
   const format = new Intl.DateTimeFormat("en-IN", { timeZone, day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const sections = [
-    { id: "meetings", title: "Meetings in the next 7 days", href: "/calendar", rows: items.filter((i) => i.kind === "event") },
+    { id: "meetings", title: "Meetings in the next 7 days", href: "/calendar", rows: items.filter((i) => i.kind === "event" && i.type === "MEETING") },
     { id: "due", title: "Tasks and deadlines due", href: "/tasks", rows: items.filter((i) => i.kind !== "event" && i.kind !== "followup" && !i.title.startsWith("Done")) },
   ];
   return (

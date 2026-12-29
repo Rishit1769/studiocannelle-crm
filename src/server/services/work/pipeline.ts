@@ -34,6 +34,8 @@ function staleWhere(cutoff: Date) {
       },
     },
     stageHistory: { none: { changedAt: { gte: cutoff } } },
+    generalNotes: { none: { deletedAt: null, updatedAt: { gte: cutoff } } },
+    followUpCompletions: { none: { completedAt: { gte: cutoff } } },
   };
 }
 

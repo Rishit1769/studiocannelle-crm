@@ -167,12 +167,13 @@ type VerifiedSessionRow = {
     name: string;
     state: string;
     role: string;
+    mustChangePassword: boolean;
   };
 };
 
 async function loadVerifiedSession(
   db: AuthDb,
-  input: { token: string; secret: string; salt: string; now?: Date },
+  input: { token: string; secret: string; salt: string; now?: Date; allowPasswordChange?: boolean },
 ): Promise<{ session: VerifiedSessionRow; claims: JwtClaims; tokenHash: string } | null> {
   const now = input.now ?? new Date();
   const claims = await verifySessionJwt({ ...input, now });
@@ -188,6 +189,7 @@ async function loadVerifiedSession(
   if (session.expiresAt.getTime() <= now.getTime()) return null;
   if (session.user.state !== "ACTIVE") return null;
   if (session.user.role !== "ADMIN") return null;
+  if (session.user.mustChangePassword && !input.allowPasswordChange) return null;
   return { session, claims, tokenHash };
 }
 
@@ -195,10 +197,13 @@ async function loadVerifiedSession(
  * Verify a session JWT and the matching hashed session row. Every protected
  * operation must call this (or a wrapper) so revocation, expiry and active
  * ADMIN membership are re-checked against MySQL each time.
+ *
+ * Accounts still on the default password are rejected. Only the password
+ * change and sign-out flows may pass `allowPasswordChange`.
  */
 export async function verifySession(
   db: AuthDb,
-  input: { token: string; secret: string; salt: string; now?: Date },
+  input: { token: string; secret: string; salt: string; now?: Date; allowPasswordChange?: boolean },
 ): Promise<AuthSession | null> {
   const verified = await loadVerifiedSession(db, input);
   if (!verified) return null;
@@ -263,6 +268,7 @@ export async function verifyRealtimeSessionBinding(
     if (session.expiresAt.getTime() <= now.getTime()) return false;
     if (session.user.state !== "ACTIVE") return false;
     if (session.user.role !== "ADMIN") return false;
+    if (session.user.mustChangePassword) return false;
     return true;
   } catch {
     return false;

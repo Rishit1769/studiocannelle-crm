@@ -507,6 +507,7 @@ export const importCommitSchema = z
     csv: z.string().min(1).max(MAX_IMPORT_CSV_CHARS),
     confirm: z.literal(true),
     confirmDuplicates: z.boolean().optional(),
+    skipDuplicates: z.boolean().optional(),
   })
   .strict();
 export type ImportCommitInput = z.infer<typeof importCommitSchema>;

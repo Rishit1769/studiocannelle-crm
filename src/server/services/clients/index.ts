@@ -8,9 +8,11 @@ import {
   SERVICE_CATALOG,
   getCalendarDayBounds,
   getStageInvariantIssues,
+  isOpenStage,
   normalizeBrandName,
   normalizeEmail,
   normalizePhone,
+  phoneDuplicateVariants,
   resolveTimeZone,
   type ContactCreateInput,
   type ContactDeleteInput,
@@ -92,6 +94,8 @@ export type ClientDetail = ClientSummary & {
   ownerId: string;
   website: string | null;
   socialLinks: unknown;
+  externalLeadId: string | null;
+  importedDetails: unknown;
   industry: string | null;
   city: string | null;
   source: string | null;
@@ -151,6 +155,8 @@ type ClientRow = {
   normalizedBrandName: string;
   website: string | null;
   socialLinks: unknown;
+  externalLeadId: string | null;
+  importedDetails: unknown;
   industry: string | null;
   city: string | null;
   source: string | null;
@@ -479,7 +485,7 @@ export async function findDuplicateWarnings(
     }
   }
 
-  const phones = [...new Set((input.phones ?? []).filter(Boolean))];
+  const phones = [...new Set((input.phones ?? []).filter(Boolean).flatMap(phoneDuplicateVariants))];
   if (phones.length > 0) {
     const phoneMatches = await db.contact.findMany({
       where: {
@@ -889,7 +895,7 @@ export async function updateClient(
   actor: ClientActor,
   clientId: string,
   input: UpdateClientInput,
-  options: { now?: Date } = {},
+  options: { now?: Date; completeFollowUp?: boolean } = {},
 ): Promise<ClientDetailResponse> {
   const now = options.now ?? new Date();
 
@@ -899,6 +905,10 @@ export async function updateClient(
     })) as ClientRow | null;
     if (!current) throw notFound();
     if (input.expectedVersion !== current.version) throw staleError(current.version);
+    if (options.completeFollowUp && (input.nextAction === undefined || input.nextActionAt === undefined)) throw new ClientServiceError(400, "NEXT_ACTION_REQUIRED", "Provide the next action and date when completing a follow-up.");
+    if (options.completeFollowUp && (!current.nextAction || !current.nextActionAt || !isOpenStage(current.stage as ClientStageValue))) {
+      throw new ClientServiceError(409, "NO_PENDING_FOLLOWUP", "No pending follow-up to complete.");
+    }
 
     const brandName = input.brandName !== undefined ? input.brandName.trim() : current.brandName;
     const normalizedBrandName = normalizeBrandName(brandName);
@@ -1089,6 +1099,10 @@ export async function updateClient(
       data: updateData,
     });
     if (result.count !== 1) throw staleError();
+    if (options.completeFollowUp) {
+      await tx.followUpCompletion.create({ data: { clientId, actorId: actor.userId, action: current.nextAction!, dueAt: current.nextActionAt!, completedAt: now } });
+      await writeAudit(tx, { actorId: actor.userId, entityType: "Client", entityId: clientId, action: "client.followup_completed", metadata: { dueAt: current.nextActionAt!.toISOString() } });
+    }
 
     if (stage !== current.stage) {
       const stageReason = input.stageReason?.trim() || null;
@@ -1220,9 +1234,10 @@ export async function getClientDetail(
       ? client.primaryContactId
       : null;
   const activityContactIds = client.contacts.map((contact) => contact.id);
-  const [allContacts, callLogs, teamInputCall] = await Promise.all([
+  const [allContacts, callLogs, notes, teamInputCall] = await Promise.all([
     db.contact.findMany({ where: { clientId }, select: { id: true } }),
     db.callLog.findMany({ where: { clientId }, select: { id: true } }),
+    db.generalNote.findMany({ where: { clientId }, select: { id: true } }),
     db.callLog.findFirst({
       where: { clientId, deletedAt: null, needsTeamInput: true },
       select: { id: true },
@@ -1245,6 +1260,7 @@ export async function getClientDetail(
 
   const activityOr: Record<string, unknown>[] = [
     { entityType: "Client", entityId: clientId },
+    { entityType: "GeneralNote", entityId: { in: notes.map((note: { id: string }) => note.id) } },
   ];
   if (contactIds.length > 0) {
     activityOr.push({ entityType: "Contact", entityId: { in: contactIds } });
@@ -1303,6 +1319,8 @@ export async function getClientDetail(
     primaryContact,
     website: client.website,
     socialLinks: client.socialLinks ?? null,
+    externalLeadId: client.externalLeadId ?? null,
+    importedDetails: client.importedDetails ?? null,
     industry: client.industry,
     city: client.city,
     source: client.source,
@@ -1400,6 +1418,14 @@ export async function buildClientListWhere(
       stage: { notIn: ["WON", "LOST"] },
       nextActionAt: { lt: todayStart },
     });
+  } else if (view === "upcoming") {
+    and.push({ stage: { notIn: ["WON", "LOST"] }, nextActionAt: { gte: todayEnd } });
+  } else if (view === "pending") {
+    and.push({ stage: { notIn: ["WON", "LOST"] }, nextActionAt: { not: null } });
+  } else if (view === "contacted") {
+    and.push({ callLogs: { some: { deletedAt: null } } });
+  } else if (view === "uncontacted") {
+    and.push({ callLogs: { none: { deletedAt: null } } });
   } else if (view === "hot") {
     and.push({ priority: "HOT" });
   } else if (view === "team-input") {

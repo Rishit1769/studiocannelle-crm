@@ -19,7 +19,7 @@ test("client pages redirect unauthenticated visitors to sign-in", async ({ page 
   }
 });
 
-test("client API endpoints deny unauthenticated access without leaking data", async ({ request }) => {
+test("client API endpoints deny unauthenticated access without leaking data", async ({ request, baseURL }) => {
   for (const path of [
     "/api/clients",
     "/api/clients?view=open",
@@ -34,7 +34,7 @@ test("client API endpoints deny unauthenticated access without leaking data", as
   }
 
   const mutation = await request.post("/api/clients", {
-    headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3100" },
+    headers: { "Content-Type": "application/json", Origin: baseURL ?? "http://127.0.0.1:3100" },
     data: {},
   });
   expect(mutation.status()).toBe(401);
@@ -378,10 +378,14 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
   const tag = randomUUID().slice(0, 8);
   const email = `e2e-clients-import-${tag}@example.test`;
   const ip = `e2e-clients-import-ip-${tag}`;
+  const colleagueEmail = `e2e-clients-import-colleague-${tag}@example.test`;
+  const colleagueIp = `e2e-clients-import-colleague-ip-${tag}`;
   const password = "E2E-Clients-Password-42!";
   const rateKeys = [
     await hashRateLimitKey("sign-in-email", email),
     await hashRateLimitKey("sign-in-ip", ip),
+    await hashRateLimitKey("sign-in-email", colleagueEmail),
+    await hashRateLimitKey("sign-in-ip", colleagueIp),
   ];
   const created = fixture<{ id: string }>("create-user", {
     email,
@@ -389,6 +393,7 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     state: "ACTIVE",
     password,
   });
+  const colleague = fixture<{ id: string }>("create-user", { email: colleagueEmail, name: "Synthetic Colleague", state: "ACTIVE", password });
   const brandName = `Synthetic Import Brand ${tag}`;
   const contactName = "Imported Contact";
   const contactEmail = `imported-contact-${tag}@example.test`;
@@ -396,6 +401,7 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
   const batchIds: string[] = [];
   const importedClientIds: string[] = [];
   let context: BrowserContext | null = null;
+  let colleagueContext: BrowserContext | null = null;
   try {
     context = await browser.newContext({
       baseURL: origin,
@@ -410,6 +416,17 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
       page.getByRole("heading", { name: "Import clients CSV", level: 1 }),
     ).toBeVisible();
     const csv = `Brand Name,Contact,Contact Phone,Contact Email,Owner,Next Action,Next Action At\n${brandName},${contactName},${contactPhone},${contactEmail},${email},Call imported lead,2030-01-01T10:00:00.000Z`;
+    await page.getByLabel("CSV content").fill(csv.replace("Brand Name", "Organisation"));
+    await page.getByRole("button", { name: "Preview CSV" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: 'Required field "brandName"' })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "2. Column mapping" })).toBeVisible();
+    await page.getByLabel("Organisation", { exact: true }).selectOption("brandName");
+    const manualPreviewPromise = page.waitForResponse((response) => response.url().endsWith("/api/clients/import/preview") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Apply mapping & re-preview" }).click();
+    const manualPreview = await manualPreviewPromise;
+    expect(manualPreview.status()).toBe(200);
+    batchIds.push((await manualPreview.json()).batchId);
+    await expect(page.getByText(/1 valid · 0 with errors/)).toBeVisible();
     await page.getByLabel("CSV content").fill(csv);
 
     const firstPreviewPromise = page.waitForResponse(
@@ -425,7 +442,9 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
     batchIds.push(firstPreviewBody.batchId);
 
     await expect(page.getByRole("heading", { name: "2. Column mapping" })).toBeVisible();
+    await page.getByLabel("I have reviewed the preview", { exact: false }).check();
     await page.getByLabel("Contact", { exact: true }).selectOption("contactName");
+    await expect(page.getByRole("button", { name: "Commit import" })).toBeDisabled();
     await expect(
       page.getByText("Mapping changed. Apply the mapping to refresh the preview before committing."),
     ).toBeVisible();
@@ -467,17 +486,76 @@ test("import CSV UI supports editable mapping, preview confirmation and commit r
       `/clients/${importedClientId}`,
     );
 
+    const repeatedPreviewPromise = page.waitForResponse((response) => response.url().endsWith("/api/clients/import/preview") && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Re-preview CSV" }).click();
+    const repeatedPreview = await repeatedPreviewPromise;
+    expect(repeatedPreview.status()).toBe(200);
+    batchIds.push((await repeatedPreview.json()).batchId);
+    await expect(page.getByText(/1 with duplicate warnings/)).toBeVisible();
+    await page.getByLabel(/I have reviewed the preview/).check();
+    await context.setOffline(true);
+    await page.getByRole("button", { name: "Commit import" }).click();
+    await expect(page.getByRole("button", { name: "Retry commit (same batch)" })).toBeVisible();
+    await context.setOffline(false);
+    await page.getByRole("button", { name: "Retry commit (same batch)" }).click();
+    await expect(page.getByText(/Import completed: 0 of 1 rows imported, 1 duplicates skipped/)).toBeVisible();
+
     await page.goto(`${origin}/clients/${encodeURIComponent(importedClientId)}`);
     await expect(page.getByRole("heading", { name: brandName, level: 1 })).toBeVisible({
       timeout: 15000,
     });
     await expect(page.getByText(contactName).first()).toBeVisible();
     await expect(page.getByText(contactEmail).first()).toBeVisible();
+    await page.getByRole("tab", { name: "General notes" }).click();
+    await page.getByLabel("New note").fill("Synthetic imported client note");
+    await page.getByRole("button", { name: "Add note" }).click();
+    await expect(page.getByText("Synthetic imported client note", { exact: true })).toBeVisible();
+    await page.reload();
+    await page.getByRole("tab", { name: "General notes" }).click();
+    await expect(page.getByText("Synthetic imported client note", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Complete follow-up" }).click();
+    await page.getByLabel("Next action", { exact: true }).fill("Second follow-up");
+    await page.getByLabel(/Next due date/).fill("2030-01-02T10:00");
+    await page.getByRole("button", { name: "Complete and schedule" }).click();
+    await expect(page.getByText("Second follow-up", { exact: true })).toBeVisible();
+    await page.goto(`${origin}/follow-ups`);
+    await expect(page.getByText("Call imported lead", { exact: true })).toBeVisible();
+    await page.screenshot({ path: "test-results/synthetic-followups.png", fullPage: true });
+
+    colleagueContext = await browser.newContext({ baseURL: origin });
+    await colleagueContext.setExtraHTTPHeaders({ "x-forwarded-for": colleagueIp });
+    const other = await colleagueContext.newPage();
+    await signIn(other, origin, colleagueEmail, password);
+    await other.goto(`${origin}/clients/${importedClientId}`);
+    await expect(other.getByRole("heading", { name: brandName })).toBeVisible();
+    await expect(other.getByText("Second follow-up", { exact: true })).toBeVisible();
+    await other.getByRole("tab", { name: "General notes" }).click();
+    await expect(other.getByText("Synthetic imported client note", { exact: true })).toBeVisible();
+    await expect(other.getByText(`Synthetic Clients Import ${tag}`, { exact: false }).first()).toBeVisible();
+    const calendar = await other.request.get(`${origin}/api/work/calendar?from=2030-01-01T00:00:00Z&to=2030-01-03T00:00:00Z&clientId=${importedClientId}`);
+    expect(calendar.status()).toBe(200);
+    expect((await calendar.json()).items).toContainEqual(expect.objectContaining({ kind: "followup", clientId: importedClientId, title: `${brandName}: Second follow-up` }));
+    await other.getByRole("tab", { name: "Overview" }).click();
+    await other.getByRole("button", { name: "Move to Trash" }).click();
+    await other.getByRole("button", { name: "Confirm move to Trash" }).click();
+    await expect(other.getByRole("heading", { name: "Client moved to Trash" })).toBeVisible();
+    await other.goto(`${origin}/trash`);
+    const trashItem = other.getByRole("listitem").filter({ hasText: brandName });
+    await trashItem.getByRole("button", { name: "Restore", exact: true }).click();
+    await trashItem.getByRole("button", { name: "Confirm restore" }).click();
+    await expect(other.getByText(/Client restored\./i)).toBeVisible();
+    await other.goto(`${origin}/clients/${importedClientId}`);
+    await expect(other.getByText("Second follow-up", { exact: true })).toBeVisible();
+    await other.getByRole("tab", { name: "General notes" }).click();
+    await expect(other.getByText("Synthetic imported client note", { exact: true })).toBeVisible();
+    await other.goto(`${origin}/follow-ups`);
+    await expect(other.getByText("Call imported lead", { exact: true })).toBeVisible();
   } finally {
     if (context) await context.close();
+    if (colleagueContext) await colleagueContext.close();
     const cleanup = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
-      userIds: [created.id],
-      emails: [email],
+      userIds: [created.id, colleague.id],
+      emails: [email, colleagueEmail],
       rateKeys,
       ...(importedClientIds.length > 0 ? { clientIds: importedClientIds } : {}),
       ...(batchIds.length > 0 ? { importBatchIds: batchIds } : {}),

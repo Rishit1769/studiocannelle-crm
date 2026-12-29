@@ -28,6 +28,7 @@ export async function POST(request: Request) {
         token,
         secret: getAuthSecret(),
         salt: sessionCookieName(secure),
+        allowPasswordChange: true,
       });
       if (session) {
         await signOut(prisma, { sessionId: session.sessionId, userId: session.userId });

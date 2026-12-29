@@ -114,7 +114,7 @@ for (const [name, { viewport, colorScheme }] of Object.entries(screens)) {
     const ownerId = await signIn(page);
     const { clientId, projectId } = await seed(page, baseURL!, ownerId);
     const paths = [
-      "/", "/clients", "/clients/new", "/clients/import", `/clients/${clientId}`, "/pipeline", "/calendar", "/tasks",
+      "/", "/clients", "/clients/new", "/clients/import", `/clients/${clientId}`, "/pipeline", "/calendar", "/tasks", "/notes", "/follow-ups",
       "/calls", `/calls/new?clientId=${clientId}`, "/proposals", "/projects", `/projects/${projectId}`, "/reports",
       "/invoices", "/trash", "/notifications", "/settings", "/settings/notifications", "/settings/templates",
       "/settings/email-templates", "/settings/integrations", "/settings/activity",

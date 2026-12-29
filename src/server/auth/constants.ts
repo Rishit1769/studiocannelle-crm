@@ -38,3 +38,8 @@ export function isValidEmail(email: string): boolean {
   // bootstrap and account creation remains administrator-only.
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
 }
+
+/**
+ * Starting password for new accounts. It is public knowledge, so an account
+ * using it can do nothing but choose a new password.
+ */

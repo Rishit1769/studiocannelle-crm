@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
+import { CompleteFollowUp } from "@/components/work/CompleteFollowUp";
+import { NotesClient } from "@/components/work/NotesClient";
 import { CallNotesPanel } from "@/components/calls/CallNotesPanel";
 import { ClientFilesPanel } from "@/components/files";
 import { ProposalsClient } from "@/components/work/ProposalsClient";
@@ -32,11 +34,12 @@ import { ClientContacts } from "./ClientContacts";
 import { ClientDncSection } from "./ClientDncSection";
 import { ClientActivityTab } from "./ClientActivityTab";
 
-type TabKey = "overview" | "call-notes" | "tasks" | "meetings" | "proposals" | "projects" | "connect" | "files" | "activity";
+type TabKey = "overview" | "notes" | "call-notes" | "tasks" | "meetings" | "proposals" | "projects" | "connect" | "files" | "activity";
 
 const TABS: Array<{ key: TabKey; label: string }> = [
   { key: "overview", label: "Overview" },
   { key: "call-notes", label: "Call notes" },
+  { key: "notes", label: "General notes" },
   { key: "tasks", label: "Tasks" },
   { key: "meetings", label: "Meetings" },
   { key: "proposals", label: "Proposals" },
@@ -304,7 +307,9 @@ export function ClientDetailClient({
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Next action</dt>
-              <dd className="break-words text-foreground">{client.nextAction ?? "—"}</dd>
+              <dd className="break-words text-foreground space-y-1"><span className="block">{client.nextAction ?? "—"}</span>
+              {client.nextActionAt && client.nextAction && !["WON", "LOST"].includes(client.stage) && <CompleteFollowUp clientId={client.id} version={client.version} timeZone={timeZone} onDone={() => void loadDetail()} />}
+              </dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Next action date</dt>
@@ -450,6 +455,11 @@ export function ClientDetailClient({
                   <dt className="text-xs text-muted-foreground">Created</dt>
                   <dd className="text-foreground">{formatDateTime(client.createdAt, timeZone)}</dd>
                 </div>
+                {client.externalLeadId && <div><dt className="text-xs text-muted-foreground">External lead ID</dt><dd>{client.externalLeadId}</dd></div>}
+                {client.importedDetails !== null && typeof client.importedDetails === "object" && <div className="sm:col-span-2">
+                  <dt className="text-xs text-muted-foreground">Imported lead details</dt>
+                  <dd className="space-y-2">{Object.entries(client.importedDetails).map(([label, value]) => <div key={label} className="break-words whitespace-pre-wrap"><span className="font-medium">{label}</span><br />{String(value)}</div>)}</dd>
+                </div>}
                 <div className="sm:col-span-2">
                   <dt className="text-xs text-muted-foreground">Social links</dt>
                   <dd className="space-y-1 text-foreground">
@@ -574,6 +584,7 @@ export function ClientDetailClient({
         {tab === "call-notes" ? (
           <CallNotesPanel clientId={client.id} doNotContact={client.doNotContact} />
         ) : null}
+        {tab === "notes" ? <NotesClient clientId={client.id} /> : null}
         {tab === "tasks" ? <ClientTasksTab clientId={client.id} /> : null}
         {tab === "meetings" ? <ClientMeetingsTab clientId={client.id} /> : null}
         {tab === "projects" ? <ClientProjectsTab clientId={client.id} /> : null}
