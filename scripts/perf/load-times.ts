@@ -94,17 +94,22 @@ async function main() {
       const page: Page = await context.newPage();
       const cdp = await context.newCDPSession(page);
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
-      await page.goto(new URL("/sign-in", origin).href, { waitUntil: "networkidle" });
+      await page.goto(new URL("/sign-in", origin).href, { waitUntil: "domcontentloaded" });
+      await page.getByLabel("Email").waitFor();
       await page.getByLabel("Email").fill(email);
       await page.getByLabel("Password").fill(password);
       await page.getByRole("button", { name: "Sign in" }).click();
       await expectPage(page, "/");
       if (serviceWorkers === "allow") {
-        await page.evaluate(() => navigator.serviceWorker.ready);
-        await page.reload({ waitUntil: "networkidle" });
+        await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.locator("main h1").first().waitFor();
       }
       // First pass populates the service worker static cache.
-      for (const path of SCREENS) await page.goto(new URL(path, origin).href, { waitUntil: "networkidle" });
+      for (const path of SCREENS) {
+        await page.goto(new URL(path, origin).href, { waitUntil: "domcontentloaded" });
+        await page.locator("main h1").first().waitFor();
+      }
       const measurements: Record<string, { ms: number[]; transferKB: number[] }> = {};
       for (const path of SCREENS) {
         measurements[path] = { ms: [], transferKB: [] };
@@ -167,7 +172,8 @@ async function main() {
 
 async function expectPage(page: Page, path: string) {
   await page.waitForURL((url) => !url.pathname.startsWith("/sign-in"));
-  await page.goto(new URL(path, page.url()).href, { waitUntil: "networkidle" });
+  await page.goto(new URL(path, page.url()).href, { waitUntil: "domcontentloaded" });
+  await page.locator("main h1").first().waitFor();
 }
 
 main().catch((error: unknown) => {
