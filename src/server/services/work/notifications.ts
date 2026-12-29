@@ -35,7 +35,7 @@ export async function notify(db: WorkDb, input: NotifyInput, now: Date = new Dat
   if (ids.length === 0) return 0;
   const users = await db.user.findMany({
     where: { id: { in: ids }, state: "ACTIVE" },
-    select: { id: true, notificationPref: true },
+    select: { id: true, notificationPref: true, _count: { select: { pushSubscriptions: true } } },
   });
   let created = 0;
   for (const user of users) {
@@ -65,6 +65,19 @@ export async function notify(db: WorkDb, input: NotifyInput, now: Date = new Dat
             dedupeKey,
             dueAt: now,
             payload: { userId: user.id, kind: input.type, href: input.href, check: input.check ?? null },
+          },
+        ],
+        skipDuplicates: true,
+      });
+    }
+    if ((user._count?.pushSubscriptions ?? 0) > 0) {
+      await db.job.createMany({
+        data: [
+          {
+            type: "push",
+            dedupeKey: `${dedupeKey}:push`.slice(0, 191),
+            dueAt: now,
+            payload: { userId: user.id, title: input.title.slice(0, 300), kind: input.type, href: input.href, check: input.check ?? null },
           },
         ],
         skipDuplicates: true,

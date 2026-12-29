@@ -12,7 +12,8 @@ import {
   REALTIME_USER_ID_HEADER,
 } from "./src/server/realtime/protocol";
 import type { RealtimeEnv } from "./src/server/realtime/types";
-import { resendTransport, runScheduler } from "./src/server/services/work/scheduler";
+import { resendTransport, runScheduler, webPushTransport } from "./src/server/services/work/scheduler";
+import { webPushConfig } from "./src/server/services/work/push";
 import { syncAllCalendars } from "./src/server/services/integrations/calendar";
 import { syncAllTasks } from "./src/server/services/integrations/google-tasks";
 import { googleConfig } from "./src/server/services/integrations/oauth";
@@ -94,7 +95,7 @@ const worker = {
     if (!prisma) return;
     const settings = env as RealtimeEnv & { RESEND_API_KEY?: string; EMAIL_FROM?: string; APP_BASE_URL?: string };
     try {
-      const result = await runScheduler(prisma, { transport: resendTransport(settings), appUrl: settings.APP_BASE_URL });
+      const result = await runScheduler(prisma, { transport: resendTransport(settings), pushTransport: webPushTransport(webPushConfig(settings as Record<string, string | undefined>)), appUrl: settings.APP_BASE_URL });
       console.log(JSON.stringify({ level: "info", at: "scheduler", ...result }));
       const google = googleConfig(env as unknown as Record<string, string | undefined>);
       if (google) {

@@ -6,6 +6,7 @@ import { WorkError, actorTimeZone } from "@/server/services/work/common";
 import * as events from "@/server/services/work/events";
 import * as followups from "@/server/services/work/followups";
 import * as notifications from "@/server/services/work/notifications";
+import * as push from "@/server/services/work/push";
 import { getPipeline, getPipelineColumn, getStaleDays, reorderPipeline, setStaleDays, type PipelineSort } from "@/server/services/work/pipeline";
 import { assertPipelineStageAllowed, getAllowedPipelineStages } from "@/server/services/work/pipeline-views";
 import * as touches from "@/server/services/work/touches";
@@ -164,13 +165,34 @@ export const workRoutes: Routes = {
     const input = z.strictObject({ id: z.string().max(191).nullable(), read: z.boolean() }).parse(body);
     await notifications.markNotifications(db, actor, input.id, input.read);
   },
-  "GET preferences": async ({ db, actor }) => ({
-    preferences: await notifications.getPreferences(db, actor),
-    staleDays: await getStaleDays(db),
-    emailConfigured: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
-  }),
+  "GET preferences": async ({ db, actor }) => {
+    const vapid = push.webPushConfig();
+    return {
+      preferences: await notifications.getPreferences(db, actor),
+      staleDays: await getStaleDays(db),
+      emailConfigured: Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM),
+      pushConfigured: Boolean(vapid),
+      pushPublicKey: vapid?.publicKey ?? null,
+      pushSubscriptions: await push.countPushSubscriptions(db, actor),
+    };
+  },
   "PUT preferences": ({ db, actor, body }) => notifications.savePreferences(db, actor, v.preferenceSchema.parse(body)),
   "PUT stale-days": ({ db, actor, body }) => setStaleDays(db, actor, v.staleDaysSchema.parse(body).staleDays),
+  "GET push/config": async () => {
+    const vapid = push.webPushConfig();
+    return { enabled: Boolean(vapid), publicKey: vapid?.publicKey ?? null };
+  },
+  "POST push/subscribe": ({ db, actor, body }) =>
+    push.subscribePush(db, actor, z.strictObject({
+      endpoint: z.string().trim().min(1).max(4096),
+      keys: z.strictObject({ p256dh: z.string().trim().min(1).max(255), auth: z.string().trim().min(1).max(255) }),
+      expirationTime: z.number().nullable().optional(),
+      userAgent: z.string().max(300).nullable().optional(),
+    }).parse(body)),
+  "POST push/unsubscribe": ({ db, actor, body }) => {
+    const input = z.strictObject({ endpoint: z.string().trim().min(1).max(4096).optional() }).parse(body);
+    return push.unsubscribePush(db, actor, input.endpoint);
+  },
 
   // Trash for tasks, events, proposals and projects
   "GET trash": ({ db }) => trash.listWorkTrash(db),

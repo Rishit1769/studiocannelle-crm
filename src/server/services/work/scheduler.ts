@@ -2,6 +2,8 @@ import { getGeneral } from "@/server/services/workspace/general";
 import { getCalendarDayBounds, resolveTimeZone } from "@/lib/validation/clients";
 import { visibleClient, type WorkDb } from "./common";
 import { notify, notifyEveryone, type DeliveryCheck } from "./notifications";
+import webpush from "web-push";
+import { webPushConfig, type VapidConfig } from "./push";
 
 const HOUR = 3_600_000;
 export const REMINDER_OFFSETS = [
@@ -9,9 +11,37 @@ export const REMINDER_OFFSETS = [
   { label: "1h", ms: HOUR, text: "Within an hour" },
 ] as const;
 export const MAX_EMAIL_ATTEMPTS = 5;
+export const MAX_PUSH_ATTEMPTS = 5;
 
 export type EmailMessage = { to: string; subject: string; text: string; idempotencyKey: string };
 export type EmailTransport = (message: EmailMessage) => Promise<void>;
+
+export type PushPayload = { title: string; body: string; url: string };
+export type PushDeliverySubscription = { endpoint: string; keys: { p256dh: string; auth: string } };
+export type PushMessage = { subscription: PushDeliverySubscription; payload: PushPayload; idempotencyKey: string };
+export type PushTransport = (message: PushMessage) => Promise<void>;
+
+/** Generic, privacy-conscious body; the title comes from the notification. */
+export function pushBody(kind: string): string {
+  if (kind === "mention") return "You were tagged in a note.";
+  if (kind === "reminder" || kind === "followup") return "You have a follow-up or reminder due.";
+  if (kind === "client") return "A new client was added.";
+  if (kind === "system") return "Open Studio CRM for details.";
+  return "Open Studio CRM for details.";
+}
+
+/** Real Web Push sending is opt-in and uses the configured VAPID keys. */
+export function webPushTransport(config: VapidConfig | null = webPushConfig()): PushTransport | null {
+  if (!config) return null;
+  webpush.setVapidDetails(config.subject, config.publicKey, config.privateKey);
+  return async ({ subscription, payload, idempotencyKey }) => {
+    await webpush.sendNotification(
+      { endpoint: subscription.endpoint, keys: subscription.keys },
+      JSON.stringify(payload),
+      { TTL: 3600, urgency: "normal", contentEncoding: "aes128gcm", topic: idempotencyKey.slice(0, 32) },
+    );
+  };
+}
 
 /** Real sending is opt-in: without both variables, nothing ever leaves. */
 export function resendTransport(env: { RESEND_API_KEY?: string; EMAIL_FROM?: string }): EmailTransport | null {
@@ -232,9 +262,86 @@ export async function deliverEmails(db: WorkDb, transport: EmailTransport | null
   return summary;
 }
 
+export async function deliverPush(db: WorkDb, transport: PushTransport | null, now = new Date()) {
+  const jobs = await db.job.findMany({
+    where: { type: "push", state: "PENDING", dueAt: { lte: now } },
+    orderBy: { dueAt: "asc" },
+    take: 50,
+  });
+  const summary = { sent: 0, skipped: 0, failed: 0 };
+  for (const job of jobs) {
+    const claim = await db.job.updateMany({
+      where: { id: job.id, state: "PENDING", attempts: job.attempts, dueAt: job.dueAt },
+      data: { dueAt: new Date(now.getTime() + 10 * 60_000) },
+    });
+    if (claim.count !== 1) continue;
+    const payload = job.payload as { userId: string; title: string; kind: string; href: string; check: DeliveryCheck | null };
+    const user = await db.user.findFirst({ where: { id: payload.userId, state: "ACTIVE" } });
+    const subscriptions = user
+      ? await db.pushSubscription.findMany({ where: { userId: user.id } })
+      : [];
+    let skip: string | null = null;
+    if (!transport) skip = "Web Push is not configured.";
+    else if (!user) skip = "Recipient is inactive.";
+    else if (payload.check && !(await isStillDue(db, payload.check, user.id))) {
+      skip = "The record was cancelled, completed or changed after this reminder was queued.";
+    }
+    if (skip) {
+      await db.job.update({ where: { id: job.id }, data: { state: "SKIPPED", lastError: skip } });
+      summary.skipped += 1;
+      continue;
+    }
+    if (subscriptions.length === 0) {
+      await db.job.update({ where: { id: job.id }, data: { state: "SKIPPED", lastError: "No push subscription." } });
+      summary.skipped += 1;
+      continue;
+    }
+    try {
+      let delivered = 0;
+      for (const subscription of subscriptions) {
+        try {
+          await transport!({
+            subscription: { endpoint: subscription.endpoint, keys: { p256dh: subscription.p256dh, auth: subscription.auth } },
+            payload: { title: payload.title, body: pushBody(payload.kind), url: payload.href },
+            idempotencyKey: `${job.dedupeKey}:${subscription.id}`,
+          });
+          delivered += 1;
+        } catch (error) {
+          const statusCode = (error as { statusCode?: number; status?: number }).statusCode ?? (error as { status?: number }).status;
+          if (statusCode === 404 || statusCode === 410) {
+            await db.pushSubscription.delete({ where: { id: subscription.id } }).catch(() => undefined);
+            continue;
+          }
+          throw error;
+        }
+      }
+      if (delivered === 0) {
+        await db.job.update({ where: { id: job.id }, data: { state: "SKIPPED", lastError: "Push subscriptions expired." } });
+        summary.skipped += 1;
+        continue;
+      }
+      await db.job.update({ where: { id: job.id }, data: { state: "DONE", attempts: { increment: 1 }, lastError: null } });
+      summary.sent += 1;
+    } catch (error) {
+      const attempts = job.attempts + 1;
+      await db.job.update({
+        where: { id: job.id },
+        data: {
+          attempts,
+          state: attempts >= MAX_PUSH_ATTEMPTS ? "FAILED" : "PENDING",
+          dueAt: new Date(now.getTime() + 2 ** attempts * 60_000),
+          lastError: (error instanceof Error ? error.message : "Unknown error").slice(0, 500),
+        },
+      });
+      summary.failed += 1;
+    }
+  }
+  return summary;
+}
+
 export async function runScheduler(
   db: WorkDb,
-  options: { now?: Date; transport?: EmailTransport | null; appUrl?: string } = {},
+  options: { now?: Date; transport?: EmailTransport | null; pushTransport?: PushTransport | null; appUrl?: string } = {},
 ) {
   const now = options.now ?? new Date();
   const reminders = await queueReminders(db, now);
@@ -245,5 +352,6 @@ export async function runScheduler(
     data: { status: "EXPIRED", version: { increment: 1 } },
   });
   const email = await deliverEmails(db, options.transport ?? null, options.appUrl ?? "http://localhost:3000", now);
-  return { reminders, digests, leadReminders, email };
+  const push = await deliverPush(db, options.pushTransport ?? null, now);
+  return { reminders, digests, leadReminders, email, push };
 }

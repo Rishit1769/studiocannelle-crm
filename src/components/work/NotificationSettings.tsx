@@ -2,7 +2,7 @@
 
 import { Input } from "@/components/ui/input";
 import { useState } from "react";
-import { requestPhoneNotifications } from "@/components/pwa-registration";
+import { requestPhoneNotifications, subscribeToPush, unsubscribeFromPush } from "@/components/pwa-registration";
 import { Button } from "@/components/ui/button";
 import { API, Field, Loading, PageHeader, Status, inputClass, send, useAction, useLive } from "./ui";
 
@@ -10,6 +10,9 @@ type Data = {
   preferences: { inApp: boolean; email: boolean; reminders: boolean; digest: boolean; digestTime: string };
   staleDays: number;
   emailConfigured: boolean;
+  pushConfigured: boolean;
+  pushPublicKey: string | null;
+  pushSubscriptions: number;
 };
 
 export function NotificationSettings() {
@@ -18,8 +21,41 @@ export function NotificationSettings() {
   const [phonePermission, setPhonePermission] = useState<string>(() =>
     typeof window !== "undefined" && "Notification" in window ? Notification.permission : "default",
   );
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const [phoneNote, setPhoneNote] = useState<string | null>(null);
   if (!data.data) return <Loading error={data.error} />;
-  const { preferences, staleDays, emailConfigured } = data.data;
+  const { preferences, staleDays, emailConfigured, pushConfigured, pushPublicKey, pushSubscriptions } = data.data;
+  const enablePhonePush = async () => {
+    setPhoneBusy(true);
+    setPhoneNote(null);
+    try {
+      const permission = await requestPhoneNotifications();
+      setPhonePermission(permission);
+      if (permission === "unsupported") { setPhoneNote("This browser does not support notifications."); return; }
+      if (permission !== "granted") { setPhoneNote("Notification permission was not granted."); return; }
+      if (!pushConfigured || !pushPublicKey) { setPhoneNote("Server push keys are not configured yet."); return; }
+      await subscribeToPush(pushPublicKey);
+      setPhoneNote("This device is subscribed to push notifications.");
+      data.refresh();
+    } catch (caught) {
+      setPhoneNote(caught instanceof Error ? caught.message : "Could not enable push notifications.");
+    } finally {
+      setPhoneBusy(false);
+    }
+  };
+  const disablePhonePush = async () => {
+    setPhoneBusy(true);
+    setPhoneNote(null);
+    try {
+      await unsubscribeFromPush();
+      setPhoneNote("This device is no longer subscribed.");
+      data.refresh();
+    } catch (caught) {
+      setPhoneNote(caught instanceof Error ? caught.message : "Could not disable push notifications.");
+    } finally {
+      setPhoneBusy(false);
+    }
+  };
   return (
     <div className="max-w-xl space-y-6">
       <PageHeader title="Notification preferences" hint="These apply to your account only." />
@@ -61,15 +97,19 @@ export function NotificationSettings() {
         <h2 className="text-sm font-semibold">Phone notifications</h2>
         <p className="text-sm text-muted-foreground">
           Install this CRM from your browser menu (&quot;Add to Home Screen&quot;) for app-like notifications. Permission status: {phonePermission}.
+          {" "}Server push: {pushConfigured ? `configured (${pushSubscriptions} device${pushSubscriptions === 1 ? "" : "s"} subscribed for this account)` : "not configured"}.
         </p>
-        <Button
-          variant="outline"
-          size="sm"
-          type="button"
-          onClick={async () => setPhonePermission(await requestPhoneNotifications())}
-        >
-          Enable phone notifications
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" type="button" disabled={phoneBusy} onClick={() => void enablePhonePush()}>
+            {phoneBusy ? "Working…" : "Enable phone notifications"}
+          </Button>
+          {pushSubscriptions > 0 ? (
+            <Button variant="ghost" size="sm" type="button" disabled={phoneBusy} onClick={() => void disablePhonePush()}>
+              Disable on this device
+            </Button>
+          ) : null}
+        </div>
+        {phoneNote ? <p role="status" className="text-sm text-muted-foreground">{phoneNote}</p> : null}
       </section>
       <form
         className="space-y-2"
