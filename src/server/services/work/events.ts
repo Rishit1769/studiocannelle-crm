@@ -10,6 +10,7 @@ type EventInput = {
   location?: string | null;
   link?: string | null;
   notes?: string | null;
+  agenda?: string | null;
   attendeeIds?: string[];
   callLogId?: string;
   confirmConflicts?: boolean;

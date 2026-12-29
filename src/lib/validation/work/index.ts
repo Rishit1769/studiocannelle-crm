@@ -66,6 +66,7 @@ export const eventCreateSchema = z.strictObject({
   location: z.string().trim().max(300).nullable().optional(),
   link: httpsUrl.nullable().optional(),
   notes: longText.optional(),
+  agenda: z.string().trim().max(10_000).nullable().optional(),
   attendeeIds: z.array(id).max(20).default([]),
   callLogId: id.optional(),
   confirmConflicts: z.boolean().optional(),

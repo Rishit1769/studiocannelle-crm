@@ -768,9 +768,11 @@ export async function createClientWithinTransaction(
     }
 
     const clientCode = await allocateClientCode(tx);
+    const lastPosition = await tx.client.aggregate({ where: { stage, deletedAt: null }, _max: { pipelinePosition: true } });
     const created = await tx.client.create({
       data: {
         clientCode,
+        pipelinePosition: (lastPosition._max.pipelinePosition ?? -1) + 1,
         brandName,
         normalizedBrandName,
         website: input.website ?? null,
@@ -1116,6 +1118,8 @@ export async function updateClient(
     if (stage !== current.stage) {
       updateData.stage = stage;
       changedFields.push("stage");
+      const lastPosition = await tx.client.aggregate({ where: { stage, deletedAt: null }, _max: { pipelinePosition: true } });
+      updateData.pipelinePosition = (lastPosition._max.pipelinePosition ?? -1) + 1;
     }
     if (serviceRows !== null) changedFields.push("services");
 

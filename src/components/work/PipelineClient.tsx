@@ -53,10 +53,15 @@ export function PipelineClient() {
         busy={action.busy}
         columns={data.columns.map((c) => ({ id: c.stage, title: stageName(c.stage), total: c.total, items: c.cards }))}
         label={(card) => card.brandName}
-        onMove={(card, stage) => {
+        onMove={(card, stage, index) => {
           const current = data.columns.find((c) => c.cards.some((x) => x.id === card.id))?.stage;
-          // Order within a stage follows the follow-up date, so only stage changes are saved.
-          if (stage === current) return;
+          if (stage === current) {
+            void action.run(
+              () => send(`pipeline/${card.id}/reorder`, "POST", { expectedVersion: card.version, index }),
+              "Order updated.",
+            );
+            return;
+          }
           const needsInput =
             stage === "LOST" || stage === "NURTURE" || (stage !== "WON" && (!card.nextAction || !card.nextActionAt));
           if (needsInput) setPending({ card, stage });

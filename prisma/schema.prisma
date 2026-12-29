@@ -245,6 +245,7 @@ model Client {
   expectedCloseMonth  String?     @db.VarChar(7)
   nextAction          String?     @db.Text
   nextActionAt        DateTime?   @db.DateTime(3)
+  pipelinePosition    Int         @default(0)
   lastContactedAt     DateTime?   @db.DateTime(3)
   lostReason          LostReason?
   lostReasonDetail    String?     @db.Text
@@ -288,6 +289,7 @@ model Client {
   @@index([priority])
   @@index([normalizedBrandName])
   @@index([nextActionAt])
+  @@index([stage, pipelinePosition])
   @@index([deletedAt])
 }
 
@@ -663,6 +665,7 @@ model Event {
   location    String?   @db.VarChar(300)
   link        String?   @db.VarChar(500)
   notes       String?   @db.Text
+  agenda      String?   @db.Text
   // Stable key that makes linked/automated creation replay-safe.
   sourceKey   String?   @unique @db.VarChar(191)
   createdById String?

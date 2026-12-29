@@ -1,6 +1,6 @@
 import { CLIENT_STAGES } from "@/lib/validation/clients/constants";
 import { DEFAULT_STALE_DAYS } from "@/lib/validation/work";
-import { actorTimeZone, audit, type Actor, type WorkDb } from "./common";
+import { actorTimeZone, audit, notFound, stale, type Actor, type WorkDb } from "./common";
 
 export const STALE_DAYS_KEY = "workspace.stale-days";
 export const PIPELINE_COLUMN_LIMIT = 50;
@@ -55,7 +55,7 @@ export async function getPipeline(
       const [rows, total] = await Promise.all([
         db.client.findMany({
           where,
-          orderBy: [{ nextActionAt: "asc" }, { updatedAt: "desc" }, { id: "asc" }],
+          orderBy: [{ pipelinePosition: "asc" }, { nextActionAt: "asc" }, { updatedAt: "desc" }, { id: "asc" }],
           take: PIPELINE_COLUMN_LIMIT,
           select: {
             id: true, clientCode: true, brandName: true, priority: true, estimatedValue: true, currency: true,
@@ -87,4 +87,33 @@ export async function getPipeline(
     }),
   );
   return { columns, staleDays, timeZone: await actorTimeZone(db, actor.userId) };
+}
+
+
+/** Reorder a client within its current pipeline column without bumping sibling versions. */
+export async function reorderPipeline(
+  db: WorkDb,
+  actor: Actor,
+  clientId: string,
+  input: { expectedVersion: number; index: number },
+) {
+  return db.$transaction(async (tx: WorkDb) => {
+    const current = await tx.client.findFirst({ where: { id: clientId, deletedAt: null } });
+    if (!current) throw notFound("Client");
+    if (current.version !== input.expectedVersion) throw stale();
+    const siblings = await tx.client.findMany({
+      where: { stage: current.stage, deletedAt: null, id: { not: clientId } },
+      orderBy: [{ pipelinePosition: "asc" }, { nextActionAt: "asc" }, { updatedAt: "desc" }, { id: "asc" }],
+      select: { id: true },
+    });
+    const order: string[] = siblings.map((row: { id: string }) => row.id);
+    order.splice(Math.min(Math.max(input.index, 0), order.length), 0, clientId);
+    for (let position = 0; position < order.length; position += 1) {
+      await tx.$executeRaw`UPDATE Client SET pipelinePosition = ${position} WHERE id = ${order[position]}`;
+    }
+    const nextVersion = current.version + 1;
+    await tx.client.updateMany({ where: { id: clientId, version: input.expectedVersion }, data: { version: { increment: 1 } } });
+    await audit(tx, actor.userId, "Client", clientId, "client.pipeline_reordered", { stage: current.stage, index: input.index });
+    return { id: clientId, version: nextVersion, stage: current.stage, index: Math.min(Math.max(input.index, 0), order.length - 1) };
+  });
 }

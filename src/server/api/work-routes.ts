@@ -4,8 +4,9 @@ import * as v from "@/lib/validation/work";
 import { listActiveMembers, updateClient } from "@/server/services/clients";
 import { WorkError, actorTimeZone } from "@/server/services/work/common";
 import * as events from "@/server/services/work/events";
+import * as followups from "@/server/services/work/followups";
 import * as notifications from "@/server/services/work/notifications";
-import { getPipeline, getStaleDays, setStaleDays } from "@/server/services/work/pipeline";
+import { getPipeline, getStaleDays, reorderPipeline, setStaleDays } from "@/server/services/work/pipeline";
 import { reschedule } from "@/server/services/work/reschedule";
 import * as notes from "@/server/services/work/notes";
 import * as tasks from "@/server/services/work/tasks";
@@ -44,6 +45,8 @@ export const workRoutes: Routes = {
   "POST notes": ({ db, actor, body }) => notes.createNote(db, actor, notes.createNoteSchema.parse(body)),
   "PATCH notes/:": ({ db, actor, params, body }) => notes.updateNote(db, actor, params[0]!, notes.updateNoteSchema.parse(body)),
 
+  "GET followups": ({ db, actor, query }) => followups.listFollowUps(db, actor, { view: query.get("view") ?? undefined, ownerId: param(query, "ownerId") }),
+  "PATCH followups/:": ({ db, actor, params, body }) => updateClient(db, actor, params[0]!, updateClientSchema.parse(body)),
   "POST followups/:/complete": ({ db, actor, params, body }) => updateClient(db, actor, params[0]!, updateClientSchema.parse(body), { completeFollowUp: true }),
   "GET followups/completed": async ({ db, actor, query }) => {
     const page = z.coerce.number().int().min(1).max(10000).parse(query.get("page") ?? 1);
@@ -92,6 +95,13 @@ export const workRoutes: Routes = {
   "POST pipeline/:/move": async ({ db, actor, params, body }) => {
     const input = v.stageMoveSchema.parse(body);
     await updateClient(db, actor, params[0]!, input);
+  },
+  "POST pipeline/:/reorder": async ({ db, actor, params, body }) => {
+    const input = z.strictObject({
+      expectedVersion: z.number().int().min(0),
+      index: z.number().int().min(0).max(100_000),
+    }).parse(body);
+    return reorderPipeline(db, actor, params[0]!, input);
   },
 
   // Notifications

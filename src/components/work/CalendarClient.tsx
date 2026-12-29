@@ -29,7 +29,7 @@ type Item = {
 type Feed = { items: Item[]; timeZone: string };
 type EventDetail = {
   id: string; type: string; title: string; startsAt: string; endsAt: string; clientId: string | null; version: number;
-  location: string | null; link: string | null; notes: string | null; attendees: { userId: string }[];
+  location: string | null; link: string | null; notes: string | null; agenda: string | null; attendees: { userId: string }[];
 };
 export type Prefill = { clientId?: string; callLogId?: string; title?: string; startsAt?: string };
 
@@ -163,7 +163,7 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
           />
         </div>
       ) : (
-        <Timeline items={items.filter((i) => i.type === "DEADLINE")} zone={zone} from={now.minus({ days: 14 })} to={now.plus({ days: 180 })} onOpen={openItem} />
+        <Timeline items={items} zone={zone} from={now.minus({ days: 14 })} to={now.plus({ days: 180 })} onOpen={openItem} />
       )}
       {!feed.data ? <Loading error={feed.error} /> : null}
 
@@ -181,7 +181,7 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
 
 /** Client deadlines and milestones, one row per client. */
 function Timeline({ items, zone, from, to, onOpen }: { items: Item[]; zone: string; from: DateTime; to: DateTime; onOpen: (item: Item) => void }) {
-  if (!items.length) return <Empty>No deadlines or milestones in the next six months.</Empty>;
+  if (!items.length) return <Empty>No meetings, follow-ups or deadlines in the next six months.</Empty>;
   const total = to.toMillis() - from.toMillis();
   const position = (iso: string) => Math.min(98, Math.max(0, ((Date.parse(iso) - from.toMillis()) / total) * 100));
   const groups = Map.groupBy(items, (item) => item.clientName ?? "Internal");
@@ -265,6 +265,7 @@ function EventForm({ event, prefill, options, zone, onSaved }: { event?: EventDe
           location: value("location") || null,
           link: value("link") || null,
           notes: value("notes") || null,
+          agenda: value("agenda") || null,
           attendeeIds: form.getAll("attendees").map(String),
         };
         void action.run(() =>
@@ -301,6 +302,7 @@ function EventForm({ event, prefill, options, zone, onSaved }: { event?: EventDe
           </label>
         ))}
       </fieldset>
+      <div className="sm:col-span-2"><Field label="Agenda"><Textarea name="agenda" defaultValue={event?.agenda ?? ""} rows={2} className={inputClass} /></Field></div>
       <div className="sm:col-span-2"><Field label="Notes"><Textarea name="notes" defaultValue={event?.notes ?? ""} rows={2} className={inputClass} /></Field></div>
       <div className="flex items-center gap-3 sm:col-span-2">
         <Button size="sm" disabled={action.busy}>{event ? "Save event" : "Create event"}</Button>

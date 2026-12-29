@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { updateClient } from "@/server/services/clients";
-import { createEvent, getCalendar, updateEvent } from "@/server/services/work/events";
+import { createEvent, getCalendar, getEvent, updateEvent } from "@/server/services/work/events";
 import { listNotifications } from "@/server/services/work/notifications";
-import { getPipeline } from "@/server/services/work/pipeline";
+import { getPipeline, reorderPipeline } from "@/server/services/work/pipeline";
 import { reschedule } from "@/server/services/work/reschedule";
 import { runScheduler, type EmailMessage } from "@/server/services/work/scheduler";
 import { addTaskComment, createTask, getBoard, getTask, moveTask } from "@/server/services/work/tasks";
@@ -159,6 +159,33 @@ describe("Phase 2 team workflow", () => {
     const [assignment] = await jobs();
     expect(assignment).toMatchObject({ attempts: 1, lastError: "provider down" });
     expect(assignment!.dueAt.getTime()).toBeGreaterThan(now.getTime());
+  });
+
+
+  it("persists pipeline up/down ordering for a column", async () => {
+    const owner = await fx.user();
+    const actorId = { userId: owner.id };
+    const a = await fx.client(owner.id, { brandName: "Reorder A" });
+    const b = await fx.client(owner.id, { brandName: "Reorder B" });
+    const c = await fx.client(owner.id, { brandName: "Reorder C" });
+    const order = async () => {
+      const board = await getPipeline(fx.prisma, actorId, { ownerId: owner.id });
+      return board.columns.find((col) => col.stage === "NEW")!.cards.map((card: { id: string }) => card.id);
+    };
+    expect((await order()).slice(0, 3)).toEqual([a.id, b.id, c.id]);
+    await reorderPipeline(fx.prisma, actorId, c.id, { expectedVersion: c.version, index: 0 });
+    expect(await order()).toEqual([c.id, a.id, b.id]);
+  });
+
+  it("stores an event agenda and returns it with the event", async () => {
+    const event = await createEvent(fx.prisma, actor(), {
+      type: "MEETING",
+      title: "Agenda meeting",
+      startsAt: new Date("2027-08-01T10:00:00Z"),
+      endsAt: new Date("2027-08-01T11:00:00Z"),
+      agenda: "1. Intro\n2. Scope",
+    });
+    expect((await getEvent(fx.prisma, event.id)).agenda).toBe("1. Intro\n2. Scope");
   });
 
   it("enforces Lost and Nurture rules on pipeline moves and finds stale leads", async () => {
