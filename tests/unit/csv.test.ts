@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   CsvParseError,
+  CSV_IMPORT_FIELDS,
   applyCsvMapping,
+  buildImportTemplateCsv,
   mapCsvHeaders,
   normalizeImportDate,
   normalizeLeadSheetValues,
@@ -158,5 +160,26 @@ describe("lead-sheet value conversion", () => {
     expect(normalizeLeadSheetValues({ priority: "B - Good" }).values.priority).toBe("WARM");
     const unknown = { priority: "D - Never", stage: "Maybe", website: "see notes" };
     expect(normalizeLeadSheetValues(unknown)).toMatchObject({ values: unknown, changes: [] });
+  });
+
+  it("treats Not checked as a blank website and flags C - Find contact first", () => {
+    const result = normalizeLeadSheetValues({
+      priority: "C - Find contact first",
+      website: "Not checked",
+    });
+    expect(result.values).toMatchObject({ priority: "COLD", website: "" });
+    expect(result.changes).toHaveLength(2);
+    expect(result.flags).toEqual([expect.stringMatching(/find contact first/i)]);
+  });
+});
+
+describe("CSV import template", () => {
+  it("is generated from every importer field and has no sample data row", () => {
+    const csv = buildImportTemplateCsv();
+    const parsed = parseCsv(csv);
+    expect(parsed.rowCount).toBe(0);
+    expect(parsed.records).toEqual([[...CSV_IMPORT_FIELDS]]);
+    const mapped = mapCsvHeaders(parsed.records[0]!);
+    expect(Object.values(mapped.mapping)).toEqual([...CSV_IMPORT_FIELDS]);
   });
 });

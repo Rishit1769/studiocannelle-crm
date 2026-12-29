@@ -1,4 +1,4 @@
-import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { getRuntimeCloudflareContext } from "@/server/cloudflare-context";
 import { createPrismaClient, type PrismaClient } from "./client";
 
 type HyperdriveBinding = { connectionString?: string };
@@ -21,15 +21,10 @@ export type RuntimeDatabaseConnection = {
  * to a migration credential: migrations use `DIRECT_DATABASE_URL` separately.
  */
 export async function resolveRuntimeDatabaseConnection(): Promise<RuntimeDatabaseConnection> {
-  let context: Awaited<ReturnType<typeof getCloudflareContext<Record<string, unknown>, unknown>>> | undefined;
-  try {
-    context = await getCloudflareContext({ async: true });
-  } catch {
-    // Not running inside a Cloudflare/OpenNext context.
-  }
+  const context = await getRuntimeCloudflareContext();
 
   if (context) {
-    const hyperdrive = (context.env as { HYPERDRIVE?: HyperdriveBinding }).HYPERDRIVE;
+    const hyperdrive = context.env?.HYPERDRIVE as HyperdriveBinding | undefined;
     if (hyperdrive?.connectionString) {
       return { url: hyperdrive.connectionString, requestScoped: true };
     }

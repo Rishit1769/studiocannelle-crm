@@ -230,7 +230,15 @@ export function ImportClient() {
         <p className="text-sm text-muted-foreground">
           Upload or paste CSV data, adjust the column mapping, review row-level errors and
           duplicates, then confirm the import. Limit: {CSV_LIMITS.maxRows} data rows and{" "}
-          {Math.round(CSV_LIMITS.maxBytes / 1024)} KiB.
+          {Math.round(CSV_LIMITS.maxBytes / 1024)} KiB.{" "}
+          <a
+            href="/api/clients/import/template"
+            download
+            className="font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Download CSV template
+          </a>{" "}
+          (header row only).
         </p>
       </div>
 
@@ -272,6 +280,25 @@ export function ImportClient() {
             onChange={(event) => setSourceName(event.target.value)}
             className="min-h-9 w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
+        </div>
+        <div className="space-y-1">
+          <label htmlFor="import-default-date" className="block text-sm font-medium text-foreground">
+            Follow-up date for rows without one (optional)
+          </label>
+          <Input
+            id="import-default-date"
+            type="date"
+            value={defaultDate}
+            disabled={previewing || committing}
+            onChange={(event) => {
+              setDefaultDate(event.target.value);
+              if (preview) setMappingDirty(true);
+            }}
+            className="max-w-56"
+          />
+          <p className="text-sm text-muted-foreground">
+            Open leads need a follow-up date. Dates already in the file are not changed.
+          </p>
         </div>
         <div className="space-y-1">
           <label htmlFor="import-csv-text" className="block text-sm font-medium text-foreground">
@@ -360,25 +387,6 @@ export function ImportClient() {
                 </NativeSelect>
               </div>
             ))}
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="import-default-date" className="block text-sm font-medium text-foreground">
-              Follow-up date for rows without one (optional)
-            </label>
-            <Input
-              id="import-default-date"
-              type="date"
-              value={defaultDate}
-              disabled={previewing || committing}
-              onChange={(event) => {
-                setDefaultDate(event.target.value);
-                setMappingDirty(true);
-              }}
-              className="max-w-56"
-            />
-            <p className="text-sm text-muted-foreground">
-              Open leads need a follow-up date. Dates already in the file are not changed.
-            </p>
           </div>
           {mappingDirty ? (
             <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
@@ -554,6 +562,11 @@ export function ImportClient() {
                             Valid
                           </span>
                         )}
+                        {row.flags?.length ? (
+                          <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                            Flag{row.flags.length > 1 ? "s" : ""}
+                          </span>
+                        ) : null}
                         {row.duplicateWarnings.length > 0 ? (
                           <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
                             {row.duplicateWarnings.length} duplicate{" "}
@@ -577,6 +590,13 @@ export function ImportClient() {
                         <ul className="list-disc space-y-0.5 pl-5 text-xs text-muted-foreground">
                           {row.notes.map((note) => (
                             <li key={note}>{note}</li>
+                          ))}
+                        </ul>
+                      ) : null}
+                      {row.flags?.length ? (
+                        <ul className="list-disc space-y-0.5 pl-5 text-xs text-amber-700 dark:text-amber-300">
+                          {row.flags.map((flag) => (
+                            <li key={flag}>{flag}</li>
                           ))}
                         </ul>
                       ) : null}

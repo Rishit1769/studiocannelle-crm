@@ -1,4 +1,4 @@
-import { getCloudflareContext } from "@opennextjs/cloudflare";
+import { getRuntimeCloudflareContext } from "@/server/cloudflare-context";
 import type { RealtimeEnv } from "./types";
 
 export type CallInvalidationReason =
@@ -18,7 +18,8 @@ export async function notifyCallInvalidation(
   reason: CallInvalidationReason,
 ): Promise<boolean> {
   try {
-    const context = await getCloudflareContext({ async: true });
+    const context = await getRuntimeCloudflareContext();
+    if (!context) return false;
     const env = context.env as RealtimeEnv;
     const namespace = env.CALL_REALTIME;
     if (!namespace) return false;

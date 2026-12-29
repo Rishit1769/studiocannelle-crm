@@ -31,7 +31,9 @@ import {
 } from "@/app/api/clients/saved-views/[id]/route";
 import { POST as importPreviewRoute } from "@/app/api/clients/import/preview/route";
 import { POST as importCommitRoute } from "@/app/api/clients/import/commit/route";
+import { GET as importTemplateRoute } from "@/app/api/clients/import/template/route";
 import { GET as exportRoute } from "@/app/api/clients/export/route";
+import { CSV_IMPORT_FIELDS, parseCsv } from "@/lib/csv";
 import { deleteDeliveryRows } from "./helpers/delivery-cleanup";
 
 vi.mock("@/server/db", () => ({
@@ -669,6 +671,46 @@ describe("CSV import preview and commit", () => {
     expect(new Date(client.nextActionAt!).toISOString()).toBe("2030-01-14T18:30:00.000Z");
     expect(client.importedDetails).toMatchObject({ Priority: "A - Call first", Status: "Not contacted", Website: "Not found", Phone: "+91 90000 00011; +91 90000 00012" });
     expect(await prisma.contact.count({ where: { clientId: id } })).toBe(2);
+  });
+
+  it("shows every row error at once, flags C - Find contact first and serves the header-only template", async () => {
+    const actor = await makeUser("import-multi-error");
+    const tag = randomUUID().slice(0, 8);
+    const csv = [
+      "Lead ID,Business name,Website,Priority,Status,Owner,Next Action,Next Action At,Do Not Contact,Do Not Contact Reason,Do Not Contact Confirmed,Contact Name,Contact Email,Contact Phone",
+      `${tag}-1,Multi Error,,C - Find contact first,Not contacted,missing@example.test,,,true,,,Asha,valid@example.test,+91 98765 43210`,
+      `${tag}-2,,not-a-url,B - Warm,New,,,2030-01-01T10:00:00Z,,,,Asha,bad-email,123456abc`,
+    ].join("\n");
+    const cookie = await cookieFor(actor.id);
+    const preview = await importPreviewRoute(
+      jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }),
+    );
+    expect(preview.status).toBe(200);
+    const body = await preview.json();
+    expect(body.rows[0].flags).toEqual([expect.stringMatching(/find contact first/i)]);
+    expect(body.rows[0].errors.map((error: { field: string }) => error.field)).toEqual(
+      expect.arrayContaining([
+        "ownerEmail",
+        "nextAction",
+        "nextActionAt",
+        "doNotContactReason",
+        "doNotContactConfirmed",
+      ]),
+    );
+    expect(body.rows[1].errors.map((error: { field: string }) => error.field)).toEqual(
+      expect.arrayContaining(["brandName", "website", "contactEmail", "contactPhone"]),
+    );
+
+    const unauth = await importTemplateRoute(jsonRequest("/api/clients/import/template"));
+    expect(unauth.status).toBe(401);
+    const template = await importTemplateRoute(
+      jsonRequest("/api/clients/import/template", { cookie }),
+    );
+    expect(template.status).toBe(200);
+    expect(template.headers.get("content-disposition")).toContain("clients-import-template.csv");
+    const parsed = parseCsv(await template.text());
+    expect(parsed.rowCount).toBe(0);
+    expect(parsed.records).toEqual([[...CSV_IMPORT_FIELDS]]);
   });
 
   it("previews without client writes, requires duplicate confirmation, commits transactionally and retries idempotently", async () => {

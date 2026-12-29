@@ -622,6 +622,69 @@ export type ValidatedCreateClient = {
   explicitPrimaryCount: number;
 };
 
+export type CreateClientRuleIssue = {
+  code: string;
+  field: string;
+  message: string;
+};
+
+/**
+ * Collect all request-rule violations without throwing, so CSV preview can
+ * show every problem on a row at once. createClient keeps throwing the first.
+ */
+export function getCreateClientRuleIssues(
+  input: CreateClientInput,
+  now: Date = new Date(),
+): CreateClientRuleIssue[] {
+  const stage = (input.stage ?? "NEW") as ClientStageValue;
+  const nextAction = input.nextAction ?? null;
+  const nextActionAt = input.nextActionAt ?? null;
+  const lostReason = (input.lostReason ?? null) as LostReasonValue | null;
+  const lostReasonDetail = input.lostReasonDetail ?? null;
+  const issues: CreateClientRuleIssue[] = [
+    ...getStageInvariantIssues(
+      { stage, nextAction, nextActionAt, lostReason, lostReasonDetail },
+      now,
+    ),
+  ];
+
+  const doNotContact = input.doNotContact ?? false;
+  const dncReason = input.doNotContactReason ?? null;
+  if (doNotContact) {
+    if (!dncReason) {
+      issues.push({
+        code: "DNC_REASON_REQUIRED",
+        field: "doNotContactReason",
+        message: "A reason is required when setting do not contact.",
+      });
+    }
+    if (input.doNotContactConfirmed !== true) {
+      issues.push({
+        code: "DNC_CONFIRMATION_REQUIRED",
+        field: "doNotContactConfirmed",
+        message: "Explicit confirmation is required to change do not contact.",
+      });
+    }
+  } else if (dncReason) {
+    issues.push({
+      code: "DNC_REASON_NOT_ALLOWED",
+      field: "doNotContactReason",
+      message: "Do-not-contact reason is only valid when the flag is enabled.",
+    });
+  }
+
+  const contacts = input.contacts ?? [];
+  const explicitPrimaryCount = contacts.filter((contact) => contact.isPrimary === true).length;
+  if (explicitPrimaryCount > 1) {
+    issues.push({
+      code: "PRIMARY_CONTACT_INVALID",
+      field: "contacts",
+      message: "Only one contact may be marked primary.",
+    });
+  }
+  return issues;
+}
+
 /**
  * Pure request-rule validation shared by createClient and CSV preview so
  * preview surfaces the same codes/messages without writing anything.
@@ -638,50 +701,12 @@ export function validateCreateClientRules(
   const nextActionAt = input.nextActionAt ?? null;
   const lostReason = (input.lostReason ?? null) as LostReasonValue | null;
   const lostReasonDetail = input.lostReasonDetail ?? null;
-  const issues = getStageInvariantIssues(
-    { stage, nextAction, nextActionAt, lostReason, lostReasonDetail },
-    now,
-  );
+  const issues = getCreateClientRuleIssues(input, now);
   if (issues.length > 0) throw ruleError(issues[0]!);
-
   const doNotContact = input.doNotContact ?? false;
   const dncReason = input.doNotContactReason ?? null;
-  if (doNotContact) {
-    if (!dncReason) {
-      throw new ClientServiceError(
-        400,
-        "DNC_REASON_REQUIRED",
-        "A reason is required when setting do not contact.",
-        { field: "doNotContactReason" },
-      );
-    }
-    if (input.doNotContactConfirmed !== true) {
-      throw new ClientServiceError(
-        400,
-        "DNC_CONFIRMATION_REQUIRED",
-        "Explicit confirmation is required to change do not contact.",
-        { field: "doNotContactConfirmed" },
-      );
-    }
-  } else if (dncReason) {
-    throw new ClientServiceError(
-      400,
-      "DNC_REASON_NOT_ALLOWED",
-      "Do-not-contact reason is only valid when the flag is enabled.",
-      { field: "doNotContactReason" },
-    );
-  }
-
   const contacts = input.contacts ?? [];
   const explicitPrimaryCount = contacts.filter((contact) => contact.isPrimary === true).length;
-  if (explicitPrimaryCount > 1) {
-    throw new ClientServiceError(
-      400,
-      "PRIMARY_CONTACT_INVALID",
-      "Only one contact may be marked primary.",
-      { field: "contacts" },
-    );
-  }
 
   return {
     brandName,
