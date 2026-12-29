@@ -1,0 +1,375 @@
+FORCE lane foundation resuming local-9c5e982f346b1405b0d8f1a59abfb2a7c2208059ff0b5b30858e0f7634ba2eb8
+↻ Resumed session local-9c5e982f346b1405b0d8f1a59abfb2a7c2208059ff0b5b30858e0f7634ba2eb8 (1 user message, 122 total messages)
+│ tests/unit/test-db-guard.test.ts
+│ @@ -30,4 +30,24 @@
+│        /unsupported scheme/i,
+│      );
+│    });
+│ +
+│ +  it("rejects encoded backticks and slashes in database names", () => {
+│ +    expect(() =>
+│ +      assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle%60_test"),
+│ +    ).toThrow(/must match|ASCII/i);
+│ +    expect(() =>
+│ +      assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle%2Ffoo_test"),
+│ +    ).toThrow(/must match|ASCII|invalid/i);
+│ +  });
+│ +
+│ +  it("rejects connection-redirecting query parameters", () => {
+│ +    expect(() =>
+│ +      assertSafeTestDatabaseUrl(
+│ +        "mysql://root@127.0.0.1:3306/studiocanelle_test?socketPath=/tmp/mysql.sock",
+│ +      ),
+│ +    ).toThrow(/query/i);
+│ +    expect(() =>
+│ +      assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle_test?ssl=true"),
+│ +    ).toThrow(/query/i);
+│ +  });
+│  });
+│ src/server/db/runtime.ts
+│ @@ -3,41 +3,78 @@
+│
+│  type HyperdriveBinding = { connectionString?: string };
+│
+│ +export type RuntimeDatabaseConnection = {
+│ +  url: string;
+│ +  /**
+│ +   * True when resolved inside a Cloudflare/OpenNext Worker context. Worker
+│ +   * instances must be created per request and never cached at module scope.
+│ +   */
+│ +  requestScoped: boolean;
+│ +};
+│ +
+│  /**
+│ - * Resolve the runtime database connection string.
+│ + * Resolve the runtime database connection.
+│   *
+│   * In Cloudflare Workers/OpenNext the connection comes from the Hyperdrive
+│   * binding (scheme normalized later in `createPrismaClient`). Outside the
+│   * Worker context (local scripts/tests) `DATABASE_URL` is used. Never fall back
+│   * to a migration credential: migrations use `DIRECT_DATABASE_URL` separately.
+│   */
+│ -export async function resolveRuntimeDatabaseUrl(): Promise<string> {
+│ +export async function resolveRuntimeDatabaseConnection(): Promise<RuntimeDatabaseConnection> {
+│ +  let context: Awaited<ReturnType<typeof getCloudflareContext<Record<string, unknown>, unknown>>> | undefined;
+│    try {
+│ -    const context = await getCloudflareContext({ async: true });
+│ +    context = await getCloudflareContext({ async: true });
+│ +  } catch {
+│ +    // Not running inside a Cloudflare/OpenNext context.
+│ +  }
+│ +
+│ +  if (context) {
+│      const hyperdrive = (context.env as { HYPERDRIVE?: HyperdriveBinding }).HYPERDRIVE;
+│      if (hyperdrive?.connectionString) {
+│ -      return hyperdrive.connectionString;
+│ +      return { url: hyperdrive.connectionString, requestScoped: true };
+│      }
+│ -  } catch {
+│ -    // Not running inside a Cloudflare/OpenNext context; fall through.
+│ +    const configured = process.env.DATABASE_URL;
+│ +    if (configured) {
+│ +      return { url: configured, requestScoped: true };
+│ +    }
+│ +    throw new Error(
+│ +      "No database connection configured in Cloudflare context (HYPERDRIVE binding or DATABASE_URL)",
+│ +    );
+│    }
+│
+│    const configured = process.env.DATABASE_URL;
+│    if (configured) {
+│ -    return configured;
+│ +    return { url: configured, requestScoped: false };
+│    }
+│
+│    throw new Error("No database connection configured (HYPERDRIVE binding or DATABASE_URL)");
+│  }
+│
+│ -let cached: PrismaClient | undefined;
+│ -let cachedUrl: string | undefined;
+│ +export async function resolveRuntimeDatabaseUrl(): Promise<string> {
+│ +  const connection = await resolveRuntimeDatabaseConnection();
+│ +  return connection.url;
+│ +}
+│
+│ +let nodeCached: PrismaClient | undefined;
+│ +let nodeCachedUrl: string | undefined;
+│ +
+│ +/**
+│ + * Return a Prisma client for the current runtime.
+│ + *
+│ + * Worker-context clients are request-scoped: a new instance is returned on
+│ + * every call so connections/adapters are never shared across requests. Node
+│ + * local usage (scripts/dev outside Workers) may reuse a cached instance for the
+│ + * same connection string.
+│ + */
+│  export async function getPrismaClient(): Promise<PrismaClient> {
+│ -  const url = await resolveRuntimeDatabaseUrl();
+│ -  if (!cached || cachedUrl !== url) {
+│ … omitted 14 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/test-db/guard.ts
+│ @@ -1,7 +1,8 @@
+│  /**
+│   * Guard used before any integration test touches a database. Integration
+│   * commands (including `prisma migrate deploy`) must never target a shared,
+│ - * staging or production database.
+│ + * staging or production database, and must not allow connection options that
+│ + * redirect the driver elsewhere.
+│   */
+│  export function assertSafeTestDatabaseUrl(raw: string | undefined): string {
+│    if (!raw || !raw.trim()) {
+│ @@ -24,17 +25,24 @@
+│      throw new Error(`Refusing test database with unsupported scheme: ${url.protocol}`);
+│    }
+│
+│ +  if (url.search || url.hash) {
+│ +    throw new Error(
+│ +      "Refusing test database URL with query parameters or fragments (e.g. socketPath).",
+│ +    );
+│ +  }
+│ +
+│    const databaseName = decodeURIComponent(url.pathname.replace(/^\//, ""));
+│    if (!databaseName) {
+│      throw new Error("TEST_DATABASE_URL must include a database name.");
+│    }
+│ -  if (!/_test$/i.test(databaseName)) {
+│ -    throw new Error(
+│ -      `Refusing to use database "${databaseName}": test database names must end in "_test".`,
+│ -    );
+│ -  }
+│    if (/prod/i.test(databaseName) || /prod/i.test(url.hostname)) {
+│      throw new Error("Refusing test database that looks like production.");
+│ +  }
+│ +  if (!/^[A-Za-z0-9_]+_test$/.test(databaseName)) {
+│ +    throw new Error(
+│ +      `Refusing database "${databaseName}": test database names must match ^[A-Za-z0-9_]+_test$ ` +
+│ +        '(only ASCII letters, digits and underscores; must end in "_test").',
+│ +    );
+│    }
+│
+│    const host = url.hostname.toLowerCase();
+│ scripts/test-db/setup.sh
+│ @@ -4,8 +4,8 @@
+│
+│  DB_NAME="${1:-studiocanelle_test}"
+│
+│ -if [[ ! "$DB_NAME" =~ _test$ ]]; then
+│ -  echo "Refusing: test database name must end in _test (got: $DB_NAME)" >&2
+│ +if [[ ! "$DB_NAME" =~ ^[A-Za-z0-9_]+_test$ ]]; then
+│ +  echo "Refusing: test database name must match ^[A-Za-z0-9_]+_test$ (got: $DB_NAME)" >&2
+│    exit 1
+│  fi
+│  if [[ "$DB_NAME" == *prod* ]]; then
+│ @@ -17,6 +17,14 @@
+│  MYSQL_PORT="${MYSQL_ADMIN_PORT:-3306}"
+│  MYSQL_USER="${MYSQL_ADMIN_USER:-root}"
+│
+│ +case "$MYSQL_HOST" in
+│ +  localhost|127.0.0.1|::1|\[::1\]) ;;
+│ +  *)
+│ +    echo "Refusing: MYSQL_ADMIN_HOST must be a loopback address (got: $MYSQL_HOST)" >&2
+│ +    exit 1
+│ +    ;;
+│ +esac
+│ +
+│  mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" \
+│    -e "CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+│
+│ tests/integration/foundation.test.ts
+│ @@ -14,7 +14,7 @@
+│
+│  afterAll(async () => {
+│    if (prisma) {
+│ -    await prisma.user.deleteMany({ where: { email: { startsWith: "it-foundation-" } } });
+│ +    // Each test cleans up its own exact, uniquely generated records.
+│      await prisma.$disconnect();
+│    }
+│  });
+│ @@ -56,9 +56,11 @@
+│
+│    it("commits a multi-record transaction and persists related records", async () => {
+│      const user = await createSyntheticUser("commit");
+│ +    let callLogId: string | undefined;
+│ +    let contactId: string | undefined;
+│      let clientId: string | undefined;
+│      try {
+│ -      const client = await prisma.$transaction(async (tx) => {
+│ +      const created = await prisma.$transaction(async (tx) => {
+│          const createdClient = await tx.client.create({
+│            data: {
+│              clientCode: `T-${randomUUID().slice(0, 12)}`,
+│ @@ -79,7 +81,7 @@
+│              normalizedEmail: "contact@example.test",
+│            },
+│          });
+│ -        await tx.callLog.create({
+│ +        const callLog = await tx.callLog.create({
+│            data: {
+│              clientId: createdClient.id,
+│              contactId: contact.id,
+│ @@ -89,27 +91,37 @@
+│              discussion: "Synthetic discovery call",
+│            },
+│          });
+│ -        return createdClient;
+│ +        return { client: createdClient, contactId: contact.id, callLogId: callLog.id };
+│        });
+│ -      clientId = client.id;
+│ +      clientId = created.client.id;
+│ +      contactId = created.contactId;
+│ +      callLogId = created.callLogId;
+│
+│        const stored = await prisma.client.findUniqueOrThrow({
+│ -        where: { id: client.id },
+│ +        where: { id: created.client.id },
+│          include: { contacts: true, callLogs: true },
+│        });
+│        expect(stored.estimatedValue?.toString()).toBe("49999.9999");
+│        expect(stored.contacts).toHaveLength(1);
+│        expect(stored.callLogs).toHaveLength(1);
+│      } finally {
+│ -      await prisma.callLog.deleteMany({ where: { clientId } });
+│ -      await prisma.contact.deleteMany({ where: { clientId } });
+│ -      await prisma.client.deleteMany({ where: { id: clientId } });
+│ -      await prisma.user.delete({ where: { id: user.id } });
+│ +      if (callLogId) {
+│ +        await prisma.callLog.deleteMany({ where: { id: callLogId } });
+│ +      }
+│ +      if (contactId) {
+│ +        await prisma.contact.deleteMany({ where: { id: contactId } });
+│ +      }
+│ +      if (clientId) {
+│ +        await prisma.client.deleteMany({ where: { id: clientId } });
+│ +      }
+│ +      await prisma.user.deleteMany({ where: { id: user.id } });
+│      }
+│    });
+│
+│    it("rolls back the whole transaction when an error is thrown", async () => {
+│ -    const email = `it-foundation-rollback-${randomUUID()}@example.test`;
+│ +    const rollbackId = randomUUID();
+│ +    const email = `it-foundation-rollback-${rollbackId}@example.test`;
+│ +    const brandName = `Rolled Back Brand ${rollbackId}`;
+│      await expect(
+│        prisma.$transaction(async (tx) => {
+│          const user = await tx.user.create({
+│ @@ -117,9 +129,9 @@
+│          });
+│ … omitted 44 diff line(s) across 1 additional file(s)/section(s)
+│ prisma.config.ts
+│ @@ -2,16 +2,16 @@
+│  import path from "node:path";
+│  import { defineConfig } from "prisma/config";
+│
+│ -// Prisma Migrate always runs from a controlled Node runner using a direct
+│ -// connection (DIRECT_DATABASE_URL). The Worker runtime never uses this config;
+│ -// it connects through the Hyperdrive binding via src/server/db/client.ts.
+│ -// The fallback value is intentionally a non-existent local database so that
+│ -// schema-only commands (validate/generate) work without configuration while any
+│ -// migrate command still fails safely instead of touching another database.
+│ +// Prisma Migrate always runs from a controlled Node runner using a dedicated
+│ +// least-privilege migration connection (DIRECT_DATABASE_URL). The Worker
+│ +// runtime never uses this config; it connects through the Hyperdrive binding
+│ +// via src/server/db/runtime.ts. There is deliberately no runtime
+│ +// DATABASE_URL fallback. The sentinel target is a non-existent local database
+│ +// so schema-only commands (validate/generate) work without configuration while
+│ +// any migrate command still fails safely instead of touching another database.
+│  const migrationUrl =
+│ -  process.env.DIRECT_DATABASE_URL ??
+│ -  process.env.DATABASE_URL ??
+│ -  "mysql://unconfigured:MISSING@127.0.0.1:3306/studiocanelle_unconfigured";
+│ +  process.env.DIRECT_DATABASE_URL?.trim() ||
+│ +  "mysql://unconfigured:unconfigured@127.0.0.1:3306/studiocanelle_migration_unconfigured";
+│
+│  export default defineConfig({
+│    schema: path.join("prisma", "schema.prisma"),
+│ wrangler.jsonc
+│ @@ -8,15 +8,13 @@
+│      "directory": ".open-next/assets",
+│      "binding": "ASSETS"
+│    },
+│ -  // Local development placeholder only. Replace `id` with the staging/production
+│ -  // Hyperdrive configuration id via deployment secrets/config before deploying;
+│ -  // override the local connection with
+│ -  // CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE.
+│ +  // Replace `id` with the staging/production Hyperdrive configuration id before
+│ +  // deploying. No credentials are embedded here: for local development set
+│ +  // CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE in your untracked env.
+│    "hyperdrive": [
+│      {
+│        "binding": "HYPERDRIVE",
+│ -      "id": "00000000000000000000000000000000",
+│ -      "localConnectionString": "mysql://studio_crm_dev:local-only-password@127.0.0.1:3306/studiocanelle_dev"
+│ +      "id": "00000000000000000000000000000000"
+│      }
+│    ]
+│  }
+│ docs/runbooks/foundation-setup.md
+│ @@ -40,11 +40,16 @@
+│  - Hyperdrive `mysql://` URLs are normalized to `mariadb://` before adapter
+│    construction (`normalizeMariaDbUrl`).
+│  - Runtime resolves the connection from the `HYPERDRIVE` binding first, then
+│ -  `DATABASE_URL` outside Cloudflare. Migrations use `DIRECT_DATABASE_URL` via
+│ -  `prisma.config.ts` on a separate runner.
+│ +  `DATABASE_URL` outside Cloudflare. Worker-context Prisma clients are
+│ +  created per call (request-scoped, never cached at module scope); local Node
+│ +  usage may reuse a cached client for the same URL. Migrations use
+│ +  `DIRECT_DATABASE_URL` only via `prisma.config.ts` on a separate runner (no
+│ +  runtime `DATABASE_URL` fallback).
+│
+│ -`wrangler.jsonc` contains a placeholder Hyperdrive id and local-only connection
+│ -string; replace these with staging/production configuration outside Git before
+│ +`wrangler.jsonc` contains only a placeholder Hyperdrive id. No connection
+│ +string or password is embedded: set
+│ +`CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` in your untracked
+│ +environment for local preview and replace the id for staging/production before
+│  deploying.
+│
+│  ## Schema and migration scope
+│ docs/runbooks/foundation-setup.md
+│ @@ -101,8 +101,10 @@
+│  ## Safety guards
+│
+│  - Integration tests require `TEST_DATABASE_URL`, a loopback host and a database
+│ -  name ending in `_test`; anything else (including any `prod` name) is refused
+│ -  before migrations or queries run.
+│ +  name matching `^[A-Za-z0-9_]+_test$`; anything else (including any `prod` name,
+│ +  encoded punctuation/slashes or query parameters such as `socketPath`) is
+│ +  refused before migrations or queries run. `scripts/test-db/setup.sh` applies
+│ +  the same name rule and loopback-only admin host check.
+│  - CI runs against an ephemeral MySQL 8.4 service database only.
+│  - No destructive commands, real credentials, deployments or external services
+│    are part of these workflows.
+Applied the foundation corrections and preserved all prior uncommitted work.
+
+Red-first proof
+- Added guard unit cases for encoded backtick (`%60`), encoded slash (`%2F`), and connection query parameters (`socketPath`, `ssl`); ran `pnpm test:unit` before the fix: 2 new tests failed, 9 passed.
+
+Changes
+- `scripts/test-db/guard.ts`: database name must match `^[A-Za-z0-9_]+_test$` after decoding; rejects query strings/fragments; keeps loopback-only and production-name checks.
+- `scripts/test-db/setup.sh`: same strict identifier regex and loopback-only `MYSQL_ADMIN_HOST`.
+- `prisma.config.ts`: removed runtime `DATABASE_URL` fallback; uses `DIRECT_DATABASE_URL` or non-existent migration sentinel only.
+- `wrangler.jsonc`: removed embedded local connection string/password; documents `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` override.
+- `src/server/db/runtime.ts`: Worker/Cloudflare-context clients are request-scoped per call; Node local caching retained only outside Cloudflare context.
+- `tests/integration/foundation.test.ts`: removed broad `afterAll` prefix deletion; all cleanup is guarded by defined exact IDs; rollback assertion uses a unique fixture brand/email.
+- `tests/unit/test-db-guard.test.ts`: added encoded-name and query-parameter rejection cases.
+- `docs/runbooks/foundation-setup.md`: updated guard, migration credential, wrangler and request-scoped client notes.
+
+Verification actually run
+- `pnpm test:unit`: 3 files, 11 tests passed
+- `pnpm typecheck`: passed
+- `pnpm lint`: passed
+- `pnpm test:integration`: 1 file, 5 tests passed
+- `pnpm build`: succeeded
+- `pnpm prisma validate`: schema valid
+- Setup script rejection checks: backtick database name refused; non-loopback admin host refused
+- Post-test DB residue check: 0 leftover fixture users/clients
+- `dream_build.md` hash unchanged (`2886963b...cec51`); `PROGRESS.md` untouched
+
+LANE NOTES
+- Test DB URLs must be loopback with database name matching `^[A-Za-z0-9_]+_test$` and no query parameters. Integration cleanup uses exact generated IDs only.
+- Worker runtime must call `getPrismaClient()` per request; Node-only caching is only for non-Cloudflare execution.
+- Migrations rely solely on `DIRECT_DATABASE_URL` in `prisma.config.ts`; `wrangler.jsonc` contains no credentials.
+
+session_id: local-9c5e982f346b1405b0d8f1a59abfb2a7c2208059ff0b5b30858e0f7634ba2eb8
+EXIT=0

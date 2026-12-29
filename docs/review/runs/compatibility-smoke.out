@@ -1,0 +1,285 @@
+FORCE lane runtime-validation fresh session (new lane)
+│ scripts/smoke/local-workerd.ts
+│ @@ -0,0 +1,642 @@
+│ +/**
+│ + * Reproducible local workerd smoke for the Phase 1 CRM stack.
+│ + *
+│ + * What it does:
+│ + *   1. Requires a guarded TEST_DATABASE_URL (loopback, database name `*_test`).
+│ + *   2. Builds the OpenNext Worker (skip with `--skip-build` when already built).
+│ + *   3. Applies Prisma migrations through the controlled Node runner
+│ + *      (`prisma migrate deploy`, DIRECT_DATABASE_URL only).
+│ + *   4. Starts its OWN local `wrangler dev` server on a fresh free port, with a
+│ + *      fresh local persistence directory and a local Hyperdrive connection
+│ + *      string bound to the guarded test database. It never stops or reuses an
+│ + *      already-running server and never uses `--remote`.
+│ + *   5. Generates a per-run synthetic AUTH_SECRET, synthetic active admin
+│ + *      identity, synthetic client fixtures (never logged with credentials).
+│ + *   6. Exercises real HTTP against the local Worker: health, sign-in cookie
+│ + *      flags, session verification, create/read/update with an explicit
+│ + *      synthetic owner, invalid-update rollback, stale-version conflict,
+│ + *      concurrent client codes, sign-out revocation.
+│ + *   7. Removes its exact synthetic rows and rate-limit keys from the guarded
+│ + *      test database, stops its own server and removes its temp state.
+│ + *
+│ + * Not covered here (see docs/runbooks/staging-smoke.md and
+│ + * docs/phases/phase-1-local-compatibility.md):
+│ + *   - Deployed Cloudflare staging smoke, remote MySQL/TLS and Hyperdrive.
+│ + *   - R2 private attachment retrieval and Durable Object WebSocket flows
+│ + *     (their feature lanes/bindings are still pending).
+│ + */
+│ +import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+│ +import { randomBytes, randomUUID } from "node:crypto";
+│ +import { existsSync, mkdtempSync, rmSync } from "node:fs";
+│ +import { createServer } from "node:net";
+│ +import { tmpdir } from "node:os";
+│ +import path from "node:path";
+│ +import { config as loadEnv } from "dotenv";
+│ +import { assertSafeTestDatabaseUrl } from "../test-db/guard";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "../../src/server/db/node-client";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ +import { hashPassword } from "../../src/server/auth/password";
+│ +
+│ +loadEnv({ path: ".env.test.local", quiet: true });
+│ +loadEnv({ path: ".env.test", quiet: true });
+│ +
+│ +const repoRoot = process.cwd();
+│ +const skipBuild = process.argv.includes("--skip-build");
+│ +
+│ +function assert(condition: unknown, message: string): asserts condition {
+│ +  if (!condition) throw new Error(`Smoke assertion failed: ${message}`);
+│ +}
+│ +
+│ +function sleep(ms: number): Promise<void> {
+│ +  return new Promise((resolve) => setTimeout(resolve, ms));
+│ +}
+│ +
+│ +function tail(text: string, maxLines = 30): string {
+│ +  return text.trim().split("\n").slice(-maxLines).join("\n");
+│ +}
+│ +
+│ +function toHyperdriveLocalUrl(raw: string): string {
+│ +  // Wrangler's local Hyperdrive connection string expects mysql:// (the app's
+│ +  // adapter normalizes it back to mariadb:// inside the Worker).
+│ +  const trimmed = raw.trim();
+│ +  if (/^(mysql|mysql2|mariadb):\/\//i.test(trimmed)) {
+│ +    return trimmed.replace(/^(mysql|mysql2|mariadb):\/\//i, "mysql://");
+│ +  }
+│ +  return trimmed;
+│ +}
+│ +
+│ +function getFreePort(): Promise<number> {
+│ +  return new Promise((resolve, reject) => {
+│ +    const server = createServer();
+│ +    server.unref();
+│ +    server.on("error", reject);
+│ +    server.listen(0, "127.0.0.1", () => {
+│ +      const address = server.address();
+│ +      const port = typeof address === "object" && address ? address.port : 0;
+│ +      server.close((error) => {
+│ +        if (error) reject(error);
+│ +        else if (!port) reject(new Error("Unable to allocate a local port."));
+│ … omitted 564 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/smoke/local-workerd.ts
+│ @@ -106,6 +106,16 @@
+│
+│  async function main(): Promise<void> {
+│    const testDbUrl = assertSafeTestDatabaseUrl(process.env.TEST_DATABASE_URL);
+│ +  // Wrangler's local Hyperdrive parser refuses connection strings with an empty
+│ +  // password, even when a local test MySQL user allows passwordless TCP login.
+│ +  const parsedDbUrl = new URL(toHyperdriveLocalUrl(testDbUrl));
+│ +  if (!parsedDbUrl.password) {
+│ +    throw new Error(
+│ +      "TEST_DATABASE_URL must include a non-empty password for local Hyperdrive. " +
+│ +        "Create a password-protected local test user limited to the *_test database " +
+│ +        "and set its URL in .env.test (see docs/phases/phase-1-local-compatibility.md).",
+│ +    );
+│ +  }
+│    const runId = randomUUID();
+│    const marker = `SMOKE ${runId.slice(0, 8)}`;
+│    const email = `smoke-${runId}@example.test`;
+│ docs/phases/phase-1-local-compatibility.md
+│ @@ -0,0 +1,94 @@
+│ +# Phase 1 — Reproducible local Workers compatibility smoke
+│ +
+│ +Date: 2026-12-27
+│ +Status: Local workerd smoke implemented and verified on this host. Deployed Cloudflare staging smoke with isolated remote MySQL/TLS is still pending (owner authorized Phase 1 local work; staging infrastructure/credentials are not available here). No deployment was performed.
+│ +
+│ +Related: `docs/phases/phase-0-compatibility-evidence.md`, `scripts/smoke/local-workerd.ts`, `docs/runbooks/staging-smoke.md`.
+│ +
+│ +## What the command does
+│ +
+│ +`pnpm exec tsx scripts/smoke/local-workerd.ts` is a self-contained local smoke against the guarded test database:
+│ +
+│ +1. Loads `.env.test.local` / `.env.test` and requires `TEST_DATABASE_URL` to pass `scripts/test-db/guard.ts` (loopback host, database name matching `^[A-Za-z0-9_]+_test$`, no production-like names/options).
+│ +2. Builds the OpenNext Worker (`opennextjs-cloudflare build`; use `--skip-build` only when `.open-next` is already current).
+│ +3. Applies Prisma migrations through the controlled Node runner (`prisma migrate deploy` with `DIRECT_DATABASE_URL` set to the guarded `_test` URL; never from request code).
+│ +4. Starts its own local `wrangler dev` server on freshly allocated loopback ports with:
+│ +   - an isolated temporary persistence directory (`--persist-to`), so no existing server or local state is reused and stale Hyperdrive state cannot leak in;
+│ +   - `--local` only (no `--remote`, no Cloudflare account or credentials);
+│ +   - `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` bound to the guarded loopback `_test` URL;
+│ +   - a per-run generated synthetic `AUTH_SECRET` and `APP_BASE_URL` passed as Worker vars (never printed);
+│ +   - cleanup that terminates only the process group it spawned (never stops an existing Wrangler server).
+│ +5. Creates one synthetic `ACTIVE` ADMIN account with a per-run synthetic email and password in the guarded DB (never prints credentials, tokens or DB URLs).
+│ +6. Exercises actual HTTP against the local Worker:
+│ +   - `GET /api/health` returns 200 with `{ status: "ok", service: "studiocanelle-crm" }`.
+│ +   - `POST /api/auth/sign-in` returns 200 and sets `__Secure-authjs.session-token` with `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/` and the 8-hour `Max-Age` on the production build.
+│ +   - Session verification: `GET /api/clients` is 200 with the cookie and 401 without it.
+│ +   - Create/read/update a synthetic client with an explicit synthetic owner; checks owner, generated `CL-####` code, version `0 -> 1` and persisted fields.
+│ +   - Invalid update (`LOST` without a lost reason) is rejected (400 `LOST_REASON_REQUIRED`) with no partial change.
+│ +   - Stale update (old `expectedVersion`) is rejected (409 `STALE_VERSION`) with no partial change.
+│ +   - Six concurrent authenticated creates return six distinct, valid client codes and the explicit synthetic owner.
+│ +   - Sign-out clears the cookie, revokes the stored session row, and replaying the old cookie returns 401.
+│ +7. Cleans up only its exact synthetic fixtures in the guarded DB: synthetic clients, related stage history/services/contacts/activity, synthetic user and sessions, verification tokens and the exact hashed sign-in rate-limit keys. It verifies zero remaining synthetic rows. The shared `Service` catalog reference rows and the monotonic `ClientCodeSequence` are intentionally not reset (the app never resets the sequence and it is shared workspace state), and no other database rows are dropped or truncated.
+│ +
+│ +## Local dependency setup (clean checkout)
+│ +
+│ +Prerequisites: Node >= 22.12 (verified on 24.20.0), pnpm 12.23.0, local MySQL 8.4-compatible server reachable on loopback, `mysql` client.
+│ +
+│ +1. Install locked dependencies (postinstall runs `prisma generate`):
+│ +   ```bash
+│ +   pnpm install --frozen-lockfile
+│ +   ```
+│ +2. Create the isolated test database (non-destructive):
+│ +   ```bash
+│ +   pnpm test:db:setup
+│ +   ```
+│ +3. Configure `.env.test` (untracked) with a guarded URL. Wrangler's local Hyperdrive parser requires a **non-empty password** in the connection string, so use a local password-protected MySQL account limited to the `studiocanelle_test` database. Example local-only setup (choose your own local password; do not commit it):
+│ +   ```sql
+│ +   -- Run with your local MySQL admin client.
+│ +   CREATE USER 'studiocanelle_smoke'@'127.0.0.1' IDENTIFIED BY '<local-only-password>';
+│ +   GRANT ALL PRIVILEGES ON studiocanelle_test.* TO 'studiocanelle_smoke'@'127.0.0.1';
+│ +   ```
+│ +   Then in `.env.test`:
+│ +   ```
+│ +   TEST_DATABASE_URL=mysql://studiocanelle_smoke:<url-encoded-local-only-password>@127.0.0.1:3306/studiocanelle_test
+│ +   ```
+│ +   The guard still rejects non-loopback hosts, non-`_test` names and query options. No Cloudflare credentials or external network access are used by this command.
+│ +4. Run:
+│ +   ```bash
+│ +   pnpm exec tsx scripts/smoke/local-workerd.ts
+│ +   ```
+│ +   If your existing `TEST_DATABASE_URL` has no password, the script fails before building with a message pointing here (Wrangler rejects empty-password local Hyperdrive URLs).
+│ +
+│ +## Verification run on this host
+│ +
+│ +Verified on 2026-12-27 with the full build path and again with `--skip-build`, against a temporary local MySQL user limited to `studiocanelle_test` (removed after verification) and the local test database. Output summary (no credentials/tokens/URLs logged):
+│ +
+│ +- Guarded migrations applied via controlled Node runner.
+│ +- Local workerd health endpoint HTTP 200 (`status ok`).
+│ +- Synthetic sign-in cookie flags: Secure, HttpOnly, SameSite=Lax, Path=/, 8h TTL.
+│ +- Session verification: authenticated 200, missing cookie 401.
+│ +- Client create/read/update with explicit synthetic owner: `CL-0223` (first run) / `CL-0230` (full build run), version 0 -> 1.
+│ +- Invalid update rejected without persisting partial changes.
+│ +- Stale update rejected 409 `STALE_VERSION`, data unchanged.
+│ +- Concurrent client codes: 6 parallel creates, 6 unique codes.
+│ +- Sign-out revoked session; replayed cookie returned 401; stored session revoked.
+│ +- Cleanup removed exact synthetic fixtures (7 clients, user, sessions, rate keys) and verified zero leftovers.
+│ +
+│ +The temporary MySQL user was dropped after the run; no server process or smoke temp directory was left behind. A `ps` check showed no lingering workerd/wrangler process and the test DB had zero synthetic smoke users/clients. `pnpm typecheck` and scoped ESLint on the smoke script passed.
+│ +
+│ … omitted 16 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/staging-smoke.md
+│ @@ -0,0 +1,68 @@
+│ +# Staging smoke runbook (deferred; not yet executed)
+│ +
+│ +Status: Not executed. No Cloudflare credentials, staging Hyperdrive configuration or isolated remote MySQL/TLS connection is available on this host. This runbook defines the required authorized staging workflow only. Nothing here authorizes deployment, Cloudflare resource creation or production connection; do not claim a deployed smoke passed until an authorized operator runs and records it.
+│ +
+│ +Scope references: approved specification §4.2–4.3, §9, Phase 1 acceptance and §11. Local substitute evidence: `docs/phases/phase-1-local-compatibility.md` and `scripts/smoke/local-workerd.ts` (local workerd only; not staging proof).
+│ +
+│ +## Required authorized access (not present in this repository)
+│ +
+│ +Before running, an authorized owner/operator must supply, out of band and never in Git or logs:
+│ +
+│ +- Cloudflare account access for the chosen **staging** account: an authorized `wrangler login` session or scoped API token for staging only (Workers script deploy/version access for staging; Hyperdrive configuration read/update as needed; no production account or production resources).
+│ +- A **staging-only** Hyperdrive configuration id and its origin connection to an isolated staging MySQL database over TLS. Replace the placeholder `00000000000000000000000000000000` in staging deployment configuration only; do not commit staging/production ids or credentials. Do not point staging at production, development or test databases.
+│ +- An isolated staging MySQL 8.4 database with TLS certificate validation enabled, and **separate least-privilege accounts**:
+│ +  - runtime account (used through Hyperdrive) with only DML privileges needed by the app;
+│ +  - migration account (used only by the controlled Node migration runner) with DDL privileges;
+│ +  - optionally a separate backup account for backup/restore verification (out of scope here).
+│ +- Staging-only environment values kept in the operator's secret store or Cloudflare secrets: `AUTH_SECRET` (unique per environment, >= 32 chars), `DIRECT_DATABASE_URL` for the migration runner, and staging Worker secrets/vars as needed. No values are documented or stored here.
+│ +- Explicit owner authorization for the staging deploy scope, spend cap and test identity/account use. No real-user production data or production logs may be used; synthetic staging identities are preferred. If approved staging admin identities are used, never log passwords, session cookies, tokens or DB URLs.
+│ +
+│ +Environment isolation requirements (spec §4.3): separate development, staging and production databases, storage buckets (R2 bucket `studiocanelle-attachments-staging`, distinct from local/dev and production; see `docs/runbooks/storage.md`) and credentials. Never reuse `AUTH_SECRET`, database accounts, Hyperdrive configs or buckets across environments. Never run this runbook against production.
+│ +
+│ +## Preflight (local, no deployment)
+│ +
+│ +1. Confirm the repository commit and that `dream_build.md` and approved spec are unchanged; record commit SHA, date/time, Node/pnpm versions and pins from `package.json`.
+│ +2. Validate schema and quality gates: `pnpm install --frozen-lockfile`, `pnpm prisma validate`, `pnpm lint`, `pnpm typecheck`, `pnpm test:unit`, `pnpm test:integration`, `pnpm build`.
+│ +3. Run the local substitute smoke: `pnpm exec tsx scripts/smoke/local-workerd.ts` (guarded loopback `_test` DB via local Hyperdrive). Record its results; this does not replace staging.
+│ +4. Verify guard behavior: the local/test guard refuses non-loopback and non-`_test` URLs. Staging migration/runtime URLs are intentionally not accepted by that guard and must be supplied only to the authorized staging runner, never to integration/E2E tests.
+│ +
+│ +## Staging migration (controlled runner, TLS, migration credential)
+│ +
+│ +1. From an authorized operator environment with the staging migration credential, point `DIRECT_DATABASE_URL` at the isolated staging MySQL database with TLS required/certificate validation configured per provider documentation. Never expose this URL to the Worker runtime or browser.
+│ +2. Review pending migrations (including ordered additions `20261227000001_identity_and_settings`, `20261227000002_core_crm`, `20261227000003_auth_credentials`, `20261227000004_attachment_storage_lifecycle` and any later reviewed migration). Apply with the controlled runner only:
+│ +   ```bash
+│ +   DIRECT_DATABASE_URL='<staging-migration-url-from-secret-store>' pnpm exec prisma migrate deploy
+│ +   ```
+│ +   Use the approved non-production TLS settings; do not disable certificate verification. Record migration names/applied timestamp and exit status; do not record the URL or password. Confirm `prisma migrate status` shows no pending/failed migrations.
+│ +3. Confirm the runtime account cannot run DDL (least privilege) and that TLS is enforced by the server/provider (verify connection status/cipher/certificate evidence via provider or MySQL session status, without printing credentials).
+│ +
+│ +## Staging Worker deployment (explicit authorization required)
+│ +
+│ +1. Only after explicit staging authorization: [REDACTED] the isolated staging Hyperdrive configuration and staging private R2 bucket (if its lane is approved) in the staging account. No resource creation is performed by this repository or by the local smoke.
+│ +2. Configure staging Worker secrets/vars out of band (`AUTH_SECRET`, `APP_BASE_URL` = staging https origin, `HYPERDRIVE` binding to the staging Hyperdrive config, staging R2 bucket binding). Keep deployment configuration for staging separate from production; never commit secrets.
+│ +3. Build and deploy the reviewed commit to the staging Worker/version only, with an operator-authorized Cloudflare account. Record Worker version/deployment id and commit. **Do not deploy production.** Do not use `wrangler --remote` from test scripts.
+│ +
+│ +## Staging smoke steps and evidence
+│ +
+│ +Run over HTTPS against the staging deployment using synthetic staging fixtures (or owner-approved staging identities). Capture only redacted results:
+│ +
+│ +1. **Health**: `GET /api/health` returns 200 `{ "status": "ok", "service": "studiocanelle-crm" }` over HTTPS.
+│ +2. **TLS/connection**: verify staging Worker reaches only the isolated staging MySQL via Hyperdrive with TLS validation; record provider/session TLS evidence, not connection strings. Confirm no test/local DB fallback exists in the runtime (runtime resolves `HYPERDRIVE` binding; `DATABASE_URL` fallback only if no binding is present in the Worker context).
+│ +3. **Synthetic sign-in/session**: sign in as a synthetic active staging admin; confirm `__Secure-authjs.session-token` with `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, 8h TTL; verify authenticated request succeeds and unauthenticated request is rejected; sign out and verify the session row is revoked and the old cookie is rejected.
+│ +4. **Database read/write/transactions**: create/read/update a synthetic client with an explicit synthetic owner; verify invalid update leaves data unchanged; verify stale-version update returns 409 with no partial write; verify concurrent creates yield unique client codes. Confirm cleanup of exact synthetic staging fixtures (including rate-limit keys) under an approved cleanup procedure; never truncate or drop the staging schema.
+│ +5. **Migrations**: confirm controlled migration runner succeeded with the migration credential and runtime account could not perform DDL.
+│ +6. **Logs/secrets**: confirm no passwords, session cookies, tokens, auth secrets or DB URLs appear in staging Worker logs or responses; record only redacted evidence.
+│ +7. **Backup/restore (separate approved step)**: if in scope for staging, verify an isolated backup restore separately; do not restore over the live staging DB without authorization.
+│ +
+│ +Record in review evidence: commit SHA, staging Worker version/deployment id, migration versions, test timestamp/operator, results per step, redacted TLS/Hyperdrive evidence, cleanup confirmation, and any unresolved failures. Never record secret values, cookies, tokens or full connection strings.
+│ +
+│ +## Rollback and failure handling
+│ +
+│ +- If staging smoke fails or exposes a compatibility issue, stop; do not proceed toward production. Fix in an authorized change, rerun local checks and repeat staging smoke.
+│ +- Roll back the staging Worker to the previously reviewed version using the authorized deployment workflow; migrations are additive and must be assessed before any rollback. No destructive migration without owner approval.
+│ +- Production release remains pending owner approval even after staging smoke passes; deployed staging smoke is still required evidence before production release.
+│ +
+│ +## Scope gaps / pending lanes
+│ +
+│ +- R2 private attachment retrieval and Durable Object authenticated WebSocket reconnect/revocation are not part of the local smoke yet. Add staging smoke coverage after those feature lanes and their private bindings are complete and authorized; local R2 emulation is not staging evidence.
+│ +- Provider cost/quota/terms confirmation, staging account/billing/domain/mail setup and backup/restore drill remain separate owner-approved steps.
+Implemented the reproducible local Workers smoke and staging runbook without touching wrangler, package, spec, or feature files.
+
+Changed files
+- `scripts/smoke/local-workerd.ts`
+- `docs/phases/phase-1-local-compatibility.md`
+- `docs/runbooks/staging-smoke.md`
+
+What the smoke does
+- Requires guarded loopback `*_test` `TEST_DATABASE_URL`.
+- Builds OpenNext, applies migrations via controlled `prisma migrate deploy` runner.
+- Starts its own `wrangler dev --local` on fresh ports with isolated persistence, local Hyperdrive binding, generated synthetic `AUTH_SECRET`, and cleanup of only its own process group.
+- Exercises actual HTTP: health, synthetic sign-in with Secure/HttpOnly/SameSite/Path/TTL cookie checks, session verification, create/read/update client with explicit synthetic owner, invalid-update rollback, stale-version conflict, 6 parallel client code allocations, sign-out revocation and replayed-cookie rejection.
+- Cleans exact synthetic fixtures, sessions, activity, and rate-limit keys in the guarded DB; leaves shared `Service` catalog and monotonic `ClientCodeSequence` untouched as intended.
+- Documents the Wrangler local-Hyperdrive requirement for a non-empty DB password, with local test-user setup steps.
+
+Verification actually run
+- `pnpm exec tsx scripts/smoke/local-workerd.ts` (full build) passed all 9 smoke checks and cleanup.
+- `pnpm exec tsx scripts/smoke/local-workerd.ts --skip-build` passed all checks and cleanup.
+- Verified no lingering workerd/wrangler process, smoke temp dir, synthetic users/clients, and temporary MySQL user removed.
+- `pnpm exec eslint scripts/smoke/local-workerd.ts` passed.
+- `pnpm typecheck` passed.
+- `dream_build.md` SHA-256 confirmed unchanged: `2886963bc83a304aa20d58817c3e994ea129dd1b2929b07555af45083e1cec51`.
+
+Assumptions / notes
+- Local verification used a temporary password-protected local MySQL user limited to `studiocanelle_test` (created and dropped during the run) because Wrangler rejects empty-password local Hyperdrive URLs. No credentials, tokens, or DB URLs were logged.
+- No Cloudflare or remote DB credentials exist on this host; deployed staging smoke and production release remain pending. No deployment, external provisioning, commit, or push was performed.
+- R2/WebSocket staging coverage is explicitly deferred pending those feature lanes.
+
+LANE NOTES
+- Concurrent workers changed `wrangler.jsonc`, `package.json`, `pnpm-lock.yaml`, Prisma schema/migration 4, storage/R2 and UI/service files during this task; I did not modify them. The full-build smoke passed against the working tree state available at run time (after migration 4 and R2 binding changes appeared). Re-run the smoke after those lanes settle for final Phase 1 evidence.
+- Staging runbook now defines required authorized Cloudflare staging access, isolated remote MySQL TLS/Hyperdrive, separate migration/runtime credentials, environment isolation, smoke steps, evidence expectations, and rollback guidance; it clearly states staging smoke has not been executed.
+
+session_id: local-0881841ecce10de547d31316e3909e38f83bd0cf4c7cfc4dae271f3e9a4f75c4
+EXIT=0

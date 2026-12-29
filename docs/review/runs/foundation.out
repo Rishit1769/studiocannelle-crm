@@ -1,0 +1,1337 @@
+FORCE lane foundation fresh session (new lane)
+│ package.json
+│ @@ -0,0 +1,57 @@
+│ +{
+│ +  "name": "studiocanelle-crm",
+│ +  "version": "0.1.0",
+│ +  "private": true,
+│ +  "packageManager": "pnpm@12.23.0",
+│ +  "engines": {
+│ +    "node": ">=22.12.0"
+│ +  },
+│ +  "scripts": {
+│ +    "dev": "next dev",
+│ +    "build": "prisma generate && next build",
+│ +    "start": "next start",
+│ +    "lint": "eslint .",
+│ +    "typecheck": "tsc --noEmit",
+│ +    "prisma:validate": "prisma validate",
+│ +    "prisma:generate": "prisma generate",
+│ +    "db:migrate": "prisma migrate deploy",
+│ +    "cf:build": "opennextjs-cloudflare build",
+│ +    "cf:preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
+│ +    "test": "pnpm test:unit && pnpm test:integration && pnpm test:e2e",
+│ +    "test:unit": "vitest run --config vitest.config.ts",
+│ +    "test:integration": "vitest run --config vitest.integration.config.ts",
+│ +    "test:e2e": "playwright test",
+│ +    "test:db:setup": "bash scripts/test-db/setup.sh",
+│ +    "postinstall": "prisma generate"
+│ +  },
+│ +  "dependencies": {
+│ +    "@opennextjs/cloudflare": "1.21.2",
+│ +    "@prisma/adapter-mariadb": "7.10.1",
+│ +    "@prisma/client": "7.10.1",
+│ +    "@radix-ui/react-slot": "1.5.6",
+│ +    "class-variance-authority": "0.7.1",
+│ +    "clsx": "2.1.1",
+│ +    "lucide-react": "1.96.0",
+│ +    "next": "16.5.3",
+│ +    "react": "19.3.1",
+│ +    "react-dom": "19.3.1",
+│ +    "tailwind-merge": "3.7.3",
+│ +    "zod": "4.6.7"
+│ +  },
+│ +  "devDependencies": {
+│ +    "@playwright/test": "1.66.1",
+│ +    "@tailwindcss/postcss": "4.3.5",
+│ +    "@types/node": "22.20.8",
+│ +    "@types/react": "19.3.4",
+│ +    "@types/react-dom": "19.3.0",
+│ +    "dotenv": "18.0.10",
+│ +    "eslint": "9.39.5",
+│ +    "eslint-config-next": "16.5.3",
+│ +    "prisma": "7.10.1",
+│ +    "tailwindcss": "4.3.5",
+│ +    "tsx": "4.23.16",
+│ +    "typescript": "5.9.3",
+│ +    "vitest": "5.1.2",
+│ +    "wrangler": "4.177.0"
+│ +  }
+│ +}
+│ .gitignore
+│ @@ -0,0 +1,27 @@
+│ +node_modules/
+│ +.pnpm-store/
+│ +.next/
+│ +out/
+│ +dist/
+│ +coverage/
+│ +playwright-report/
+│ +test-results/
+│ +blob-report/
+│ +.open-next/
+│ +.wrangler/
+│ +.wrangler-v3/
+│ +.turbo/
+│ +
+│ +# Generated Prisma client (recreated by `prisma generate` / postinstall)
+│ +/src/generated/prisma/
+│ +
+│ +# Environment files (keys are documented in .env.example)
+│ +.env
+│ +.env.*
+│ +!.env.example
+│ +
+│ +# Local logs and OS artifacts
+│ +*.log
+│ +.DS_Store
+│ +*.tsbuildinfo
+│ +next-env.d.ts
+│ .env.example
+│ @@ -0,0 +1,15 @@
+│ +# Environment configuration keys only — never commit real values.
+│ +# Copy to .env for local development / controlled migration runners.
+│ +
+│ +# Runtime database connection (Worker runtime; in Cloudflare this comes from the
+│ +# HYPERDRIVE binding's connection string instead of a Worker secret).
+│ +DATABASE_URL=
+│ +# Direct TLS connection used only by Prisma Migrate (never by request runtime).
+│ +DIRECT_DATABASE_URL=
+│ +# Isolated test database. Guarded: database name must end in `_test`.
+│ +TEST_DATABASE_URL=
+│ +# Local wrangler dev Hyperdrive connection string override (mysql:// scheme is
+│ +# normalized to mariadb:// by src/server/db/url.ts).
+│ +CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=
+│ +# Auth.js session secret placeholder (auth implementation lands in a later brief).
+│ +AUTH_SECRET=
+│ prisma/schema.prisma
+│ @@ -0,0 +1,466 @@
+│ +// Studio CRM — Phase 1 foundation schema (MySQL 8.4, InnoDB, utf8mb4).
+│ +// Migration order follows docs/phases/phase-0-proposal.md:
+│ +//   1. identity/session and workspace settings
+│ +//   2. core sequence/client/contact/service/calls/comments/history/audit/import/attachments
+│ +// Later-phase tables (tasks, events, proposals, projects, notifications, outbox)
+│ +// are intentionally deferred; see docs/runbooks/foundation-setup.md.
+│ +
+│ +generator client {
+│ +  provider     = "prisma-client"
+│ +  output       = "../src/generated/prisma"
+│ +  runtime      = "cloudflare"
+│ +  moduleFormat = "esm"
+│ +}
+│ +
+│ +datasource db {
+│ +  provider = "mysql"
+│ +}
+│ +
+│ +enum UserRole {
+│ +  ADMIN
+│ +}
+│ +
+│ +enum UserState {
+│ +  PENDING
+│ +  ACTIVE
+│ +  INACTIVE
+│ +}
+│ +
+│ +enum ClientStage {
+│ +  NEW
+│ +  CONTACTED
+│ +  INTERESTED
+│ +  DISCOVERY_SCHEDULED
+│ +  PROPOSAL_SENT
+│ +  NEGOTIATION
+│ +  WON
+│ +  LOST
+│ +  NURTURE
+│ +}
+│ +
+│ +enum Priority {
+│ +  HOT
+│ +  WARM
+│ +  COLD
+│ +}
+│ +
+│ +enum LostReason {
+│ +  BUDGET
+│ +  TIMING
+│ +  CHOSE_ANOTHER
+│ +  NO_RESPONSE
+│ +  NOT_A_FIT
+│ +  OTHER
+│ +}
+│ +
+│ +enum CallOutcome {
+│ +  NO_ANSWER
+│ +  CALL_BACK
+│ +  INTERESTED
+│ +  MEETING_BOOKED
+│ +  NOT_INTERESTED
+│ +  WRONG_NUMBER
+│ +}
+│ +
+│ +enum ImportState {
+│ +  PENDING
+│ +  PROCESSING
+│ +  COMPLETED
+│ +  FAILED
+│ +}
+│ +
+│ +// ---------------------------------------------------------------------------
+│ +// Migration 1: identity, sessions, workspace settings
+│ +// ---------------------------------------------------------------------------
+│ +
+│ +model User {
+│ +  id          String    @id @default(cuid())
+│ +  email       String    @unique @db.VarChar(320)
+│ … omitted 388 diff line(s) across 1 additional file(s)/section(s)
+│ prisma.config.ts
+│ @@ -0,0 +1,24 @@
+│ +import "dotenv/config";
+│ +import path from "node:path";
+│ +import { defineConfig } from "prisma/config";
+│ +
+│ +// Prisma Migrate always runs from a controlled Node runner using a direct
+│ +// connection (DIRECT_DATABASE_URL). The Worker runtime never uses this config;
+│ +// it connects through the Hyperdrive binding via src/server/db/client.ts.
+│ +// The fallback value is intentionally a non-existent local database so that
+│ +// schema-only commands (validate/generate) work without configuration while any
+│ +// migrate command still fails safely instead of touching another database.
+│ +const migrationUrl =
+│ +  process.env.DIRECT_DATABASE_URL ??
+│ +  process.env.DATABASE_URL ??
+│ +  "mysql://unconfigured:MISSING@127.0.0.1:3306/studiocanelle_unconfigured";
+│ +
+│ +export default defineConfig({
+│ +  schema: path.join("prisma", "schema.prisma"),
+│ +  migrations: {
+│ +    path: path.join("prisma", "migrations"),
+│ +  },
+│ +  datasource: {
+│ +    url: migrationUrl,
+│ +  },
+│ +});
+│ next.config.ts
+│ @@ -0,0 +1,8 @@
+│ +import type { NextConfig } from "next";
+│ +
+│ +const nextConfig: NextConfig = {
+│ +  poweredByHeader: false,
+│ +  reactStrictMode: true,
+│ +};
+│ +
+│ +export default nextConfig;
+│ open-next.config.ts
+│ @@ -0,0 +1,3 @@
+│ +import { defineCloudflareConfig } from "@opennextjs/cloudflare";
+│ +
+│ +export default defineCloudflareConfig({});
+│ package.json
+│ @@ -23,6 +23,14 @@
+│      "test:e2e": "playwright test",
+│      "test:db:setup": "bash scripts/test-db/setup.sh",
+│      "postinstall": "prisma generate"
+│ +  },
+│ +  "pnpm": {
+│ +    "onlyBuiltDependencies": [
+│ +      "@prisma/engines",
+│ +      "esbuild",
+│ +      "prisma",
+│ +      "workerd"
+│ +    ]
+│    },
+│    "dependencies": {
+│      "@opennextjs/cloudflare": "1.21.2",
+│ package.json
+│ @@ -23,14 +23,6 @@
+│      "test:e2e": "playwright test",
+│      "test:db:setup": "bash scripts/test-db/setup.sh",
+│      "postinstall": "prisma generate"
+│ -  },
+│ -  "pnpm": {
+│ -    "onlyBuiltDependencies": [
+│ -      "@prisma/engines",
+│ -      "esbuild",
+│ -      "prisma",
+│ -      "workerd"
+│ -    ]
+│    },
+│    "dependencies": {
+│      "@opennextjs/cloudflare": "1.21.2",
+│ pnpm-workspace.yaml
+│ @@ -1,3 +1,8 @@
+│ +onlyBuiltDependencies:
+│ +  - "@prisma/engines"
+│ +  - esbuild
+│ +  - prisma
+│ +  - workerd
+│  minimumReleaseAgeExclude:
+│    - '@radix-ui/react-slot@1.5.6'
+│    - '@radix-ui/utils@0.0.8'
+│ tsconfig.json
+│ @@ -0,0 +1,31 @@
+│ +{
+│ +  "compilerOptions": {
+│ +    "target": "ES2022",
+│ +    "lib": ["dom", "dom.iterable", "esnext"],
+│ +    "allowJs": true,
+│ +    "skipLibCheck": true,
+│ +    "strict": true,
+│ +    "noEmit": true,
+│ +    "esModuleInterop": true,
+│ +    "module": "esnext",
+│ +    "moduleResolution": "bundler",
+│ +    "resolveJsonModule": true,
+│ +    "isolatedModules": true,
+│ +    "jsx": "react-jsx",
+│ +    "incremental": true,
+│ +    "allowImportingTsExtensions": true,
+│ +    "plugins": [{ "name": "next" }],
+│ +    "paths": {
+│ +      "@/*": ["./src/*"]
+│ +    },
+│ +    "types": ["node"]
+│ +  },
+│ +  "include": [
+│ +    "next-env.d.ts",
+│ +    "**/*.ts",
+│ +    "**/*.tsx",
+│ +    ".next/types/**/*.ts",
+│ +    ".open-next/types/**/*.ts"
+│ +  ],
+│ +  "exclude": ["node_modules"]
+│ +}
+│ eslint.config.mjs
+│ @@ -0,0 +1,20 @@
+│ +import { defineConfig, globalIgnores } from "eslint/config";
+│ +import nextVitals from "eslint-config-next/core-web-vitals";
+│ +import nextTs from "eslint-config-next/typescript";
+│ +
+│ +export default defineConfig([
+│ +  ...nextVitals,
+│ +  ...nextTs,
+│ +  globalIgnores([
+│ +    ".next/**",
+│ +    ".open-next/**",
+│ +    ".wrangler/**",
+│ +    "out/**",
+│ +    "build/**",
+│ +    "coverage/**",
+│ +    "playwright-report/**",
+│ +    "test-results/**",
+│ +    "src/generated/**",
+│ +    "next-env.d.ts",
+│ +  ]),
+│ +]);
+│ postcss.config.mjs
+│ @@ -0,0 +1,7 @@
+│ +const config = {
+│ +  plugins: {
+│ +    "@tailwindcss/postcss": {},
+│ +  },
+│ +};
+│ +
+│ +export default config;
+│ wrangler.jsonc
+│ @@ -0,0 +1,22 @@
+│ +{
+│ +  "$schema": "node_modules/wrangler/config-schema.json",
+│ +  "name": "studiocanelle-crm",
+│ +  "main": ".open-next/worker.js",
+│ +  "compatibility_date": "2026-12-20",
+│ +  "compatibility_flags": ["nodejs_compat"],
+│ +  "assets": {
+│ +    "directory": ".open-next/assets",
+│ +    "binding": "ASSETS"
+│ +  },
+│ +  // Local development placeholder only. Replace `id` with the staging/production
+│ +  // Hyperdrive configuration id via deployment secrets/config before deploying;
+│ +  // override the local connection with
+│ +  // CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE.
+│ +  "hyperdrive": [
+│ +    {
+│ +      "binding": "HYPERDRIVE",
+│ +      "id": "00000000000000000000000000000000",
+│ +      "localConnectionString": "mysql://studio_crm_dev:local-only-password@127.0.0.1:3306/studiocanelle_dev"
+│ +    }
+│ +  ]
+│ +}
+│ components.json
+│ @@ -0,0 +1,21 @@
+│ +{
+│ +  "$schema": "https://ui.shadcn.com/schema.json",
+│ +  "style": "new-york",
+│ +  "rsc": true,
+│ +  "tsx": true,
+│ +  "tailwind": {
+│ +    "config": "",
+│ +    "css": "src/app/globals.css",
+│ +    "baseColor": "neutral",
+│ +    "cssVariables": true,
+│ +    "prefix": ""
+│ +  },
+│ +  "iconLibrary": "lucide",
+│ +  "aliases": {
+│ +    "components": "@/components",
+│ +    "utils": "@/lib/utils",
+│ +    "ui": "@/components/ui",
+│ +    "lib": "@/lib",
+│ +    "hooks": "@/hooks"
+│ +  }
+│ +}
+│ src/lib/utils.ts
+│ @@ -0,0 +1,6 @@
+│ +import { clsx, type ClassValue } from "clsx";
+│ +import { twMerge } from "tailwind-merge";
+│ +
+│ +export function cn(...inputs: ClassValue[]) {
+│ +  return twMerge(clsx(inputs));
+│ +}
+│ src/app/globals.css
+│ @@ -0,0 +1,58 @@
+│ +@import "tailwindcss";
+│ +
+│ +@theme inline {
+│ +  --color-background: var(--background);
+│ +  --color-foreground: var(--foreground);
+│ +  --color-card: var(--card);
+│ +  --color-card-foreground: var(--card-foreground);
+│ +  --color-primary: var(--primary);
+│ +  --color-primary-foreground: var(--primary-foreground);
+│ +  --color-muted: var(--muted);
+│ +  --color-muted-foreground: var(--muted-foreground);
+│ +  --color-border: var(--border);
+│ +  --color-ring: var(--ring);
+│ +  --font-sans: var(--font-geist-sans);
+│ +  --font-mono: var(--font-geist-mono);
+│ +  --radius-md: calc(var(--radius) - 2px);
+│ +  --radius-lg: var(--radius);
+│ +}
+│ +
+│ +:root {
+│ +  --radius: 0.5rem;
+│ +  --background: oklch(1 0 0);
+│ +  --foreground: oklch(0.18 0 0);
+│ +  --card: oklch(1 0 0);
+│ +  --card-foreground: oklch(0.18 0 0);
+│ +  --primary: oklch(0.24 0 0);
+│ +  --primary-foreground: oklch(0.98 0 0);
+│ +  --muted: oklch(0.96 0 0);
+│ +  --muted-foreground: oklch(0.48 0 0);
+│ +  --border: oklch(0.9 0 0);
+│ +  --ring: oklch(0.55 0 0);
+│ +}
+│ +
+│ +@media (prefers-color-scheme: dark) {
+│ +  :root {
+│ +    --background: oklch(0.16 0 0);
+│ +    --foreground: oklch(0.96 0 0);
+│ +    --card: oklch(0.2 0 0);
+│ +    --card-foreground: oklch(0.96 0 0);
+│ +    --primary: oklch(0.92 0 0);
+│ +    --primary-foreground: oklch(0.18 0 0);
+│ +    --muted: oklch(0.25 0 0);
+│ +    --muted-foreground: oklch(0.72 0 0);
+│ +    --border: oklch(0.3 0 0);
+│ +    --ring: oklch(0.7 0 0);
+│ +  }
+│ +}
+│ +
+│ +@layer base {
+│ +  * {
+│ +    border-color: var(--border);
+│ +  }
+│ +
+│ +  body {
+│ +    background-color: var(--background);
+│ +    color: var(--foreground);
+│ +  }
+│ +}
+│ src/app/layout.tsx
+│ @@ -0,0 +1,16 @@
+│ +import type { Metadata } from "next";
+│ +import type { ReactNode } from "react";
+│ +import "./globals.css";
+│ +
+│ +export const metadata: Metadata = {
+│ +  title: "Studio CRM",
+│ +  description: "Private CRM for the studio.",
+│ +};
+│ +
+│ +export default function RootLayout({ children }: { children: ReactNode }) {
+│ +  return (
+│ +    <html lang="en">
+│ +      <body className="min-h-screen antialiased">{children}</body>
+│ +    </html>
+│ +  );
+│ +}
+│ src/app/page.tsx
+│ @@ -0,0 +1,30 @@
+│ +export default function HomePage() {
+│ +  return (
+│ +    <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center gap-6 px-6 py-16">
+│ +      <div className="space-y-2">
+│ +        <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ +          Studio CRM
+│ +        </p>
+│ +        <h1 className="text-3xl font-semibold tracking-tight">Foundation ready</h1>
+│ +        <p className="text-muted-foreground">
+│ +          The runtime foundation is running. Workspace navigation and CRM workflows are added in
+│ +          later phases.
+│ +        </p>
+│ +      </div>
+│ +      <dl className="grid gap-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
+│ +        <div>
+│ +          <dt className="text-muted-foreground">Health check</dt>
+│ +          <dd className="font-mono">
+│ +            <a className="underline underline-offset-4" href="/api/health">
+│ +              /api/health
+│ +            </a>
+│ +          </dd>
+│ +        </div>
+│ +        <div>
+│ +          <dt className="text-muted-foreground">Runtime</dt>
+│ +          <dd>Next.js App Router · Cloudflare Workers</dd>
+│ +        </div>
+│ +      </dl>
+│ +    </main>
+│ +  );
+│ +}
+│ src/app/api/health/route.ts
+│ @@ -0,0 +1,10 @@
+│ +import { NextResponse } from "next/server";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export function GET() {
+│ +  return NextResponse.json(
+│ +    { status: "ok", service: "studiocanelle-crm" },
+│ +    { headers: { "Cache-Control": "no-store" } },
+│ +  );
+│ +}
+│ src/server/db/url.ts
+│ @@ -0,0 +1,30 @@
+│ +/**
+│ + * Cloudflare Hyperdrive exposes MySQL connection strings with the `mysql://`
+│ + * scheme. The mariadb driver used by @prisma/adapter-mariadb expects
+│ + * `mariadb://`, so normalize the scheme while preserving the rest of the URL
+│ + * (credentials, host, port, database, query parameters) exactly.
+│ + */
+│ +export function normalizeMariaDbUrl(rawUrl: string): string {
+│ +  const trimmed = rawUrl.trim();
+│ +  if (!trimmed) {
+│ +    throw new Error("Database connection string is empty");
+│ +  }
+│ +
+│ +  const normalized = trimmed.replace(/^(mysql|mysql2):\/\//i, "mariadb://");
+│ +
+│ +  let parsed: URL;
+│ +  try {
+│ +    parsed = new URL(normalized);
+│ +  } catch {
+│ +    throw new Error("Invalid database connection string");
+│ +  }
+│ +
+│ +  if (parsed.protocol !== "mariadb:") {
+│ +    throw new Error(`Unsupported database URL scheme: ${parsed.protocol}`);
+│ +  }
+│ +  if (!parsed.hostname) {
+│ +    throw new Error("Database connection string is missing a host");
+│ +  }
+│ +
+│ +  return normalized;
+│ +}
+│ src/server/db/client.ts
+│ @@ -0,0 +1,19 @@
+│ +import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+│ +import { PrismaClient } from "@/generated/prisma/client";
+│ +import { normalizeMariaDbUrl } from "./url";
+│ +
+│ +/**
+│ + * Create a Prisma client backed by the MariaDB driver adapter.
+│ + *
+│ + * `useTextProtocol: true` is required under Cloudflare Hyperdrive because
+│ + * Hyperdrive does not support MySQL prepared-statement (`COM_STMT_PREPARE`)
+│ + * messages; see docs/phases/phase-0-compatibility-evidence.md.
+│ + */
+│ +export function createPrismaClient(connectionString: string): PrismaClient {
+│ +  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(connectionString), {
+│ +    useTextProtocol: true,
+│ +  });
+│ +  return new PrismaClient({ adapter });
+│ +}
+│ +
+│ +export type { PrismaClient };
+│ src/server/db/runtime.ts
+│ @@ -0,0 +1,43 @@
+│ +import { getCloudflareContext } from "@opennextjs/cloudflare";
+│ +import { createPrismaClient, type PrismaClient } from "./client";
+│ +
+│ +type HyperdriveBinding = { connectionString?: string };
+│ +
+│ +/**
+│ + * Resolve the runtime database connection string.
+│ + *
+│ + * In Cloudflare Workers/OpenNext the connection comes from the Hyperdrive
+│ + * binding (scheme normalized later in `createPrismaClient`). Outside the
+│ + * Worker context (local scripts/tests) `DATABASE_URL` is used. Never fall back
+│ + * to a migration credential: migrations use `DIRECT_DATABASE_URL` separately.
+│ + */
+│ +export async function resolveRuntimeDatabaseUrl(): Promise<string> {
+│ +  try {
+│ +    const context = await getCloudflareContext({ async: true });
+│ +    const hyperdrive = (context.env as { HYPERDRIVE?: HyperdriveBinding }).HYPERDRIVE;
+│ +    if (hyperdrive?.connectionString) {
+│ +      return hyperdrive.connectionString;
+│ +    }
+│ +  } catch {
+│ +    // Not running inside a Cloudflare/OpenNext context; fall through.
+│ +  }
+│ +
+│ +  const configured = process.env.DATABASE_URL;
+│ +  if (configured) {
+│ +    return configured;
+│ +  }
+│ +
+│ +  throw new Error("No database connection configured (HYPERDRIVE binding or DATABASE_URL)");
+│ +}
+│ +
+│ +let cached: PrismaClient | undefined;
+│ +let cachedUrl: string | undefined;
+│ +
+│ +export async function getPrismaClient(): Promise<PrismaClient> {
+│ +  const url = await resolveRuntimeDatabaseUrl();
+│ +  if (!cached || cachedUrl !== url) {
+│ +    cached = createPrismaClient(url);
+│ +    cachedUrl = url;
+│ +  }
+│ +  return cached;
+│ +}
+│ src/server/db/index.ts
+│ @@ -0,0 +1,3 @@
+│ +export { createPrismaClient } from "./client";
+│ +export { getPrismaClient, resolveRuntimeDatabaseUrl } from "./runtime";
+│ +export { normalizeMariaDbUrl } from "./url";
+│ /Users/rishitsingh/.hermes/cache/scratch/phase1-schema.prisma
+│ @@ -0,0 +1,92 @@
+│ +generator client {
+│ +  provider     = "prisma-client"
+│ +  output       = "../src/generated/prisma"
+│ +  runtime      = "cloudflare"
+│ +  moduleFormat = "esm"
+│ +}
+│ +
+│ +datasource db {
+│ +  provider = "mysql"
+│ +}
+│ +
+│ +enum UserRole {
+│ +  ADMIN
+│ +}
+│ +
+│ +enum UserState {
+│ +  PENDING
+│ +  ACTIVE
+│ +  INACTIVE
+│ +}
+│ +
+│ +model User {
+│ +  id          String    @id @default(cuid())
+│ +  email       String    @unique @db.VarChar(320)
+│ +  name        String    @db.VarChar(200)
+│ +  role        UserRole  @default(ADMIN)
+│ +  state       UserState @default(PENDING)
+│ +  timezone    String    @default("Asia/Kolkata") @db.VarChar(64)
+│ +  invitedAt   DateTime? @db.DateTime(3)
+│ +  activatedAt DateTime? @db.DateTime(3)
+│ +  createdAt   DateTime  @default(now()) @db.DateTime(3)
+│ +  updatedAt   DateTime  @updatedAt @db.DateTime(3)
+│ +  version     Int       @default(0)
+│ +
+│ +  sessions Session[]
+│ +  accounts Account[]
+│ +
+│ +  workspaceSettingsEdits WorkspaceSetting[] @relation("WorkspaceSettingUpdatedBy")
+│ +
+│ +  @@index([state])
+│ +}
+│ +
+│ +model Session {
+│ +  id        String    @id @default(cuid())
+│ +  userId    String
+│ +  tokenHash String    @unique @db.VarChar(128)
+│ +  expiresAt DateTime  @db.DateTime(3)
+│ +  revokedAt DateTime? @db.DateTime(3)
+│ +  createdAt DateTime  @default(now()) @db.DateTime(3)
+│ +  updatedAt DateTime  @updatedAt @db.DateTime(3)
+│ +
+│ +  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+│ +
+│ +  @@index([userId])
+│ +  @@index([expiresAt])
+│ +}
+│ +
+│ +model Account {
+│ +  id                String   @id @default(cuid())
+│ +  userId            String
+│ +  provider          String   @db.VarChar(64)
+│ +  providerAccountId String   @db.VarChar(191)
+│ +  createdAt         DateTime @default(now()) @db.DateTime(3)
+│ +  updatedAt         DateTime @updatedAt @db.DateTime(3)
+│ +
+│ +  user User @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+│ +
+│ +  @@unique([provider, providerAccountId])
+│ +  @@index([userId])
+│ +}
+│ +
+│ +model VerificationToken {
+│ +  id         String    @id @default(cuid())
+│ +  identifier String    @db.VarChar(320)
+│ +  tokenHash  String    @unique @db.VarChar(128)
+│ +  expiresAt  DateTime  @db.DateTime(3)
+│ +  consumedAt DateTime? @db.DateTime(3)
+│ +  createdAt  DateTime  @default(now()) @db.DateTime(3)
+│ … omitted 14 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/test-db/guard.ts
+│ @@ -0,0 +1,49 @@
+│ +/**
+│ + * Guard used before any integration test touches a database. Integration
+│ + * commands (including `prisma migrate deploy`) must never target a shared,
+│ + * staging or production database.
+│ + */
+│ +export function assertSafeTestDatabaseUrl(raw: string | undefined): string {
+│ +  if (!raw || !raw.trim()) {
+│ +    throw new Error(
+│ +      "TEST_DATABASE_URL is required for integration tests (database name must end in `_test`).",
+│ +    );
+│ +  }
+│ +
+│ +  const candidate = raw.trim();
+│ +  const normalized = candidate.replace(/^(mysql|mysql2):\/\//i, "mariadb://");
+│ +
+│ +  let url: URL;
+│ +  try {
+│ +    url = new URL(normalized);
+│ +  } catch {
+│ +    throw new Error("TEST_DATABASE_URL is not a valid database URL.");
+│ +  }
+│ +
+│ +  if (url.protocol !== "mariadb:") {
+│ +    throw new Error(`Refusing test database with unsupported scheme: ${url.protocol}`);
+│ +  }
+│ +
+│ +  const databaseName = decodeURIComponent(url.pathname.replace(/^\//, ""));
+│ +  if (!databaseName) {
+│ +    throw new Error("TEST_DATABASE_URL must include a database name.");
+│ +  }
+│ +  if (!/_test$/i.test(databaseName)) {
+│ +    throw new Error(
+│ +      `Refusing to use database "${databaseName}": test database names must end in "_test".`,
+│ +    );
+│ +  }
+│ +  if (/prod/i.test(databaseName) || /prod/i.test(url.hostname)) {
+│ +    throw new Error("Refusing test database that looks like production.");
+│ +  }
+│ +
+│ +  const host = url.hostname.toLowerCase();
+│ +  const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+│ +  if (!loopback) {
+│ +    throw new Error(
+│ +      `Refusing test database host "${url.hostname}": integration tests only allow loopback MySQL.`,
+│ +    );
+│ +  }
+│ +
+│ +  return candidate;
+│ +}
+│ scripts/test-db/setup.sh
+│ @@ -0,0 +1,25 @@
+│ +#!/usr/bin/env bash
+│ +# Create an isolated local test database. Never drops or resets anything.
+│ +set -euo pipefail
+│ +
+│ +DB_NAME="${1:-studiocanelle_test}"
+│ +
+│ +if [[ ! "$DB_NAME" =~ _test$ ]]; then
+│ +  echo "Refusing: test database name must end in _test (got: $DB_NAME)" >&2
+│ +  exit 1
+│ +fi
+│ +if [[ "$DB_NAME" == *prod* ]]; then
+│ +  echo "Refusing: test database name looks like production (got: $DB_NAME)" >&2
+│ +  exit 1
+│ +fi
+│ +
+│ +MYSQL_HOST="${MYSQL_ADMIN_HOST:-127.0.0.1}"
+│ +MYSQL_PORT="${MYSQL_ADMIN_PORT:-3306}"
+│ +MYSQL_USER="${MYSQL_ADMIN_USER:-root}"
+│ +
+│ +mysql --protocol=TCP -h "$MYSQL_HOST" -P "$MYSQL_PORT" -u "$MYSQL_USER" \
+│ +  -e "CREATE DATABASE IF NOT EXISTS \`${DB_NAME}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+│ +
+│ +echo "Test database ready: ${DB_NAME}"
+│ +echo "Configure (e.g. in .env.test):"
+│ +echo "  TEST_DATABASE_URL=mysql://${MYSQL_USER}@${MYSQL_HOST}:${MYSQL_PORT}/${DB_NAME}"
+│ vitest.config.ts
+│ @@ -0,0 +1,14 @@
+│ +import path from "node:path";
+│ +import { defineConfig } from "vitest/config";
+│ +
+│ +export default defineConfig({
+│ +  resolve: {
+│ +    alias: {
+│ +      "@": path.resolve(__dirname, "src"),
+│ +    },
+│ +  },
+│ +  test: {
+│ +    environment: "node",
+│ +    include: ["tests/unit/**/*.test.ts"],
+│ +  },
+│ +});
+│ vitest.integration.config.ts
+│ @@ -0,0 +1,21 @@
+│ +import path from "node:path";
+│ +import { config as loadEnv } from "dotenv";
+│ +import { defineConfig } from "vitest/config";
+│ +
+│ +loadEnv({ path: ".env.test.local", quiet: true });
+│ +loadEnv({ path: ".env.test", quiet: true });
+│ +
+│ +export default defineConfig({
+│ +  resolve: {
+│ +    alias: {
+│ +      "@": path.resolve(__dirname, "src"),
+│ +    },
+│ +  },
+│ +  test: {
+│ +    environment: "node",
+│ +    include: ["tests/integration/**/*.test.ts"],
+│ +    fileParallelism: false,
+│ +    testTimeout: 60_000,
+│ +    hookTimeout: 60_000,
+│ +  },
+│ +});
+│ playwright.config.ts
+│ @@ -0,0 +1,25 @@
+│ +import { defineConfig, devices } from "@playwright/test";
+│ +
+│ +export default defineConfig({
+│ +  testDir: "./tests/e2e",
+│ +  fullyParallel: false,
+│ +  forbidOnly: Boolean(process.env.CI),
+│ +  retries: process.env.CI ? 1 : 0,
+│ +  reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
+│ +  use: {
+│ +    baseURL: "http://127.0.0.1:3000",
+│ +    trace: "retain-on-failure",
+│ +  },
+│ +  projects: [
+│ +    {
+│ +      name: "chromium",
+│ +      use: { ...devices["Desktop Chrome"] },
+│ +    },
+│ +  ],
+│ +  webServer: {
+│ +    command: "pnpm build && pnpm exec next start -H 127.0.0.1 -p 3000",
+│ +    url: "http://127.0.0.1:3000/api/health",
+│ +    reuseExistingServer: !process.env.CI,
+│ +    timeout: 180_000,
+│ +  },
+│ +});
+│ tests/unit/db-url.test.ts
+│ @@ -0,0 +1,30 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import { normalizeMariaDbUrl } from "@/server/db/url";
+│ +
+│ +describe("normalizeMariaDbUrl", () => {
+│ +  it("normalizes Hyperdrive mysql:// URLs to mariadb://", () => {
+│ +    expect(
+│ +      normalizeMariaDbUrl("mysql://studio:secret@hyperdrive.local:4000/studiocanelle?ssl=true"),
+│ +    ).toBe("mariadb://studio:secret@hyperdrive.local:4000/studiocanelle?ssl=true");
+│ +  });
+│ +
+│ +  it("keeps mariadb:// URLs unchanged", () => {
+│ +    const url = "mariadb://user:pass@127.0.0.1:3306/studiocanelle_test";
+│ +    expect(normalizeMariaDbUrl(url)).toBe(url);
+│ +  });
+│ +
+│ +  it("trims surrounding whitespace", () => {
+│ +    expect(normalizeMariaDbUrl("  mysql://u:p@localhost:3306/db  ")).toBe(
+│ +      "mariadb://u:p@localhost:3306/db",
+│ +    );
+│ +  });
+│ +
+│ +  it("rejects empty, malformed and non-MySQL URLs", () => {
+│ +    expect(() => normalizeMariaDbUrl("")).toThrow(/empty/i);
+│ +    expect(() => normalizeMariaDbUrl("not a url")).toThrow(/Invalid|Unsupported/i);
+│ +    expect(() => normalizeMariaDbUrl("postgresql://u:p@localhost:5432/db")).toThrow(
+│ +      /Unsupported database URL scheme/i,
+│ +    );
+│ +    expect(() => normalizeMariaDbUrl("mysql:///dbname")).toThrow(/missing a host/i);
+│ +  });
+│ +});
+│ tests/unit/health-route.test.ts
+│ @@ -0,0 +1,14 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import { GET } from "@/app/api/health/route";
+│ +
+│ +describe("GET /api/health", () => {
+│ +  it("returns an uncached ok payload", async () => {
+│ +    const response = GET();
+│ +    expect(response.status).toBe(200);
+│ +    expect(response.headers.get("cache-control")).toBe("no-store");
+│ +    await expect(response.json()).resolves.toEqual({
+│ +      status: "ok",
+│ +      service: "studiocanelle-crm",
+│ +    });
+│ +  });
+│ +});
+│ tests/unit/test-db-guard.test.ts
+│ @@ -0,0 +1,33 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import { assertSafeTestDatabaseUrl } from "@/../scripts/test-db/guard";
+│ +
+│ +describe("assertSafeTestDatabaseUrl", () => {
+│ +  it("accepts a loopback _test database URL", () => {
+│ +    expect(assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle_test")).toBe(
+│ +      "mysql://root@127.0.0.1:3306/studiocanelle_test",
+│ +    );
+│ +  });
+│ +
+│ +  it("requires TEST_DATABASE_URL", () => {
+│ +    expect(() => assertSafeTestDatabaseUrl(undefined)).toThrow(/required/i);
+│ +    expect(() => assertSafeTestDatabaseUrl("  ")).toThrow(/required/i);
+│ +  });
+│ +
+│ +  it("rejects non-test database names", () => {
+│ +    expect(() => assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle")).toThrow(
+│ +      /must end in "_test"/i,
+│ +    );
+│ +    expect(() =>
+│ +      assertSafeTestDatabaseUrl("mysql://root@127.0.0.1:3306/studiocanelle_production_test"),
+│ +    ).toThrow(/production/i);
+│ +  });
+│ +
+│ +  it("rejects non-loopback hosts and non-MySQL schemes", () => {
+│ +    expect(() => assertSafeTestDatabaseUrl("mysql://root@db.example.com:3306/studiocanelle_test")).toThrow(
+│ +      /loopback/i,
+│ +    );
+│ +    expect(() => assertSafeTestDatabaseUrl("postgresql://root@127.0.0.1:5432/studiocanelle_test")).toThrow(
+│ +      /unsupported scheme/i,
+│ +    );
+│ +  });
+│ +});
+│ tests/e2e/smoke.spec.ts
+│ @@ -0,0 +1,13 @@
+│ +import { test, expect } from "@playwright/test";
+│ +
+│ +test("entry page renders the foundation shell", async ({ page }) => {
+│ +  await page.goto("/");
+│ +  await expect(page.getByRole("heading", { name: "Foundation ready" })).toBeVisible();
+│ +  await expect(page.getByRole("link", { name: "/api/health" })).toBeVisible();
+│ +});
+│ +
+│ +test("health endpoint returns ok", async ({ request }) => {
+│ +  const response = await request.get("/api/health");
+│ +  expect(response.ok()).toBeTruthy();
+│ +  expect(await response.json()).toEqual({ status: "ok", service: "studiocanelle-crm" });
+│ +});
+│ tests/integration/helpers/test-db.ts
+│ @@ -0,0 +1,24 @@
+│ +import { execFileSync } from "node:child_process";
+│ +import { config as loadEnv } from "dotenv";
+│ +import { assertSafeTestDatabaseUrl } from "../../../scripts/test-db/guard";
+│ +
+│ +loadEnv({ path: ".env.test.local", quiet: true });
+│ +loadEnv({ path: ".env.test", quiet: true });
+│ +
+│ +export function getTestDatabaseUrl(): string {
+│ +  return assertSafeTestDatabaseUrl(process.env.TEST_DATABASE_URL);
+│ +}
+│ +
+│ +export function runTestMigrations(databaseUrl: string): void {
+│ +  // Re-assert immediately before touching the database.
+│ +  assertSafeTestDatabaseUrl(databaseUrl);
+│ +  execFileSync("pnpm", ["exec", "prisma", "migrate", "deploy"], {
+│ +    env: {
+│ +      ...process.env,
+│ +      DATABASE_URL: databaseUrl,
+│ +      DIRECT_DATABASE_URL: databaseUrl,
+│ +    },
+│ +    stdio: "pipe",
+│ +    encoding: "utf8",
+│ +  });
+│ +}
+│ tests/integration/foundation.test.ts
+│ @@ -0,0 +1,168 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, beforeAll, describe, expect, it } from "vitest";
+│ +import { createPrismaClient, type PrismaClient } from "@/server/db/client";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +
+│ +let databaseUrl: string;
+│ +let prisma: PrismaClient;
+│ +
+│ +beforeAll(() => {
+│ +  databaseUrl = getTestDatabaseUrl();
+│ +  runTestMigrations(databaseUrl);
+│ +  prisma = createPrismaClient(databaseUrl);
+│ +});
+│ +
+│ +afterAll(async () => {
+│ +  if (prisma) {
+│ +    await prisma.user.deleteMany({ where: { email: { startsWith: "it-foundation-" } } });
+│ +    await prisma.$disconnect();
+│ +  }
+│ +});
+│ +
+│ +async function createSyntheticUser(prefix: string) {
+│ +  const tag = `${prefix}-${randomUUID()}`;
+│ +  return prisma.user.create({
+│ +    data: {
+│ +      email: `it-foundation-${tag}@example.test`,
+│ +      name: "Synthetic Test User",
+│ +      state: "ACTIVE",
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +async function createSyntheticClient(ownerId: string, brandName = "Synthetic Brand") {
+│ +  return prisma.client.create({
+│ +    data: {
+│ +      clientCode: `T-${randomUUID().slice(0, 12)}`,
+│ +      brandName,
+│ +      normalizedBrandName: brandName.trim().toLowerCase(),
+│ +      ownerId,
+│ +      estimatedValue: "12500.5000",
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +describe("MySQL foundation integration", () => {
+│ +  it("applies ordered migrations to an isolated MySQL database", async () => {
+│ +    const applied = await prisma.$queryRaw<
+│ +      Array<{ count: bigint | number }>
+│ +    >`SELECT COUNT(*) AS count FROM _prisma_migrations WHERE finished_at IS NOT NULL`;
+│ +    expect(Number(applied[0]?.count ?? 0)).toBeGreaterThanOrEqual(2);
+│ +
+│ +    const [user, client] = await Promise.all([prisma.user.count(), prisma.client.count()]);
+│ +    expect(typeof user).toBe("number");
+│ +    expect(typeof client).toBe("number");
+│ +  });
+│ +
+│ +  it("commits a multi-record transaction and persists related records", async () => {
+│ +    const user = await createSyntheticUser("commit");
+│ +    let clientId: string | undefined;
+│ +    try {
+│ +      const client = await prisma.$transaction(async (tx) => {
+│ +        const createdClient = await tx.client.create({
+│ +          data: {
+│ +            clientCode: `T-${randomUUID().slice(0, 12)}`,
+│ +            brandName: "Transactional Brand",
+│ +            normalizedBrandName: "transactional brand",
+│ +            ownerId: user.id,
+│ +            estimatedValue: "49999.9999",
+│ +            currency: "INR",
+│ +          },
+│ +        });
+│ +        const contact = await tx.contact.create({
+│ +          data: {
+│ +            clientId: createdClient.id,
+│ +            name: "Synthetic Contact",
+│ +            phone: "+91 90000 00000",
+│ +            normalizedPhone: "919000000000",
+│ +            email: "contact@example.test",
+│ … omitted 90 diff line(s) across 1 additional file(s)/section(s)
+│ .github/workflows/ci.yml
+│ @@ -0,0 +1,70 @@
+│ +name: CI
+│ +
+│ +on:
+│ +  push:
+│ +    branches: [main]
+│ +  pull_request:
+│ +
+│ +permissions:
+│ +  contents: read
+│ +
+│ +jobs:
+│ +  quality-and-tests:
+│ +    name: Quality, integration and E2E (no deployment)
+│ +    runs-on: ubuntu-latest
+│ +    timeout-minutes: 30
+│ +    env:
+│ +      # Isolated MySQL service container database; guarded by _test suffix.
+│ +      TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/studiocanelle_test
+│ +    services:
+│ +      mysql:
+│ +        image: mysql:8.4
+│ +        env:
+│ +          MYSQL_ROOT_PASSWORD: root
+│ +          MYSQL_DATABASE: studiocanelle_test
+│ +        ports:
+│ +          - 3306:3306
+│ +        options: >-
+│ +          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+│ +          --health-interval=5s
+│ +          --health-timeout=5s
+│ +          --health-retries=20
+│ +
+│ +    steps:
+│ +      - uses: actions/checkout@v4
+│ +
+│ +      - uses: pnpm/action-setup@v4
+│ +        with:
+│ +          version: 12.23.0
+│ +
+│ +      - uses: actions/setup-node@v4
+│ +        with:
+│ +          node-version: 22
+│ +          cache: pnpm
+│ +
+│ +      - name: Install dependencies (locked)
+│ +        run: pnpm install --frozen-lockfile
+│ +
+│ +      - name: Validate Prisma schema
+│ +        run: pnpm prisma validate
+│ +
+│ +      - name: Lint
+│ +        run: pnpm lint
+│ +
+│ +      - name: Typecheck
+│ +        run: pnpm typecheck
+│ +
+│ +      - name: Unit tests
+│ +        run: pnpm test:unit
+│ +
+│ +      - name: Integration tests (real isolated MySQL, migrations, transactions)
+│ +        run: pnpm test:integration
+│ +
+│ +      - name: Production build
+│ +        run: pnpm build
+│ +
+│ +      - name: Install Playwright browser
+│ +        run: pnpm exec playwright install --with-deps chromium
+│ +
+│ +      - name: E2E smoke tests
+│ +        run: pnpm test:e2e
+│ docs/runbooks/foundation-setup.md
+│ @@ -0,0 +1,103 @@
+│ +# Foundation setup runbook (Phase 1)
+│ +
+│ +Scope: reproducible runtime/database/test foundation only. No authentication,
+│ +CRM workflows, deployment or paid services are included in this slice.
+│ +
+│ +## Stack pins
+│ +
+│ +- Node >= 22.12 (host validated on 24.20.0), pnpm 12.23.0 (lockfile committed)
+│ +- Next.js 16.5.3 (App Router), React 19.3.1, TypeScript 5.9.3
+│ +- Tailwind CSS 4.3.5 + shadcn/ui config (`components.json`, `src/lib/utils.ts`)
+│ +- ESLint 9.39.5 with `eslint-config-next` 16.5.3; Vitest 5.1.2; Playwright 1.66.1
+│ +- Prisma ORM 7.10.1 + `@prisma/adapter-mariadb` 7.10.1 (driver `mariadb`)
+│ +- OpenNext Cloudflare 1.21.2 + wrangler 4.177.0; MySQL 8.4 target (InnoDB, utf8mb4)
+│ +
+│ +These match the local compatibility spike in
+│ +`docs/phases/phase-0-compatibility-evidence.md`. Deployed staging smoke remains
+│ +outstanding and is not claimed by this runbook.
+│ +
+│ +## Local setup
+│ +
+│ +1. `pnpm install --frozen-lockfile` (postinstall runs `prisma generate`).
+│ +2. Copy `.env.example` to `.env` and fill local-only values. Keys:
+│ +   - `DATABASE_URL` — runtime connection (overridden by `HYPERDRIVE` binding in Workers)
+│ +   - `DIRECT_DATABASE_URL` — direct connection used only by Prisma Migrate
+│ +   - `TEST_DATABASE_URL` — isolated test database; name must end in `_test`
+│ +   - `CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE` — local wrangler override
+│ +   - `AUTH_SECRET` — placeholder for later auth work
+│ +3. Create the isolated test database (non-destructive, `CREATE DATABASE IF NOT EXISTS`):
+│ +   `pnpm test:db:setup` then put the printed URL into `.env.test` (gitignored).
+│ +4. Apply migrations from a controlled runner only (never from request code):
+│ +   `DIRECT_DATABASE_URL=... pnpm prisma migrate deploy`
+│ +
+│ +## Runtime database connection
+│ +
+│ +`src/server/db` implements the approved compatibility rules:
+│ +
+│ +- Prisma generator uses `runtime = "cloudflare"`.
+│ +- `PRISMA_CLIENT`-side adapter is `new PrismaMariaDb(url, { useTextProtocol: true })`
+│ +  because Cloudflare Hyperdrive does not support MySQL prepared statements.
+│ +- Hyperdrive `mysql://` URLs are normalized to `mariadb://` before adapter
+│ +  construction (`normalizeMariaDbUrl`).
+│ +- Runtime resolves the connection from the `HYPERDRIVE` binding first, then
+│ +  `DATABASE_URL` outside Cloudflare. Migrations use `DIRECT_DATABASE_URL` via
+│ +  `prisma.config.ts` on a separate runner.
+│ +
+│ +`wrangler.jsonc` contains a placeholder Hyperdrive id and local-only connection
+│ +string; replace these with staging/production configuration outside Git before
+│ +deploying.
+│ +
+│ +## Schema and migration scope
+│ +
+│ +Ordered migrations in `prisma/migrations`:
+│ +
+│ +1. `20261227000001_identity_and_settings` — User, Session, Account,
+│ +   VerificationToken, WorkspaceSetting.
+│ +2. `20261227000002_core_crm` — ClientCodeSequence, Client, Contact, Service,
+│ +   ClientService, CallLog, CallDraft, NoteRead, Comment, Mention, StageHistory,
+│ +   SavedView, ActivityLog, ImportBatch, Attachment.
+│ +
+│ +Review notes:
+│ +
+│ +- IDs are `cuid`; money is `DECIMAL(19,4)`; timestamps are `DATETIME(3)` UTC.
+│ +- Client codes are unique and allocated from the locked `ClientCodeSequence`
+│ +  row by service code (never reset on deletion). Deadlock retry belongs with
+│ +  that service implementation (spike observed error 1213 under parallel allocation).
+│ +- Primary contact invariant is represented by nullable unique
+│ +  `Client.primaryContactId`; same-client/exactly-one checks are service-layer.
+│ +- FKs are `RESTRICT` for business history, `SET NULL` for optional actor
+│ +  references, and `CASCADE` only for pure junctions (`NoteRead`, `Mention`).
+│ +- Deferred per approved migration plan (not created yet): tasks/columns/
+│ +  checklists, events/attendees, notifications/preferences, scheduled jobs/outbox,
+│ +  proposals/service templates, projects/milestones, and polymorphic target/
+│ +  parent links for tasks/proposals/projects. Phase 1 `Comment` targets call logs
+│ +  only and `Attachment` is client-scoped; later migrations will extend them.
+│ +
+│ +## Commands
+│ +
+│ +```bash
+│ … omitted 25 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/test-db-guard.test.ts
+│ @@ -1,5 +1,5 @@
+│  import { describe, expect, it } from "vitest";
+│ -import { assertSafeTestDatabaseUrl } from "@/../scripts/test-db/guard";
+│ +import { assertSafeTestDatabaseUrl } from "../../../scripts/test-db/guard";
+│
+│  describe("assertSafeTestDatabaseUrl", () => {
+│    it("accepts a loopback _test database URL", () => {
+│ docs/runbooks/foundation-setup.md
+│ @@ -35,7 +35,7 @@
+│  `src/server/db` implements the approved compatibility rules:
+│
+│  - Prisma generator uses `runtime = "cloudflare"`.
+│ -- `PRISMA_CLIENT`-side adapter is `new PrismaMariaDb(url, { useTextProtocol: true })`
+│ +- The Prisma client adapter is `new PrismaMariaDb(url, { useTextProtocol: true })`
+│    because Cloudflare Hyperdrive does not support MySQL prepared statements.
+│  - Hyperdrive `mysql://` URLs are normalized to `mariadb://` before adapter
+│    construction (`normalizeMariaDbUrl`).
+│ tests/unit/test-db-guard.test.ts
+│ @@ -1,5 +1,5 @@
+│  import { describe, expect, it } from "vitest";
+│ -import { assertSafeTestDatabaseUrl } from "../../../scripts/test-db/guard";
+│ +import { assertSafeTestDatabaseUrl } from "../../scripts/test-db/guard";
+│
+│  describe("assertSafeTestDatabaseUrl", () => {
+│    it("accepts a loopback _test database URL", () => {
+│ .env.test
+│ @@ -0,0 +1 @@
+│ +TEST_DATABASE_URL=mysql://root@127.0.0.1:3306/studiocanelle_test
+│ prisma/schema.prisma
+│ @@ -9,6 +9,15 @@
+│    provider     = "prisma-client"
+│    output       = "../src/generated/prisma"
+│    runtime      = "cloudflare"
+│ +  moduleFormat = "esm"
+│ +}
+│ +
+│ +// Node-only client used by controlled runners (integration tests, scripts).
+│ +// The Worker runtime always uses the cloudflare generator above.
+│ +generator client_node {
+│ +  provider     = "prisma-client"
+│ +  output       = "../src/generated/prisma-node"
+│ +  runtime      = "nodejs"
+│    moduleFormat = "esm"
+│  }
+│
+│ .gitignore
+│ @@ -12,8 +12,8 @@
+│  .wrangler-v3/
+│  .turbo/
+│
+│ -# Generated Prisma client (recreated by `prisma generate` / postinstall)
+│ -/src/generated/prisma/
+│ +# Generated Prisma clients (recreated by `prisma generate` / postinstall)
+│ +/src/generated/
+│
+│  # Environment files (keys are documented in .env.example)
+│  .env
+│ src/server/db/node-client.ts
+│ @@ -0,0 +1,17 @@
+│ +import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+│ +import { PrismaClient } from "@/generated/prisma-node/client";
+│ +import { normalizeMariaDbUrl } from "./url";
+│ +
+│ +/**
+│ + * Node-only Prisma client for controlled runners (integration tests and
+│ + * scripts). Never import this from request/runtime code — the Cloudflare
+│ + * Worker uses `client.ts`, which is generated with `runtime = "cloudflare"`.
+│ + */
+│ +export function createNodePrismaClient(connectionString: string): PrismaClient {
+│ +  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(connectionString), {
+│ +    useTextProtocol: true,
+│ +  });
+│ +  return new PrismaClient({ adapter });
+│ +}
+│ +
+│ +export type NodePrismaClient = PrismaClient;
+│ tests/integration/foundation.test.ts
+│ @@ -1,15 +1,15 @@
+│  import { randomUUID } from "node:crypto";
+│  import { afterAll, beforeAll, describe, expect, it } from "vitest";
+│ -import { createPrismaClient, type PrismaClient } from "@/server/db/client";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│  import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│
+│  let databaseUrl: string;
+│ -let prisma: PrismaClient;
+│ +let prisma: NodePrismaClient;
+│
+│  beforeAll(() => {
+│    databaseUrl = getTestDatabaseUrl();
+│    runTestMigrations(databaseUrl);
+│ -  prisma = createPrismaClient(databaseUrl);
+│ +  prisma = createNodePrismaClient(databaseUrl);
+│  });
+│
+│  afterAll(async () => {
+Implemented the Phase 1 foundation in `/Users/rishitsingh/Coding /studiocanelle-crm` without commits or deployments.
+
+Baseline check before changes
+- No package.json existed. Running `pnpm lint` invoked an unrelated system `lint` binary (usage output), confirming the foundation was missing.
+
+Changed files
+- Config/runtime: `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `tsconfig.json`, `next.config.ts`, `eslint.config.mjs`, `postcss.config.mjs`, `open-next.config.ts`, `wrangler.jsonc`, `components.json`, `.gitignore`, `.env.example`
+- App shell: `src/app/{layout.tsx,page.tsx,globals.css}`, `src/app/api/health/route.ts`, `src/lib/utils.ts`
+- Server DB: `src/server/db/{url.ts,client.ts,runtime.ts,node-client.ts,index.ts}`
+- Prisma: `prisma/schema.prisma`, `prisma.config.ts`, `prisma/migrations/20261227000001_identity_and_settings/migration.sql`, `prisma/migrations/20261227000002_core_crm/migration.sql`
+- Tests/setup: `tests/unit/{db-url,health-route,test-db-guard}.test.ts`, `tests/integration/foundation.test.ts`, `tests/integration/helpers/test-db.ts`, `tests/e2e/smoke.spec.ts`, `scripts/test-db/{guard.ts,setup.sh}`, `vitest.config.ts`, `vitest.integration.config.ts`, `playwright.config.ts`
+- CI/docs: `.github/workflows/ci.yml`, `docs/runbooks/foundation-setup.md`
+
+Verification actually run
+- `pnpm install --frozen-lockfile`: exit 0, lockfile up to date
+- `pnpm prisma validate`: schema valid
+- `pnpm lint`: passed
+- `pnpm typecheck`: passed
+- `pnpm test:unit`: 3 files, 9 tests passed
+- `pnpm test:integration`: 1 file, 5 tests passed against isolated local MySQL `studiocanelle_test` (ordered migration apply, committed multi-record transaction, forced rollback, parameterized SQL-like payload, FK rejection)
+- `pnpm test:e2e`: 2 Chromium tests passed (entry shell + `/api/health`)
+- `pnpm build`: succeeded (routes `/` and `/api/health`)
+- `pnpm cf:build`: OpenNext build completed locally (`.open-next/worker.js` generated); not deployed
+- Prisma drift check from migrated test DB to schema: “No difference detected”, exit 0
+- `dream_build.md` SHA-256 remains `2886963bc83a304aa20d58817c3e994ea129dd1b2929b07555af45083e1cec51`; Phase 0 docs and `PROGRESS.md` untouched
+
+Assumptions / limitations
+- Migrations implement approved steps 1–2 only. Tasks/events/notifications/outbox/proposals/projects tables and polymorphic Comment/Attachment targets are deferred and documented in the runbook. Phase 1 `Comment` targets call logs only; `Attachment` is client-scoped.
+- Two Prisma generators: `cloudflare` runtime for runtime code, `nodejs` runtime for controlled runners/integration tests; generated output is gitignored and rebuilt by postinstall/build.
+- `wrangler.jsonc` contains a placeholder Hyperdrive id and local-only connection string; replace outside Git before staging/production.
+- Local integration ran against host MySQL 26.7.0; CI targets MySQL 8.4. No deployed Cloudflare staging smoke or DNS/TLS checks performed.
+- Integration requires `TEST_DATABASE_URL` (loopback, `*_test`); local `.env.test` is gitignored. CI supplies it.
+- Client code sequence allocation/deadlock retry is not implemented yet (service phase); schema and runbook note the requirement.
+
+LANE NOTES
+- Pinned stack: Next 16.5.3, React 19.3.1, TS 5.9.3, Tailwind 4.3.5, ESLint 9.39.5, Vitest 5.1.2, Playwright 1.66.1, Prisma 7.10.1, adapter-mariadb 7.10.1, OpenNext 1.21.2, wrangler 4.177.0, pnpm 12.23.0, Node 22+.
+- DB rules encoded: generator `runtime="cloudflare"`, `useTextProtocol: true`, `mysql://`→`mariadb://` normalization, Hyperdrive-first runtime URL resolution, separate `DIRECT_DATABASE_URL` for Prisma Migrate.
+- Commands: `pnpm install --frozen-lockfile`; `pnpm prisma validate`; `pnpm lint`; `pnpm typecheck`; `pnpm test:unit`; `TEST_DATABASE_URL=... pnpm test:integration`; `pnpm build`; `pnpm test:e2e`; optional local `pnpm cf:build`.
+- Test DB guard requires loopback host and database name ending `_test`; rejects production-like names before migrations or queries.
+- Deferred migrations 3–5 should extend existing schema without altering migrations 1–2; future auth work should align Session/Account/VerificationToken fields with the chosen Auth.js session strategy.
+
+session_id: local-9c5e982f346b1405b0d8f1a59abfb2a7c2208059ff0b5b30858e0f7634ba2eb8
+EXIT=0

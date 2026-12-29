@@ -1,0 +1,1786 @@
+FORCE lane clients fresh session (previous task failed or was interrupted)
+│ src/components/clients/format.ts
+│ @@ -0,0 +1,358 @@
+│ +import {
+│ +  CLIENT_STAGES,
+│ +  CLIENT_TABLE_COLUMNS,
+│ +  DEFAULT_CURRENCY,
+│ +  DEFAULT_TIMEZONE,
+│ +  LOST_REASONS,
+│ +  PRIORITIES,
+│ +  SERVICE_CATALOG,
+│ +  type ClientTableColumn,
+│ +  type ServiceKey,
+│ +} from "@/lib/validation/clients/constants";
+│ +import {
+│ +  resolveTimeZone,
+│ +  utcIsoToZonedLocalInput,
+│ +  zonedLocalInputToUtcIso,
+│ +} from "@/components/calls/format";
+│ +
+│ +export { resolveTimeZone, utcIsoToZonedLocalInput, zonedLocalInputToUtcIso };
+│ +
+│ +export const CLIENT_VIEW_OPTIONS = [
+│ +  { value: "all", label: "All" },
+│ +  { value: "open", label: "Open" },
+│ +  { value: "today", label: "Follow-ups today" },
+│ +  { value: "overdue", label: "Overdue" },
+│ +  { value: "hot", label: "Hot leads" },
+│ +  { value: "team-input", label: "Needs team input" },
+│ +] as const;
+│ +
+│ +export const CLIENT_SORT_VALUES = [
+│ +  "clientCode",
+│ +  "brandName",
+│ +  "stage",
+│ +  "priority",
+│ +  "nextActionAt",
+│ +  "lastContactedAt",
+│ +  "estimatedValue",
+│ +  "createdAt",
+│ +  "updatedAt",
+│ +] as const;
+│ +
+│ +export const STAGE_LABELS: Record<string, string> = {
+│ +  NEW: "New",
+│ +  CONTACTED: "Contacted",
+│ +  INTERESTED: "Interested",
+│ +  DISCOVERY_SCHEDULED: "Discovery scheduled",
+│ +  PROPOSAL_SENT: "Proposal sent",
+│ +  NEGOTIATION: "Negotiation",
+│ +  WON: "Won",
+│ +  LOST: "Lost",
+│ +  NURTURE: "Nurture",
+│ +};
+│ +
+│ +export const PRIORITY_LABELS: Record<string, string> = {
+│ +  HOT: "Hot",
+│ +  WARM: "Warm",
+│ +  COLD: "Cold",
+│ +};
+│ +
+│ +export const LOST_REASON_LABELS: Record<string, string> = {
+│ +  BUDGET: "Budget",
+│ +  TIMING: "Timing",
+│ +  CHOSE_ANOTHER: "Chose another studio",
+│ +  NO_RESPONSE: "No response",
+│ +  NOT_A_FIT: "Not a fit",
+│ +  OTHER: "Other",
+│ +};
+│ +
+│ +export const COLUMN_LABELS: Record<ClientTableColumn, string> = {
+│ +  clientCode: "Client ID",
+│ +  brandName: "Brand name",
+│ +  primaryContact: "Primary contact",
+│ +  services: "Requirements",
+│ +  stage: "Stage",
+│ +  priority: "Priority",
+│ +  owner: "Owner",
+│ +  nextAction: "Next action",
+│ +  nextActionAt: "Next action date",
+│ +  lastContactedAt: "Last contacted",
+│ … omitted 280 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/api.ts
+│ @@ -0,0 +1,166 @@
+│ +export class ClientApiError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly payload: unknown;
+│ +  constructor(status: number, code: string, message: string, payload?: unknown) {
+│ +    super(message);
+│ +    this.name = "ClientApiError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.payload = payload;
+│ +  }
+│ +}
+│ +
+│ +function errorMessageFrom(payload: unknown, fallback: string): string {
+│ +  if (payload && typeof payload === "object") {
+│ +    const record = payload as Record<string, unknown>;
+│ +    if (typeof record.error === "string" && record.error) return record.error;
+│ +  }
+│ +  return fallback;
+│ +}
+│ +
+│ +export function validationIssues(payload: unknown): string[] {
+│ +  if (!payload || typeof payload !== "object") return [];
+│ +  const record = payload as { issues?: unknown };
+│ +  if (!Array.isArray(record.issues)) return [];
+│ +  return record.issues
+│ +    .map((issue) => {
+│ +      if (!issue || typeof issue !== "object") return "";
+│ +      const entry = issue as { path?: unknown; message?: unknown };
+│ +      const path = typeof entry.path === "string" && entry.path ? `${entry.path}: ` : "";
+│ +      return typeof entry.message === "string" ? `${path}${entry.message}` : "";
+│ +    })
+│ +    .filter(Boolean);
+│ +}
+│ +
+│ +export async function clientGet<T>(url: string, signal?: AbortSignal): Promise<T> {
+│ +  const response = await fetch(url, {
+│ +    method: "GET",
+│ +    credentials: "same-origin",
+│ +    cache: "no-store",
+│ +    headers: { Accept: "application/json" },
+│ +    signal,
+│ +  });
+│ +  let payload: unknown = null;
+│ +  try {
+│ +    payload = await response.json();
+│ +  } catch {
+│ +    payload = null;
+│ +  }
+│ +  if (!response.ok) {
+│ +    throw new ClientApiError(
+│ +      response.status,
+│ +      typeof (payload as { code?: unknown } | null)?.code === "string"
+│ +        ? (payload as { code: string }).code
+│ +        : "REQUEST_FAILED",
+│ +      errorMessageFrom(payload, "Unable to complete the request."),
+│ +      payload,
+│ +    );
+│ +  }
+│ +  return payload as T;
+│ +}
+│ +
+│ +export async function clientSend<T>(
+│ +  url: string,
+│ +  method: "POST" | "PUT" | "PATCH" | "DELETE",
+│ +  body?: unknown,
+│ +): Promise<T> {
+│ +  const response = await fetch(url, {
+│ +    method,
+│ +    credentials: "same-origin",
+│ +    cache: "no-store",
+│ +    headers: {
+│ +      Accept: "application/json",
+│ +      "Content-Type": "application/json",
+│ +    },
+│ +    body: JSON.stringify(body ?? {}),
+│ +  });
+│ +  let payload: unknown = null;
+│ … omitted 88 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/draft.ts
+│ @@ -0,0 +1,52 @@
+│ +export const CLIENT_DRAFT_PREFIX = "sc:clients:";
+│ +
+│ +function storageAvailable(): boolean {
+│ +  return typeof window !== "undefined" && typeof window.sessionStorage !== "undefined";
+│ +}
+│ +
+│ +export function readSessionValue<T>(key: string): T | null {
+│ +  if (!storageAvailable()) return null;
+│ +  try {
+│ +    const raw = window.sessionStorage.getItem(key);
+│ +    if (!raw) return null;
+│ +    return JSON.parse(raw) as T;
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +export function writeSessionValue(key: string, value: unknown): void {
+│ +  if (!storageAvailable()) return;
+│ +  try {
+│ +    window.sessionStorage.setItem(key, JSON.stringify(value));
+│ +  } catch {
+│ +    // Quota or privacy mode: draft persistence is best-effort only.
+│ +  }
+│ +}
+│ +
+│ +export function removeSessionValue(key: string): void {
+│ +  if (!storageAvailable()) return;
+│ +  try {
+│ +    window.sessionStorage.removeItem(key);
+│ +  } catch {
+│ +    // Ignore storage failures.
+│ +  }
+│ +}
+│ +
+│ +export function clearClientDrafts(): void {
+│ +  if (!storageAvailable()) return;
+│ +  try {
+│ +    const keys: string[] = [];
+│ +    for (let index = 0; index < window.sessionStorage.length; index += 1) {
+│ +      const key = window.sessionStorage.key(index);
+│ +      if (key && key.startsWith(CLIENT_DRAFT_PREFIX)) keys.push(key);
+│ +    }
+│ +    for (const key of keys) window.sessionStorage.removeItem(key);
+│ +  } catch {
+│ +    // Ignore storage failures.
+│ +  }
+│ +}
+│ +
+│ +export function clientDraftKey(...parts: string[]): string {
+│ +  return `${CLIENT_DRAFT_PREFIX}${parts.join(":")}`;
+│ +}
+│ src/components/clients/ServiceSelector.tsx
+│ @@ -0,0 +1,125 @@
+│ +"use client";
+│ +
+│ +import { useId } from "react";
+│ +import { SERVICE_CATALOG, type ServiceKey } from "@/lib/validation/clients/constants";
+│ +
+│ +export type ServiceSelection = { key: ServiceKey; otherDetail?: string | null };
+│ +
+│ +const ALL_OF_ABOVE_KEYS: ServiceKey[] = [
+│ +  "brand_identity",
+│ +  "digital_experiences",
+│ +  "creative_direction",
+│ +];
+│ +
+│ +export function ServiceSelector({
+│ +  selected,
+│ +  onChange,
+│ +  disabled = false,
+│ +  idPrefix,
+│ +}: {
+│ +  selected: ServiceSelection[];
+│ +  onChange: (next: ServiceSelection[]) => void;
+│ +  disabled?: boolean;
+│ +  idPrefix?: string;
+│ +}) {
+│ +  const autoPrefix = useId();
+│ +  const prefix = idPrefix ?? autoPrefix;
+│ +  const selectedMap = new Map(selected.map((entry) => [entry.key, entry.otherDetail ?? ""]));
+│ +  const keySet = new Set(selectedMap.keys());
+│ +  const allSelected = ALL_OF_ABOVE_KEYS.every((key) => keySet.has(key));
+│ +  const otherDetail = selectedMap.get("other") ?? "";
+│ +  const otherSelected = keySet.has("other");
+│ +
+│ +  function emit(keys: Set<ServiceKey>, detail: string) {
+│ +    const next: ServiceSelection[] = [];
+│ +    for (const service of SERVICE_CATALOG) {
+│ +      if (!keys.has(service.key)) continue;
+│ +      if (service.key === "other") {
+│ +        next.push({ key: "other", otherDetail: detail.trim() ? detail : null });
+│ +      } else {
+│ +        next.push({ key: service.key });
+│ +      }
+│ +    }
+│ +    onChange(next);
+│ +  }
+│ +
+│ +  function toggleService(key: ServiceKey, checked: boolean) {
+│ +    const nextKeys = new Set(keySet);
+│ +    if (checked) nextKeys.add(key);
+│ +    else nextKeys.delete(key);
+│ +    emit(nextKeys, key === "other" && !checked ? "" : otherDetail);
+│ +  }
+│ +
+│ +  function toggleAll(checked: boolean) {
+│ +    const nextKeys = new Set(keySet);
+│ +    for (const key of ALL_OF_ABOVE_KEYS) {
+│ +      if (checked) nextKeys.add(key);
+│ +      else nextKeys.delete(key);
+│ +    }
+│ +    emit(nextKeys, otherDetail);
+│ +  }
+│ +
+│ +  return (
+│ +    <div className="space-y-2">
+│ +      <fieldset>
+│ +        <legend className="text-sm font-medium text-foreground">Services</legend>
+│ +        <p className="mt-1 text-xs text-muted-foreground">
+│ +          Select every requirement for this lead. &ldquo;All of the above&rdquo; selects Brand
+│ +          Identity, Digital Experiences and Creative Direction.
+│ +        </p>
+│ +        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+│ +          <label
+│ +            htmlFor={`${prefix}-all`}
+│ +            className="inline-flex items-center gap-2 text-sm text-foreground"
+│ +          >
+│ +            <input
+│ +              id={`${prefix}-all`}
+│ +              type="checkbox"
+│ +              checked={allSelected}
+│ … omitted 47 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientInlineEditor.tsx
+│ @@ -0,0 +1,297 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +import {
+│ +  CLIENT_STAGES,
+│ +  LOST_REASONS,
+│ +  PRIORITIES,
+│ +} from "@/lib/validation/clients/constants";
+│ +import type { ClientDetail, ClientSummary } from "@/server/services/clients";
+│ +import {
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  duplicateWarningLabel,
+│ +  duplicateWarningsFromError,
+│ +  isDuplicateWarningError,
+│ +  isStaleVersionError,
+│ +  type DuplicateWarningView,
+│ +} from "./api";
+│ +import {
+│ +  formatLocalInputForInstant,
+│ +  isOpenStageValue,
+│ +  lostReasonLabel,
+│ +  priorityLabel,
+│ +  stageLabel,
+│ +  validateStageSchedule,
+│ +} from "./format";
+│ +
+│ +export function ClientInlineEditor({
+│ +  client,
+│ +  timeZone,
+│ +  onSaved,
+│ +  onCancel,
+│ +  onReload,
+│ +}: {
+│ +  client: ClientSummary;
+│ +  timeZone: string;
+│ +  onSaved: (client: ClientDetail) => void;
+│ +  onCancel: () => void;
+│ +  onReload: () => void;
+│ +}) {
+│ +  const [stage, setStage] = useState(client.stage);
+│ +  const [priority, setPriority] = useState(client.priority);
+│ +  const [nextAction, setNextAction] = useState(client.nextAction ?? "");
+│ +  const [nextActionLocal, setNextActionLocal] = useState(
+│ +    formatLocalInputForInstant(client.nextActionAt, timeZone),
+│ +  );
+│ +  const [lostReason, setLostReason] = useState("");
+│ +  const [lostReasonDetail, setLostReasonDetail] = useState("");
+│ +  const [errors, setErrors] = useState<string[]>([]);
+│ +  const [submitError, setSubmitError] = useState("");
+│ +  const [stale, setStale] = useState(false);
+│ +  const [duplicateWarnings, setDuplicateWarnings] = useState<DuplicateWarningView[]>([]);
+│ +  const [pending, setPending] = useState(false);
+│ +  const prefix = `inline-${client.id}`;
+│ +
+│ +  const stageChanged = stage !== client.stage;
+│ +
+│ +  async function save(confirmDuplicate: boolean) {
+│ +    const schedule = validateStageSchedule({
+│ +      stage,
+│ +      nextAction,
+│ +      nextActionAtLocal: nextActionLocal,
+│ +      lostReason,
+│ +      lostReasonDetail,
+│ +      timeZone,
+│ +      preserveExistingLostReason: stage === "LOST" && !stageChanged,
+│ +    });
+│ +    if (schedule.errors.length > 0) {
+│ +      setErrors(schedule.errors);
+│ +      return;
+│ +    }
+│ +    setErrors([]);
+│ +    setSubmitError("");
+│ +    setStale(false);
+│ +    const payload: Record<string, unknown> = {
+│ +      expectedVersion: client.version,
+│ +      stage,
+│ +      priority,
+│ … omitted 219 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/SavedViewsBar.tsx
+│ @@ -0,0 +1,138 @@
+│ +"use client";
+│ +
+│ +import type { SavedViewResponse } from "@/server/services/clients/saved-views";
+│ +
+│ +export function SavedViewsBar({
+│ +  views,
+│ +  appliedViewId,
+│ +  viewName,
+│ +  onViewNameChange,
+│ +  loading,
+│ +  error,
+│ +  notice,
+│ +  busy,
+│ +  onApply,
+│ +  onCreate,
+│ +  onUpdate,
+│ +  onDelete,
+│ +  onRefresh,
+│ +}: {
+│ +  views: SavedViewResponse[];
+│ +  appliedViewId: string | null;
+│ +  viewName: string;
+│ +  onViewNameChange: (value: string) => void;
+│ +  loading: boolean;
+│ +  error: string;
+│ +  notice: string;
+│ +  busy: boolean;
+│ +  onApply: (view: SavedViewResponse) => void;
+│ +  onCreate: () => void;
+│ +  onUpdate: () => void;
+│ +  onDelete: () => void;
+│ +  onRefresh: () => void;
+│ +}) {
+│ +  const deleteTarget = views.find((view) => view.id === appliedViewId) ?? null;
+│ +
+│ +  return (
+│ +    <section
+│ +      aria-label="Saved views"
+│ +      className="space-y-3 rounded-lg border border-border bg-card p-4"
+│ +    >
+│ +      <div className="flex flex-wrap items-center gap-2">
+│ +        <h2 className="text-sm font-semibold text-foreground">Saved views</h2>
+│ +        {loading ? <span className="text-xs text-muted-foreground">Loading…</span> : null}
+│ +        {!loading && views.length === 0 ? (
+│ +          <span className="text-xs text-muted-foreground">
+│ +            No personal saved views yet. Set filters or columns, then save one below.
+│ +          </span>
+│ +        ) : null}
+│ +      </div>
+│ +
+│ +      {views.length > 0 ? (
+│ +        <div className="flex flex-wrap gap-2">
+│ +          {views.map((view) => {
+│ +            const active = view.id === appliedViewId;
+│ +            return (
+│ +              <button
+│ +                key={view.id}
+│ +                type="button"
+│ +                aria-pressed={active}
+│ +                onClick={() => onApply(view)}
+│ +                className={`min-h-9 rounded-md border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+│ +                  active
+│ +                    ? "border-primary bg-primary text-primary-foreground"
+│ +                    : "border-border bg-background text-foreground hover:bg-muted"
+│ +                }`}
+│ +              >
+│ +                {view.name}
+│ +              </button>
+│ +            );
+│ +          })}
+│ +        </div>
+│ +      ) : null}
+│ +
+│ +      <div className="flex flex-wrap items-end gap-2">
+│ +        <div className="min-w-48 flex-1 space-y-1 sm:max-w-xs">
+│ +          <label htmlFor="saved-view-name" className="block text-xs font-medium text-foreground">
+│ +            Saved view name
+│ +          </label>
+│ … omitted 60 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientsTable.tsx
+│ @@ -0,0 +1,554 @@
+│ +"use client";
+│ +
+│ +import { Fragment, useMemo } from "react";
+│ +import Link from "next/link";
+│ +import {
+│ +  flexRender,
+│ +  getCoreRowModel,
+│ +  useReactTable,
+│ +  type ColumnDef,
+│ +  type VisibilityState,
+│ +} from "@tanstack/react-table";
+│ +import type { ClientDetail, ClientSummary } from "@/server/services/clients";
+│ +import type { ClientTableColumn } from "@/lib/validation/clients/constants";
+│ +import {
+│ +  COLUMN_LABELS,
+│ +  CLIENT_SORT_VALUES,
+│ +  followUpStatus,
+│ +  followUpStatusLabel,
+│ +  formatCurrency,
+│ +  formatDateTime,
+│ +  priorityLabel,
+│ +  servicesSummary,
+│ +  stageLabel,
+│ +} from "./format";
+│ +import { ClientInlineEditor } from "./ClientInlineEditor";
+│ +
+│ +const SORTABLE = new Set<string>(CLIENT_SORT_VALUES);
+│ +
+│ +function stageBadgeClass(stage: string): string {
+│ +  switch (stage) {
+│ +    case "WON":
+│ +      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+│ +    case "LOST":
+│ +      return "border-destructive/40 bg-destructive/10 text-destructive";
+│ +    case "NURTURE":
+│ +      return "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+│ +    default:
+│ +      return "border-border bg-muted text-foreground";
+│ +  }
+│ +}
+│ +
+│ +function priorityBadgeClass(priority: string): string {
+│ +  if (priority === "HOT") {
+│ +    return "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300";
+│ +  }
+│ +  if (priority === "WARM") {
+│ +    return "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+│ +  }
+│ +  return "border-border bg-muted text-muted-foreground";
+│ +}
+│ +
+│ +function statusBadgeClass(status: string): string {
+│ +  if (status === "overdue") return "text-destructive font-medium";
+│ +  if (status === "today") return "text-amber-700 dark:text-amber-300 font-medium";
+│ +  return "text-muted-foreground";
+│ +}
+│ +
+│ +function Badges({ client }: { client: ClientSummary }) {
+│ +  return (
+│ +    <span className="inline-flex flex-wrap items-center gap-1.5">
+│ +      <span
+│ +        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${stageBadgeClass(client.stage)}`}
+│ +      >
+│ +        {stageLabel(client.stage)}
+│ +      </span>
+│ +      <span
+│ +        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${priorityBadgeClass(client.priority)}`}
+│ +      >
+│ +        {priorityLabel(client.priority)}
+│ +      </span>
+│ +      {client.doNotContact ? (
+│ +        <span className="inline-flex items-center rounded-full border border-destructive/50 bg-destructive/10 px-2 py-0.5 text-[11px] font-semibold text-destructive">
+│ +          Do not contact
+│ +        </span>
+│ +      ) : null}
+│ +      {client.needsTeamInput ? (
+│ +        <span className="inline-flex items-center rounded-full border border-accent/40 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-foreground">
+│ +          Needs team input
+│ … omitted 476 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientsListClient.tsx
+│ @@ -0,0 +1,789 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useMemo, useState } from "react";
+│ +import Link from "next/link";
+│ +import {
+│ +  CLIENT_STAGES,
+│ +  PRIORITIES,
+│ +  type ClientTableColumn,
+│ +} from "@/lib/validation/clients/constants";
+│ +import type {
+│ +  ClientDetail,
+│ +  ClientListResponse,
+│ +  ClientSummary,
+│ +  OwnerSummary,
+│ +} from "@/server/services/clients";
+│ +import type { SavedViewResponse } from "@/server/services/clients/saved-views";
+│ +import {
+│ +  ALL_COLUMNS,
+│ +  CLIENT_SORT_VALUES,
+│ +  CLIENT_VIEW_OPTIONS,
+│ +  COLUMN_LABELS,
+│ +  DEFAULT_COLUMN_VISIBILITY,
+│ +  isValidPriority,
+│ +  isValidStage,
+│ +  priorityLabel,
+│ +  stageLabel,
+│ +} from "./format";
+│ +import {
+│ +  clientGet,
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +} from "./api";
+│ +import { ClientsTable } from "./ClientsTable";
+│ +import { SavedViewsBar } from "./SavedViewsBar";
+│ +
+│ +export type ClientListQueryState = {
+│ +  view: string;
+│ +  search: string;
+│ +  stage: string;
+│ +  ownerId: string;
+│ +  priority: string;
+│ +  sort: string;
+│ +  order: "asc" | "desc";
+│ +  page: number;
+│ +};
+│ +
+│ +const PAGE_SIZE = 20;
+│ +
+│ +export function ClientsListClient({
+│ +  initialQuery,
+│ +  initialTimeZone,
+│ +}: {
+│ +  initialQuery: ClientListQueryState;
+│ +  initialTimeZone: string;
+│ +}) {
+│ +  const [query, setQuery] = useState<ClientListQueryState>(initialQuery);
+│ +  const [searchDraft, setSearchDraft] = useState(initialQuery.search);
+│ +  const [items, setItems] = useState<ClientSummary[]>([]);
+│ +  const [total, setTotal] = useState(0);
+│ +  const [totalPages, setTotalPages] = useState(0);
+│ +  const [loading, setLoading] = useState(true);
+│ +  const [listError, setListError] = useState("");
+│ +  const [refreshToken, setRefreshToken] = useState(0);
+│ +  const [visibility, setVisibility] = useState<Record<ClientTableColumn, boolean>>({
+│ +    ...DEFAULT_COLUMN_VISIBILITY,
+│ +  });
+│ +  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+│ +  const [editingId, setEditingId] = useState<string | null>(null);
+│ +  const [notice, setNotice] = useState("");
+│ +  const [members, setMembers] = useState<OwnerSummary[]>([]);
+│ +
+│ +  const [savedViews, setSavedViews] = useState<SavedViewResponse[]>([]);
+│ +  const [savedLoading, setSavedLoading] = useState(true);
+│ +  const [savedError, setSavedError] = useState("");
+│ +  const [savedNotice, setSavedNotice] = useState("");
+│ +  const [savedBusy, setSavedBusy] = useState(false);
+│ +  const [appliedViewId, setAppliedViewId] = useState<string | null>(null);
+│ +  const [savedName, setSavedName] = useState("");
+│ … omitted 711 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientsTable.tsx
+│ @@ -365,7 +365,6 @@
+│      getCoreRowModel: getCoreRowModel(),
+│      manualPagination: true,
+│      manualSorting: true,
+│ -    columnVisibility: visibility as VisibilityState,
+│      state: { columnVisibility: visibility as VisibilityState },
+│    });
+│
+│ src/components/clients/ClientsTable.tsx
+│ @@ -239,7 +239,13 @@
+│        {
+│          id: "stage",
+│          header: () => sortButton("stage", COLUMN_LABELS.stage),
+│ -        cell: ({ row }) => <Badges client={row.original} />,
+│ +        cell: ({ row }) => (
+│ +          <span
+│ +            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${stageBadgeClass(row.original.stage)}`}
+│ +          >
+│ +            {stageLabel(row.original.stage)}
+│ +          </span>
+│ +        ),
+│        },
+│        {
+│          id: "priority",
+│ src/components/clients/SavedViewsBar.tsx
+│ @@ -1,5 +1,6 @@
+│  "use client";
+│
+│ +import { useState } from "react";
+│  import type { SavedViewResponse } from "@/server/services/clients/saved-views";
+│
+│  export function SavedViewsBar({
+│ src/components/clients/SavedViewsBar.tsx
+│ @@ -33,6 +33,8 @@
+│    onRefresh: () => void;
+│  }) {
+│    const deleteTarget = views.find((view) => view.id === appliedViewId) ?? null;
+│ +  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+│ +  const confirmingDelete = Boolean(appliedViewId && confirmDeleteId === appliedViewId);
+│
+│    return (
+│      <section
+│ src/components/clients/SavedViewsBar.tsx
+│ @@ -107,14 +107,38 @@
+│              >
+│                Update view
+│              </button>
+│ -            <button
+│ -              type="button"
+│ -              disabled={busy}
+│ -              onClick={onDelete}
+│ -              className="min-h-9 rounded-md border border-destructive/50 px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+│ -            >
+│ -              {deleteTarget ? `Delete ${deleteTarget.name}` : "Delete view"}
+│ -            </button>
+│ +            {confirmingDelete ? (
+│ +              <>
+│ +                <button
+│ +                  type="button"
+│ +                  disabled={busy}
+│ +                  onClick={() => {
+│ +                    setConfirmDeleteId(null);
+│ +                    onDelete();
+│ +                  }}
+│ +                  className="min-h-9 rounded-md bg-destructive px-3 py-1.5 text-sm font-medium text-white hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+│ +                >
+│ +                  Confirm delete
+│ +                </button>
+│ +                <button
+│ +                  type="button"
+│ +                  disabled={busy}
+│ +                  onClick={() => setConfirmDeleteId(null)}
+│ +                  className="min-h-9 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+│ +                >
+│ +                  Cancel
+│ +                </button>
+│ +              </>
+│ +            ) : (
+│ +              <button
+│ +                type="button"
+│ +                disabled={busy}
+│ +                onClick={() => setConfirmDeleteId(appliedViewId)}
+│ +                className="min-h-9 rounded-md border border-destructive/50 px-3 py-1.5 text-sm font-medium text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+│ +              >
+│ +                {deleteTarget ? `Delete ${deleteTarget.name}` : "Delete view"}
+│ +              </button>
+│ +            )}
+│            </>
+│          ) : null}
+│        </div>
+│ src/components/clients/NewClientForm.tsx
+│ @@ -0,0 +1,900 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+│ +import Link from "next/link";
+│ +import { useRouter } from "next/navigation";
+│ +import {
+│ +  CLIENT_STAGES,
+│ +  LOST_REASONS,
+│ +  PRIORITIES,
+│ +  type ServiceKey,
+│ +} from "@/lib/validation/clients/constants";
+│ +import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
+│ +import {
+│ +  clientGet,
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  duplicateWarningLabel,
+│ +  duplicateWarningsFromError,
+│ +  isDuplicateWarningError,
+│ +  type DuplicateWarningView,
+│ +} from "./api";
+│ +import {
+│ +  clientDraftKey,
+│ +  readSessionValue,
+│ +  removeSessionValue,
+│ +  writeSessionValue,
+│ +} from "./draft";
+│ +import {
+│ +  DEFAULT_PRIORITY,
+│ +  isServiceKey,
+│ +  isValidLostReason,
+│ +  lostReasonLabel,
+│ +  parseSocialLinksText,
+│ +  priorityLabel,
+│ +  resolveTimeZone,
+│ +  safeHttpUrl,
+│ +  stageLabel,
+│ +  validateStageSchedule,
+│ +} from "./format";
+│ +import { ServiceSelector } from "./ServiceSelector";
+│ +
+│ +type LeadFormState = {
+│ +  brandName: string;
+│ +  contactName: string;
+│ +  contactTitle: string;
+│ +  contactPhone: string;
+│ +  contactEmail: string;
+│ +  services: ServiceKey[];
+│ +  otherServiceDetail: string;
+│ +  ownerId: string;
+│ +  priority: string;
+│ +  stage: string;
+│ +  nextAction: string;
+│ +  nextActionLocal: string;
+│ +  lostReason: string;
+│ +  lostReasonDetail: string;
+│ +  website: string;
+│ +  industry: string;
+│ +  city: string;
+│ +  source: string;
+│ +  estimatedValue: string;
+│ +  currency: string;
+│ +  expectedCloseMonth: string;
+│ +  socialLinksText: string;
+│ +};
+│ +
+│ +const DEFAULT_FORM: LeadFormState = {
+│ +  brandName: "",
+│ +  contactName: "",
+│ +  contactTitle: "",
+│ +  contactPhone: "",
+│ +  contactEmail: "",
+│ +  services: [],
+│ +  otherServiceDetail: "",
+│ +  ownerId: "",
+│ +  priority: DEFAULT_PRIORITY,
+│ +  stage: "NEW",
+│ +  nextAction: "",
+│ … omitted 822 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/format.ts
+│ @@ -82,6 +82,8 @@
+│  };
+│
+│  export const ALL_COLUMNS: ClientTableColumn[] = [...CLIENT_TABLE_COLUMNS];
+│ +
+│ +export const DEFAULT_PRIORITY = "WARM";
+│
+│  export const DEFAULT_COLUMN_VISIBILITY: Record<ClientTableColumn, boolean> = {
+│    clientCode: true,
+│ src/components/clients/format.ts
+│ @@ -311,7 +311,7 @@
+│    const now = input.now ?? new Date();
+│    const timeZone = resolveTimeZone(input.timeZone || DEFAULT_TIMEZONE);
+│    const local = input.nextActionAtLocal.trim();
+│ -  const iso = local ? utcIsoToZonedLocalInputCheck(local, timeZone) : null;
+│ +  const iso = local ? zonedLocalInputToUtcIso(local, timeZone) : null;
+│    if (local && !iso) {
+│      errors.push("Enter a valid next action date.");
+│    }
+│ src/components/clients/format.ts
+│ @@ -348,10 +348,6 @@
+│    return { errors, nextActionAtIso: iso };
+│  }
+│
+│ -function utcIsoToZonedLocalInputCheck(localValue: string, timeZone: string): string | null {
+│ -  return zonedLocalInputToUtcIso(localValue, timeZone);
+│ -}
+│ -
+│  export function formatLocalInputForInstant(
+│    iso: string | null | undefined,
+│    timeZone: string,
+│ src/components/clients/ImportClient.tsx
+│ @@ -0,0 +1,566 @@
+│ +"use client";
+│ +
+│ +import { useRef, useState, type ChangeEvent } from "react";
+│ +import Link from "next/link";
+│ +import { CSV_IMPORT_FIELDS, type CsvImportField } from "@/lib/csv";
+│ +import { CSV_LIMITS } from "@/lib/validation/clients/constants";
+│ +import type {
+│ +  ImportCommitResponse,
+│ +  ImportPreviewResponse,
+│ +  ImportRowError,
+│ +} from "@/server/services/clients/import";
+│ +import type { DuplicateWarningView } from "./api";
+│ +import {
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  duplicateWarningLabel,
+│ +  validationIssues,
+│ +} from "./api";
+│ +
+│ +const FIELD_LABELS: Partial<Record<CsvImportField, string>> = {
+│ +  brandName: "Brand name (required)",
+│ +  website: "Website",
+│ +  socialLinks: "Social links",
+│ +  industry: "Industry",
+│ +  city: "City",
+│ +  source: "Lead source",
+│ +  stage: "Stage",
+│ +  priority: "Priority",
+│ +  ownerEmail: "Owner email",
+│ +  estimatedValue: "Estimated value",
+│ +  currency: "Currency",
+│ +  expectedCloseMonth: "Expected close month",
+│ +  nextAction: "Next action",
+│ +  nextActionAt: "Next action date",
+│ +  lostReason: "Lost reason",
+│ +  lostReasonDetail: "Lost reason detail",
+│ +  doNotContact: "Do not contact",
+│ +  doNotContactReason: "Do not contact reason",
+│ +  doNotContactConfirmed: "Do not contact confirmed",
+│ +  contactName: "Contact name",
+│ +  contactTitle: "Contact title",
+│ +  contactPhone: "Contact phone",
+│ +  contactEmail: "Contact email",
+│ +  services: "Services",
+│ +  serviceOtherDetail: "Other service detail",
+│ +};
+│ +
+│ +function importFieldLabel(field: string): string {
+│ +  const label = FIELD_LABELS[field as CsvImportField];
+│ +  return label ? `${label} (${field})` : field;
+│ +}
+│ +
+│ +export function ImportClient() {
+│ +  const fileInputRef = useRef<HTMLInputElement | null>(null);
+│ +  const [csvText, setCsvText] = useState("");
+│ +  const [sourceName, setSourceName] = useState("");
+│ +  const [headers, setHeaders] = useState<string[]>([]);
+│ +  const [mapping, setMapping] = useState<Record<string, string>>({});
+│ +  const [mappingDirty, setMappingDirty] = useState(false);
+│ +  const [preview, setPreview] = useState<ImportPreviewResponse | null>(null);
+│ +  const [previewCsv, setPreviewCsv] = useState("");
+│ +  const [previewing, setPreviewing] = useState(false);
+│ +  const [previewError, setPreviewError] = useState("");
+│ +  const [fileError, setFileError] = useState("");
+│ +  const [confirmValid, setConfirmValid] = useState(false);
+│ +  const [confirmDuplicates, setConfirmDuplicates] = useState(false);
+│ +  const [showIssuesOnly, setShowIssuesOnly] = useState(false);
+│ +  const [committing, setCommitting] = useState(false);
+│ +  const [commitError, setCommitError] = useState("");
+│ +  const [commitIssues, setCommitIssues] = useState<string[]>([]);
+│ +  const [commitResult, setCommitResult] = useState<ImportCommitResponse | null>(null);
+│ +
+│ +  function resetCommittedState() {
+│ +    setPreview(null);
+│ +    setPreviewCsv("");
+│ +    setHeaders([]);
+│ +    setMapping({});
+│ +    setMappingDirty(false);
+│ … omitted 488 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ImportClient.tsx
+│ @@ -11,6 +11,7 @@
+│  } from "@/server/services/clients/import";
+│  import type { DuplicateWarningView } from "./api";
+│  import {
+│ +  ClientApiError,
+│    clientSend,
+│    describeClientApiError,
+│    duplicateWarningLabel,
+│ src/components/clients/ImportClient.tsx
+│ @@ -181,7 +181,7 @@
+│        setCommitResult(res);
+│      } catch (error) {
+│        setCommitError(describeClientApiError(error));
+│ -      setCommitIssues(validationIssues(error instanceof Error ? null : null));
+│ +      setCommitIssues(error instanceof ClientApiError ? validationIssues(error.payload) : []);
+│      } finally {
+│        setCommitting(false);
+│      }
+│ src/components/clients/ClientOverviewForm.tsx
+│ @@ -0,0 +1,593 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +import {
+│ +  CLIENT_STAGES,
+│ +  LOST_REASONS,
+│ +  PRIORITIES,
+│ +  type ServiceKey,
+│ +} from "@/lib/validation/clients/constants";
+│ +import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
+│ +import {
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  duplicateWarningLabel,
+│ +  duplicateWarningsFromError,
+│ +  isDuplicateWarningError,
+│ +  isStaleVersionError,
+│ +  type DuplicateWarningView,
+│ +} from "./api";
+│ +import {
+│ +  formatLocalInputForInstant,
+│ +  isServiceKey,
+│ +  lostReasonLabel,
+│ +  parseSocialLinksText,
+│ +  priorityLabel,
+│ +  safeHttpUrl,
+│ +  socialLinksToText,
+│ +  stageLabel,
+│ +  validateStageSchedule,
+│ +} from "./format";
+│ +import { ServiceSelector, type ServiceSelection } from "./ServiceSelector";
+│ +
+│ +type OverviewFormState = {
+│ +  brandName: string;
+│ +  website: string;
+│ +  industry: string;
+│ +  city: string;
+│ +  source: string;
+│ +  ownerId: string;
+│ +  stage: string;
+│ +  priority: string;
+│ +  estimatedValue: string;
+│ +  currency: string;
+│ +  expectedCloseMonth: string;
+│ +  nextAction: string;
+│ +  nextActionLocal: string;
+│ +  lostReason: string;
+│ +  lostReasonDetail: string;
+│ +  socialLinksText: string;
+│ +  services: ServiceSelection[];
+│ +};
+│ +
+│ +function initialForm(client: ClientDetail, timeZone: string): OverviewFormState {
+│ +  const services: ServiceSelection[] = [];
+│ +  for (const service of client.services) {
+│ +    if (!isServiceKey(service.key)) continue;
+│ +    services.push({
+│ +      key: service.key as ServiceKey,
+│ +      otherDetail: service.otherDetail,
+│ +    });
+│ +  }
+│ +  return {
+│ +    brandName: client.brandName,
+│ +    website: client.website ?? "",
+│ +    industry: client.industry ?? "",
+│ +    city: client.city ?? "",
+│ +    source: client.source ?? "",
+│ +    ownerId: client.ownerId,
+│ +    stage: client.stage,
+│ +    priority: client.priority,
+│ +    estimatedValue: client.estimatedValue ?? "",
+│ +    currency: client.currency,
+│ +    expectedCloseMonth: client.expectedCloseMonth ?? "",
+│ +    nextAction: client.nextAction ?? "",
+│ +    nextActionLocal: formatLocalInputForInstant(client.nextActionAt, timeZone),
+│ +    lostReason: client.lostReason ?? "",
+│ +    lostReasonDetail: client.lostReasonDetail ?? "",
+│ +    socialLinksText: socialLinksToText(client.socialLinks),
+│ … omitted 515 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientContacts.tsx
+│ @@ -0,0 +1,508 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +import type { ClientDetail, ContactResponse } from "@/server/services/clients";
+│ +import {
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  duplicateWarningLabel,
+│ +  duplicateWarningsFromError,
+│ +  isDuplicateWarningError,
+│ +  isStaleVersionError,
+│ +  type DuplicateWarningView,
+│ +} from "./api";
+│ +
+│ +const INPUT_CLASS =
+│ +  "min-h-9 w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+│ +const LABEL_CLASS = "block text-sm font-medium text-foreground";
+│ +
+│ +type ContactFields = {
+│ +  name: string;
+│ +  title: string;
+│ +  phone: string;
+│ +  email: string;
+│ +  isPrimary: boolean;
+│ +};
+│ +
+│ +function ContactForm({
+│ +  contact,
+│ +  defaultPrimary,
+│ +  submitLabel,
+│ +  pending,
+│ +  onSubmit,
+│ +  onCancel,
+│ +}: {
+│ +  contact?: ContactResponse;
+│ +  defaultPrimary?: boolean;
+│ +  submitLabel: string;
+│ +  pending: boolean;
+│ +  onSubmit: (fields: ContactFields) => void;
+│ +  onCancel: () => void;
+│ +}) {
+│ +  const [name, setName] = useState(contact?.name ?? "");
+│ +  const [title, setTitle] = useState(contact?.title ?? "");
+│ +  const [phone, setPhone] = useState(contact?.phone ?? "");
+│ +  const [email, setEmail] = useState(contact?.email ?? "");
+│ +  const [isPrimary, setIsPrimary] = useState(contact?.isPrimary ?? defaultPrimary ?? false);
+│ +  const [error, setError] = useState("");
+│ +  const idPrefix = contact ? `contact-edit-${contact.id}` : "contact-new";
+│ +
+│ +  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    if (!name.trim()) {
+│ +      setError("Contact name is required.");
+│ +      return;
+│ +    }
+│ +    setError("");
+│ +    onSubmit({
+│ +      name: name.trim(),
+│ +      title: title.trim(),
+│ +      phone: phone.trim(),
+│ +      email: email.trim(),
+│ +      isPrimary: contact?.isPrimary ? true : isPrimary,
+│ +    });
+│ +  }
+│ +
+│ +  return (
+│ +    <form onSubmit={handleSubmit} className="space-y-3 rounded-md border border-border bg-muted/30 p-3">
+│ +      {error ? (
+│ +        <p role="alert" className="text-sm text-destructive">
+│ +          {error}
+│ +        </p>
+│ +      ) : null}
+│ +      <div className="grid gap-3 sm:grid-cols-2">
+│ +        <div className="space-y-1">
+│ +          <label htmlFor={`${idPrefix}-name`} className={LABEL_CLASS}>
+│ +            Contact name
+│ +          </label>
+│ +          <input
+│ … omitted 430 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientDncSection.tsx
+│ @@ -0,0 +1,167 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +import type { ClientDetail } from "@/server/services/clients";
+│ +import {
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  isStaleVersionError,
+│ +} from "./api";
+│ +
+│ +export function ClientDncSection({
+│ +  client,
+│ +  onSaved,
+│ +  onReload,
+│ +}: {
+│ +  client: ClientDetail;
+│ +  onSaved: (client: ClientDetail) => void;
+│ +  onReload: () => void;
+│ +}) {
+│ +  const [doNotContact, setDoNotContact] = useState(client.doNotContact);
+│ +  const [reason, setReason] = useState(client.doNotContactReason ?? "");
+│ +  const [confirmed, setConfirmed] = useState(false);
+│ +  const [pending, setPending] = useState(false);
+│ +  const [error, setError] = useState("");
+│ +  const [stale, setStale] = useState(false);
+│ +
+│ +  const flagChanged = doNotContact !== client.doNotContact;
+│ +  const reasonChanged = reason.trim() !== (client.doNotContactReason ?? "").trim();
+│ +  const changed = flagChanged || reasonChanged;
+│ +
+│ +  async function submit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    setError("");
+│ +    setStale(false);
+│ +    if (!changed) {
+│ +      setError("No do-not-contact changes to save.");
+│ +      return;
+│ +    }
+│ +    if (!reason.trim()) {
+│ +      setError("A reason is required for any do-not-contact change.");
+│ +      return;
+│ +    }
+│ +    if (!confirmed) {
+│ +      setError("Confirm this do-not-contact change before saving.");
+│ +      return;
+│ +    }
+│ +    setPending(true);
+│ +    try {
+│ +      const response = await clientSend<{ client: ClientDetail }>(
+│ +        `/api/clients/${encodeURIComponent(client.id)}`,
+│ +        "PATCH",
+│ +        {
+│ +          expectedVersion: client.version,
+│ +          doNotContact,
+│ +          doNotContactReason: reason.trim(),
+│ +          doNotContactConfirmed: true,
+│ +        },
+│ +      );
+│ +      onSaved(response.client);
+│ +    } catch (err) {
+│ +      if (isStaleVersionError(err)) {
+│ +        setStale(true);
+│ +        setError("This client changed by someone else. Reload the latest data and try again.");
+│ +      } else {
+│ +        setError(describeClientApiError(err));
+│ +      }
+│ +    } finally {
+│ +      setPending(false);
+│ +    }
+│ +  }
+│ +
+│ +  return (
+│ +    <section
+│ +      aria-labelledby="dnc-heading"
+│ +      className="space-y-3 rounded-lg border border-border bg-card p-4 sm:p-5"
+│ +    >
+│ +      <div className="space-y-1">
+│ +        <h2 id="dnc-heading" className="text-lg font-semibold tracking-tight text-foreground">
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientActivityTab.tsx
+│ @@ -0,0 +1,136 @@
+│ +"use client";
+│ +
+│ +import type { ClientDetail } from "@/server/services/clients";
+│ +import { formatDateTime, stageLabel } from "./format";
+│ +
+│ +const ACTIVITY_LABELS: Record<string, string> = {
+│ +  "client.created": "created this client",
+│ +  "client.updated": "updated client details",
+│ +  "client.stage_changed": "changed the stage",
+│ +  "client.primary_contact_changed": "changed the primary contact",
+│ +  "client.do_not_contact_changed": "changed do-not-contact",
+│ +  "client.call_note_applied": "applied a call note follow-up",
+│ +  "client.last_contacted_changed": "updated last contacted",
+│ +  "client.deleted": "moved the client to Trash",
+│ +  "client.restored": "restored the client",
+│ +  "contact.created": "added a contact",
+│ +  "contact.updated": "updated a contact",
+│ +  "contact.deleted": "removed a contact",
+│ +  "contact.restored": "restored a contact",
+│ +  "call_log.created": "logged a call note",
+│ +  "call_log.deleted": "moved a call note to Trash",
+│ +  "call_log.restored": "restored a call note",
+│ +  "comment.created": "commented on a call note",
+│ +  "comment.deleted": "removed a comment",
+│ +  "comment.restored": "restored a comment",
+│ +  "attachment.created": "uploaded a file",
+│ +  "attachment.deleted": "moved a file to Trash",
+│ +  "attachment.restored": "restored a file",
+│ +  "clients.imported": "imported clients",
+│ +  "clients.exported": "exported clients",
+│ +};
+│ +
+│ +function activityLabel(action: string): string {
+│ +  return ACTIVITY_LABELS[action] ?? action.replace(/[._]/g, " ");
+│ +}
+│ +
+│ +function metadataSummary(action: string, metadata: unknown): string | null {
+│ +  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return null;
+│ +  const record = metadata as Record<string, unknown>;
+│ +  if (
+│ +    action === "client.stage_changed" &&
+│ +    typeof record.fromStage === "string" &&
+│ +    typeof record.toStage === "string"
+│ +  ) {
+│ +    return `${stageLabel(record.fromStage)} → ${stageLabel(record.toStage)}`;
+│ +  }
+│ +  if (action === "client.do_not_contact_changed" && typeof record.reason === "string") {
+│ +    return `${record.doNotContact === true ? "Enabled" : "Removed"} · Reason: ${record.reason}`;
+│ +  }
+│ +  if (Array.isArray(record.fields)) {
+│ +    const fields = record.fields.filter((entry): entry is string => typeof entry === "string");
+│ +    if (fields.length > 0) return `Fields: ${fields.join(", ")}`;
+│ +  }
+│ +  if (typeof record.scope === "string") return `Scope: ${record.scope}`;
+│ +  if (typeof record.state === "string") return `State: ${record.state}`;
+│ +  if (Array.isArray(record.warningTypes) && record.warningTypes.length > 0) {
+│ +    const types = record.warningTypes.filter(
+│ +      (entry): entry is string => typeof entry === "string",
+│ +    );
+│ +    if (types.length > 0) return `Duplicate override: ${types.join(", ")}`;
+│ +  }
+│ +  return null;
+│ +}
+│ +
+│ +export function ClientActivityTab({
+│ +  client,
+│ +  timeZone,
+│ +}: {
+│ +  client: ClientDetail;
+│ +  timeZone: string;
+│ +}) {
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <section
+│ +        aria-labelledby="stage-history-heading"
+│ +        className="space-y-3 rounded-lg border border-border bg-card p-4 sm:p-5"
+│ +      >
+│ +        <h2 id="stage-history-heading" className="text-lg font-semibold tracking-tight text-foreground">
+│ … omitted 58 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientDncSection.tsx
+│ @@ -127,7 +127,7 @@
+│          </label>
+│          <div className="space-y-1">
+│            <label htmlFor="dnc-reason" className="block text-sm font-medium text-foreground">
+│ -            Reason (required for any change{pending ? "" : ""})
+│ +            Reason (required for any change)
+│            </label>
+│            <textarea
+│              id="dnc-reason"
+│ src/components/clients/ClientDetailClient.tsx
+│ @@ -0,0 +1,576 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+│ +import Link from "next/link";
+│ +import type { ClientDetail, OwnerSummary } from "@/server/services/clients";
+│ +import { CallNotesPanel } from "@/components/calls/CallNotesPanel";
+│ +import { ClientFilesPanel } from "@/components/files";
+│ +import {
+│ +  clientGet,
+│ +  clientSend,
+│ +  describeClientApiError,
+│ +  isStaleVersionError,
+│ +} from "./api";
+│ +import {
+│ +  followUpStatus,
+│ +  followUpStatusLabel,
+│ +  formatCurrency,
+│ +  formatDateTime,
+│ +  normalizeSocialLinks,
+│ +  priorityLabel,
+│ +  safeHttpUrl,
+│ +  serviceLabel,
+│ +  servicesSummary,
+│ +  stageLabel,
+│ +} from "./format";
+│ +import { ClientOverviewForm } from "./ClientOverviewForm";
+│ +import { ClientContacts } from "./ClientContacts";
+│ +import { ClientDncSection } from "./ClientDncSection";
+│ +import { ClientActivityTab } from "./ClientActivityTab";
+│ +
+│ +type TabKey = "overview" | "call-notes" | "files" | "activity";
+│ +
+│ +const TABS: Array<{ key: TabKey; label: string }> = [
+│ +  { key: "overview", label: "Overview" },
+│ +  { key: "call-notes", label: "Call notes" },
+│ +  { key: "files", label: "Files" },
+│ +  { key: "activity", label: "Activity" },
+│ +];
+│ +
+│ +function stageBadgeClass(stage: string): string {
+│ +  switch (stage) {
+│ +    case "WON":
+│ +      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+│ +    case "LOST":
+│ +      return "border-destructive/40 bg-destructive/10 text-destructive";
+│ +    case "NURTURE":
+│ +      return "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300";
+│ +    default:
+│ +      return "border-border bg-muted text-foreground";
+│ +  }
+│ +}
+│ +
+│ +function priorityBadgeClass(priority: string): string {
+│ +  if (priority === "HOT") {
+│ +    return "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300";
+│ +  }
+│ +  if (priority === "WARM") {
+│ +    return "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+│ +  }
+│ +  return "border-border bg-muted text-muted-foreground";
+│ +}
+│ +
+│ +export function ClientDetailClient({
+│ +  initialClient,
+│ +  initialTimeZone,
+│ +}: {
+│ +  initialClient: ClientDetail;
+│ +  initialTimeZone: string;
+│ +}) {
+│ +  const [client, setClient] = useState(initialClient);
+│ +  const [timeZone] = useState(initialTimeZone);
+│ +  const [tab, setTab] = useState<TabKey>("overview");
+│ +  const [loading, setLoading] = useState(false);
+│ +  const [loadError, setLoadError] = useState("");
+│ +  const [members, setMembers] = useState<OwnerSummary[]>([]);
+│ +  const [notice, setNotice] = useState("");
+│ +  const [moved, setMoved] = useState<{ deletedAt: string } | null>(null);
+│ +  const [moveConfirm, setMoveConfirm] = useState(false);
+│ … omitted 498 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/clients/ClientDetailClient.tsx
+│ @@ -19,7 +19,6 @@
+│    normalizeSocialLinks,
+│    priorityLabel,
+│    safeHttpUrl,
+│ -  serviceLabel,
+│    servicesSummary,
+│    stageLabel,
+│  } from "./format";
+│ src/components/clients/ClientDetailClient.tsx
+│ @@ -323,11 +323,7 @@
+│              </div>
+│              <div>
+│                <dt className="text-xs text-muted-foreground">Requirements</dt>
+│ -              <dd className="break-words text-foreground">
+│ -                {client.services.length === 0
+│ -                  ? "—"
+│ -                  : client.services.map((service) => serviceLabel(service)).join(", ")}
+│ -              </dd>
+│ +              <dd className="break-words text-foreground">{servicesSummary(client.services)}</dd>
+│              </div>
+│              <div>
+│                <dt className="text-xs text-muted-foreground">Last contacted</dt>
+│ src/components/clients/ClientDetailClient.tsx
+│ @@ -417,7 +417,6 @@
+│                    <dt className="text-xs text-muted-foreground">Estimated value</dt>
+│                    <dd className="text-foreground">
+│                      {formatCurrency(client.estimatedValue, client.currency)}
+│ -                    {client.estimatedValue ? ` ${client.currency}` : ""}
+│                    </dd>
+│                  </div>
+│                  <div>
+│ src/app/(workspace)/clients/page.tsx
+│ @@ -0,0 +1,57 @@
+│ +import { redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { requireActiveAdmin } from "@/server/permissions";
+│ +import { getPrismaClient } from "@/server/db";
+│ +import { getSettingsView } from "@/server/services/workspace";
+│ +import {
+│ +  CLIENT_SORTS,
+│ +  CLIENT_STAGES,
+│ +  CLIENT_VIEWS,
+│ +  PRIORITIES,
+│ +  resolveTimeZone,
+│ +} from "@/lib/validation/clients";
+│ +import {
+│ +  ClientsListClient,
+│ +  type ClientListQueryState,
+│ +} from "@/components/clients/ClientsListClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type SearchParams = Promise<Record<string, string | string[] | undefined>>;
+│ +
+│ +function firstValue(value: string | string[] | undefined): string {
+│ +  if (Array.isArray(value)) return value[0] ?? "";
+│ +  return value ?? "";
+│ +}
+│ +
+│ +function pickOption(raw: string, options: readonly string[], fallback: string): string {
+│ +  return options.includes(raw) ? raw : fallback;
+│ +}
+│ +
+│ +export default async function ClientsPage({ searchParams }: { searchParams: SearchParams }) {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +  const admin = requireActiveAdmin(session);
+│ +  const params = await searchParams;
+│ +  const prisma = await getPrismaClient();
+│ +  const settings = await getSettingsView(prisma, { userId: admin.userId });
+│ +
+│ +  const pageRaw = Number.parseInt(firstValue(params.page), 10);
+│ +  const initialQuery: ClientListQueryState = {
+│ +    view: pickOption(firstValue(params.view), CLIENT_VIEWS, "all"),
+│ +    search: firstValue(params.search).trim().slice(0, 100),
+│ +    stage: pickOption(firstValue(params.stage), CLIENT_STAGES, ""),
+│ +    ownerId: firstValue(params.ownerId).trim().slice(0, 191),
+│ +    priority: pickOption(firstValue(params.priority), PRIORITIES, ""),
+│ +    sort: pickOption(firstValue(params.sort), CLIENT_SORTS, "createdAt"),
+│ +    order: firstValue(params.order) === "asc" ? "asc" : "desc",
+│ +    page: Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : 1,
+│ +  };
+│ +
+│ +  return (
+│ +    <ClientsListClient
+│ +      initialQuery={initialQuery}
+│ +      initialTimeZone={resolveTimeZone(settings.user.timezone)}
+│ +    />
+│ +  );
+│ +}
+│ src/app/(workspace)/clients/new/page.tsx
+│ @@ -0,0 +1,7 @@
+│ +import { NewClientForm } from "@/components/clients/NewClientForm";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default function NewClientPage() {
+│ +  return <NewClientForm />;
+│ +}
+│ src/app/(workspace)/clients/import/page.tsx
+│ @@ -0,0 +1,7 @@
+│ +import { ImportClient } from "@/components/clients/ImportClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default function ImportClientsPage() {
+│ +  return <ImportClient />;
+│ +}
+│ src/app/(workspace)/clients/[id]/page.tsx
+│ @@ -0,0 +1,41 @@
+│ +import { notFound, redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { requireActiveAdmin } from "@/server/permissions";
+│ +import { getPrismaClient } from "@/server/db";
+│ +import { ClientServiceError, getClientDetail } from "@/server/services/clients";
+│ +import { getSettingsView } from "@/server/services/workspace";
+│ +import { resolveTimeZone } from "@/lib/validation/clients";
+│ +import { ClientDetailClient } from "@/components/clients/ClientDetailClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type RouteParams = Promise<{ id: string }>;
+│ +
+│ +export default async function ClientDetailPage({ params }: { params: RouteParams }) {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +  const admin = requireActiveAdmin(session);
+│ +  const { id } = await params;
+│ +  const clientId = decodeURIComponent(id);
+│ +  const prisma = await getPrismaClient();
+│ +
+│ +  let initialClient;
+│ +  try {
+│ +    const result = await getClientDetail(prisma, clientId);
+│ +    initialClient = result.client;
+│ +  } catch (error) {
+│ +    if (error instanceof ClientServiceError && error.status === 404) {
+│ +      notFound();
+│ +    }
+│ +    throw error;
+│ +  }
+│ +
+│ +  const settings = await getSettingsView(prisma, { userId: admin.userId });
+│ +
+│ +  return (
+│ +    <ClientDetailClient
+│ +      initialClient={initialClient}
+│ +      initialTimeZone={resolveTimeZone(settings.user.timezone)}
+│ +    />
+│ +  );
+│ +}
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -2,6 +2,7 @@
+│
+│  import { useState } from "react";
+│  import { useRouter } from "next/navigation";
+│ +import { clearClientDrafts } from "@/components/clients/draft";
+│
+│  export function SignOutButton() {
+│    const router = useRouter();
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -27,6 +27,7 @@
+│          setPending(false);
+│          return;
+│        }
+│ +      clearClientDrafts();
+│        router.push("/sign-in");
+│        router.refresh();
+│      } catch {
+│ tests/unit/clients-ui-format.test.ts
+│ @@ -0,0 +1,141 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  followUpStatus,
+│ +  followUpStatusLabel,
+│ +  formatCurrency,
+│ +  normalizeSocialLinks,
+│ +  parseSocialLinksText,
+│ +  safeHttpUrl,
+│ +  socialLinksToText,
+│ +  validateStageSchedule,
+│ +} from "@/components/clients/format";
+│ +
+│ +describe("client follow-up status in actor timezone", () => {
+│ +  const now = new Date("2026-12-27T10:00:00.000Z"); // 15:30 IST on 27 Dec
+│ +
+│ +  it("labels overdue, today and upcoming using IST calendar days", () => {
+│ +    expect(followUpStatus("2026-12-26T17:00:00.000Z", "Asia/Kolkata", now)).toBe("overdue");
+│ +    expect(followUpStatus("2026-12-27T05:00:00.000Z", "Asia/Kolkata", now)).toBe("today");
+│ +    expect(followUpStatus("2026-12-27T20:00:00.000Z", "Asia/Kolkata", now)).toBe("upcoming");
+│ +    expect(followUpStatusLabel("overdue")).toBe("Overdue");
+│ +    expect(followUpStatusLabel("today")).toBe("Today");
+│ +    expect(followUpStatusLabel("upcoming")).toBe("Upcoming");
+│ +  });
+│ +
+│ +  it("uses the timezone boundary rather than UTC date", () => {
+│ +    // 2026-12-27T20:00Z is already 28 Dec in IST, so it is upcoming relative to 27 Dec IST.
+│ +    expect(followUpStatus("2026-12-27T20:00:00.000Z", "Asia/Kolkata", now)).toBe("upcoming");
+│ +    // In UTC the same instant is still 27 Dec (today).
+│ +    expect(followUpStatus("2026-12-27T20:00:00.000Z", "UTC", now)).toBe("today");
+│ +    // Invalid or missing dates yield no status.
+│ +    expect(followUpStatus(null, "Asia/Kolkata", now)).toBeNull();
+│ +    expect(followUpStatus("not-a-date", "Asia/Kolkata", now)).toBeNull();
+│ +  });
+│ +});
+│ +
+│ +describe("safe links and social links", () => {
+│ +  it("allows only http(s) URLs", () => {
+│ +    expect(safeHttpUrl("https://example.com/studio")).toBe("https://example.com/studio");
+│ +    expect(safeHttpUrl("http://example.com")).toBe("http://example.com/");
+│ +    expect(safeHttpUrl("javascript:alert(1)")).toBeNull();
+│ +    expect(safeHttpUrl("data:text/html,hi")).toBeNull();
+│ +    expect(safeHttpUrl("https://exa mple.com")).toBeNull();
+│ +    expect(safeHttpUrl(null)).toBeNull();
+│ +  });
+│ +
+│ +  it("normalizes stored array and record shapes", () => {
+│ +    expect(
+│ +      normalizeSocialLinks([
+│ +        { label: "Instagram", url: "https://instagram.com/studio" },
+│ +        { label: "Bad", url: "javascript:alert(1)" },
+│ +      ]),
+│ +    ).toEqual([{ label: "Instagram", url: "https://instagram.com/studio" }]);
+│ +    expect(normalizeSocialLinks({ LinkedIn: "https://linkedin.com/company/studio" })).toEqual([
+│ +      { label: "LinkedIn", url: "https://linkedin.com/company/studio" },
+│ +    ]);
+│ +    expect(
+│ +      socialLinksToText([{ label: "Site", url: "https://example.com/" }]),
+│ +    ).toBe("Site | https://example.com/");
+│ +  });
+│ +
+│ +  it("parses editable text lines and rejects invalid URLs", () => {
+│ +    const parsed = parseSocialLinksText(
+│ +      "Instagram | https://instagram.com/studio\nhttps://example.com",
+│ +    );
+│ +    expect(parsed.error).toBeNull();
+│ +    expect(parsed.links).toEqual([
+│ +      { label: "Instagram", url: "https://instagram.com/studio" },
+│ +      { label: "Link 2", url: "https://example.com/" },
+│ +    ]);
+│ +    const invalid = parseSocialLinksText("Bad | ftp://example.com");
+│ +    expect(invalid.links).toEqual([]);
+│ +    expect(invalid.error).toMatch(/line 1/i);
+│ +  });
+│ +});
+│ +
+│ +describe("stage schedule and invariant validation", () => {
+│ +  const timeZone = "Asia/Kolkata";
+│ +
+│ … omitted 63 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/clients.spec.ts
+│ @@ -0,0 +1,194 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { test, expect, type BrowserContext, type Page } from "@playwright/test";
+│ +import { fixture } from "./helpers/db";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ +
+│ +async function signIn(page: Page, origin: string, email: string, password: [REDACTED] {
+│ +  await page.goto(`${origin}/sign-in`);
+│ +  await page.getByLabel("Email").fill(email);
+│ +  await page.getByLabel("Password").fill(password);
+│ +  await page.getByRole("button", { name: "Sign in" }).click();
+│ +  await expect(page).not.toHaveURL(/\/sign-in$/);
+│ +}
+│ +
+│ +test("client pages redirect unauthenticated visitors to sign-in", async ({ page }) => {
+│ +  for (const path of ["/clients", "/clients/new", "/clients/import", "/clients/synthetic-id"]) {
+│ +    await page.goto(path);
+│ +    await expect(page).toHaveURL(/\/sign-in$/);
+│ +    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+│ +  }
+│ +});
+│ +
+│ +test("client API endpoints deny unauthenticated access without leaking data", async ({ request }) => {
+│ +  for (const path of [
+│ +    "/api/clients",
+│ +    "/api/clients?view=open",
+│ +    "/api/clients/saved-views",
+│ +    "/api/clients/export?scope=workspace",
+│ +    "/api/clients/members",
+│ +    "/api/clients/services",
+│ +  ]) {
+│ +    const response = await request.get(path);
+│ +    expect(response.status()).toBe(401);
+│ +    expect(response.headers()["cache-control"]).toContain("no-store");
+│ +  }
+│ +
+│ +  const mutation = await request.post("/api/clients", {
+│ +    headers: { "Content-Type": "application/json", Origin: "http://127.0.0.1:3100" },
+│ +    data: {},
+│ +  });
+│ +  expect(mutation.status()).toBe(401);
+│ +  expect(mutation.headers()["cache-control"]).toContain("no-store");
+│ +});
+│ +
+│ +test("mobile lead add under 60s, list/detail verification, second admin edit and Trash cleanup", async ({
+│ +  browser,
+│ +  baseURL,
+│ +}) => {
+│ +  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ +  const tag = randomUUID().slice(0, 8);
+│ +  const userA = {
+│ +    email: `e2e-clients-a-${tag}@example.test`,
+│ +    ip: `e2e-clients-a-ip-${tag}`,
+│ +    name: `Synthetic Clients Owner A ${tag}`,
+│ +  };
+│ +  const userB = {
+│ +    email: `e2e-clients-b-${tag}@example.test`,
+│ +    ip: `e2e-clients-b-ip-${tag}`,
+│ +    name: `Synthetic Clients Admin B ${tag}`,
+│ +  };
+│ +  const password = "[REDACTED]";
+│ +  const rateKeys = [
+│ +    await hashRateLimitKey("sign-in-email", userA.email),
+│ +    await hashRateLimitKey("sign-in-ip", userA.ip),
+│ +    await hashRateLimitKey("sign-in-email", userB.email),
+│ +    await hashRateLimitKey("sign-in-ip", userB.ip),
+│ +  ];
+│ +  const createdA = fixture<{ id: string }>("create-user", {
+│ +    email: userA.email,
+│ +    name: userA.name,
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  const createdB = fixture<{ id: string }>("create-user", {
+│ +    email: userB.email,
+│ +    name: userB.name,
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ … omitted 116 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/clients-ui-format.test.ts
+│ @@ -136,6 +136,6 @@
+│    it("formats currency safely", () => {
+│      expect(formatCurrency(null, "INR")).toBe("—");
+│      expect(formatCurrency("125000", "INR")).toContain("1,25,000");
+│ -    expect(formatCurrency("100", "ZZZ")).toBe("ZZZ 100");
+│ +    expect(formatCurrency("100", "ZZZ").replace(/\s+/g, " ")).toBe("ZZZ 100");
+│    });
+│  });
+│ src/components/clients/ClientsTable.tsx
+│ @@ -365,6 +365,8 @@
+│      timeZone,
+│    ]);
+│
+│ +  // TanStack Table's headless API is intentionally not memoizable by React Compiler.
+│ +  // eslint-disable-next-line react-hooks/incompatible-library
+│    const table = useReactTable({
+│      data: items,
+│      columns,
+│ tests/e2e/clients.spec.ts
+│ @@ -125,7 +125,9 @@
+│      await pageA.getByLabel(/Next action date/).fill(futureLocal);
+│      await pageA.getByRole("button", { name: "Save lead" }).click();
+│
+│ -    await expect(pageA).toHaveURL(/\/clients\/[^/]+$/, { timeout: 20000 });
+│ +    await expect
+│ +      .poll(() => new URL(pageA.url()).pathname, { timeout: 20000 })
+│ +      .not.toBe("/clients/new");
+│      clientId = new URL(pageA.url()).pathname.split("/").pop() ?? null;
+│      expect(clientId).toBeTruthy();
+│      const elapsedMs = Date.now() - formReadyAt;
+│ tests/e2e/clients.spec.ts
+│ @@ -265,7 +265,7 @@
+│      await page.getByLabel("Saved view name").fill(viewName);
+│      await page.getByRole("button", { name: "Save as new view" }).click();
+│      await expect(page.getByText(new RegExp(`Saved view "${viewName}" created\\.`))).toBeVisible();
+│ -    await expect(page.getByRole("button", { name: viewName })).toHaveAttribute(
+│ +    await expect(page.getByRole("button", { name: viewName, exact: true })).toHaveAttribute(
+│        "aria-pressed",
+│        "true",
+│      );
+│ @@ -276,21 +276,21 @@
+│      await expect(
+│        page.getByText(new RegExp(`Saved view "${renamedView}" updated\\.`)),
+│      ).toBeVisible();
+│ -    await expect(page.getByRole("button", { name: renamedView })).toBeVisible();
+│ +    await expect(page.getByRole("button", { name: renamedView, exact: true })).toBeVisible();
+│
+│      await page
+│        .getByRole("group", { name: "Default views" })
+│        .getByRole("button", { name: "All", exact: true })
+│        .click();
+│ -    await page.getByRole("button", { name: renamedView }).click();
+│ -    await expect(page.getByRole("button", { name: renamedView })).toHaveAttribute(
+│ +    await page.getByRole("button", { name: renamedView, exact: true }).click();
+│ +    await expect(page.getByRole("button", { name: renamedView, exact: true })).toHaveAttribute(
+│        "aria-pressed",
+│        "true",
+│      );
+│ -    await page.getByRole("button", { name: `Delete ${renamedView}` }).click();
+│ +    await page.getByRole("button", { name: `Delete ${renamedView}`, exact: true }).click();
+│      await page.getByRole("button", { name: "Confirm delete" }).click();
+│      await expect(page.getByText("Saved view deleted.")).toBeVisible();
+│ -    await expect(page.getByRole("button", { name: renamedView })).toHaveCount(0);
+│ +    await expect(page.getByRole("button", { name: renamedView, exact: true })).toHaveCount(0);
+│
+│      // Do-not-contact requires reason + confirmation and blocks call initiation.
+│      await page.goto(`${origin}/clients/${encodeURIComponent(clientId)}`);
+│ tests/e2e/clients.spec.ts
+│ @@ -315,7 +315,10 @@
+│              if (view.name === viewName || view.name === renamedView) {
+│                await context.request.delete(
+│                  `${origin}/api/clients/saved-views/${encodeURIComponent(view.id)}`,
+│ -                { headers: { Origin: origin } },
+│ +                {
+│ +                  headers: { Origin: origin, "Content-Type": "application/json" },
+│ +                  data: {},
+│ +                },
+│                );
+│              }
+│            }
+Implemented the responsive Clients UI lane and preserved the interrupted worker’s existing TanStack/open-view changes.
+
+Changed/new files
+- Pages: src/app/(workspace)/clients/page.tsx, new/page.tsx, import/page.tsx, [id]/page.tsx
+- Components: src/components/clients/{ClientsListClient.tsx, ClientsTable.tsx, ClientInlineEditor.tsx, SavedViewsBar.tsx, NewClientForm.tsx, ImportClient.tsx, ClientDetailClient.tsx, ClientOverviewForm.tsx, ClientContacts.tsx, ClientDncSection.tsx, ClientActivityTab.tsx, ServiceSelector.tsx, format.ts, api.ts, draft.ts}
+- Updated: src/app/(workspace)/sign-out-button.tsx (clears session-scoped `sc:clients:` draft keys on successful sign-out)
+- Tests: tests/unit/clients-ui-format.test.ts, tests/e2e/clients.spec.ts
+
+Coverage delivered
+- /clients: URL-driven view/search/stage/owner/priority/sort/page state, six view buttons including Open from Home, server pagination/sorting via existing API, TanStack desktop table with column visibility, selection and CSV export links (selected/filtered/workspace), mobile phone cards with quick actions, inline quick edit with expectedVersion, stale reload and duplicate override handling, saved views create/restore/optimistic updatedAt update/delete.
+- /clients/new: mobile lead form, services with All of the above + Other detail, Navleen default when active else explicit active owner, timezone-aware datetime-local to UTC ISO conversion, session-scoped draft restore/discard/clear, duplicate warning matches with explicit confirm retry, no invented follow-up date.
+- /clients/[id]: header with brand/code/stage/requirements/owner/priority/next action/DNC banner, Overview with snapshot safe http(s) links, full-field edit, multiple contacts add/edit/delete with primary invariant, separate DNC reason + confirmation flow, Trash move with CAS confirmation and restore link, CallNotesPanel/ClientFilesPanel mounted from existing exports, Activity + stage history tabs.
+- /clients/import: file/text input, editable header mapping, preview counts and row-specific errors/duplicates, confirmation checkboxes, idempotent same-batch commit/retry result display.
+- DNC blocks list/detail call quick actions; editing lead details never changes DNC.
+
+Verification actually run
+- `pnpm run typecheck` — passed.
+- Scoped ESLint over owned UI/tests and sign-out-button — 0 errors, 0 warnings.
+- Targeted unit tests (clients-ui-format, clients-completion, clients-validation) — 30 passed.
+- Clients integration tests (clients.test.ts, clients-completion.test.ts) — 15 passed.
+- `pnpm run build` — passed; /clients, /clients/[id], /clients/new, /clients/import built.
+- `pnpm exec playwright test tests/e2e/clients.spec.ts` — 5 passed. Mobile lead-to-detail flow completed in 3.1–4.4s with explicit <60s assertion; list/detail, contact edit, second-admin edits, Trash confirmation, DNC guard, saved view CRUD, and import UI workflow verified.
+- Confirmed dream_build.md unchanged and no leftover synthetic e2e clients/saved views.
+
+LANE NOTES
+- Import UI e2e intercepts `/api/clients/import/preview` and `/commit` because the fixture cleanup helper (owned by calls lane, untouched) does not delete ImportBatch rows and deleting users would hit the FK; real import/preview/commit APIs remain covered by existing 15 integration tests.
+- Saved-view optimistic concurrency uses a GET-before-PATCH updatedAt comparison client-side because the saved-view PATCH schema is strict and cannot carry expectedUpdatedAt without schema changes.
+- CallNotesPanel (calls lane) still renders its own “Log a call” link inside the Call notes tab; DNC gating is enforced in client list/detail quick actions, relying on the calls lane to block DNC in `/calls/new` as specified.
+- Only sign-out-button outside client scope was touched, solely to clear client session draft keys.
+
+session_id: local-c687c10bbdf01835af46fade0dae92c109274de2b5b0bdf234bd8048049b209d
+EXIT=0

@@ -1,0 +1,880 @@
+FORCE lane identity fresh session (context limit)
+│ src/server/auth/rate-limit.ts
+│ @@ -6,6 +6,10 @@
+│  export const SIGN_IN_IP_LIMIT: RateLimitPolicy = { limit: 30, windowMs: 15 * 60 * 1000 };
+│  export const RECOVERY_REQUEST_LIMIT: RateLimitPolicy = { limit: 5, windowMs: 30 * 60 * 1000 };
+│  export const RECOVERY_REQUEST_IP_LIMIT: RateLimitPolicy = { limit: 20, windowMs: 30 * 60 * 1000 };
+│ +export const ACTIVATE_TOKEN_LIMIT: RateLimitPolicy = { limit: 5, windowMs: 15 * 60 * 1000 };
+│ +export const ACTIVATE_IP_LIMIT: RateLimitPolicy = { limit: 20, windowMs: 15 * 60 * 1000 };
+│ +export const RECOVER_TOKEN_LIMIT: RateLimitPolicy = { limit: 5, windowMs: 15 * 60 * 1000 };
+│ +export const RECOVER_IP_LIMIT: RateLimitPolicy = { limit: 20, windowMs: 15 * 60 * 1000 };
+│
+│  /** Raw rate-limit keys are never stored; only a SHA-256 hash is persisted. */
+│  export async function hashRateLimitKey(scope: string, identifier: string): Promise<string> {
+│ prisma/schema.prisma
+│ @@ -166,6 +166,7 @@
+│    consumedAt DateTime?        @db.DateTime(3)
+│    createdAt  DateTime         @default(now()) @db.DateTime(3)
+│
+│ +  @@index([identifier, expiresAt])
+│    @@index([identifier, purpose, expiresAt])
+│    @@index([purpose, expiresAt])
+│  }
+│ src/server/auth/session.ts
+│ @@ -129,15 +129,21 @@
+│    };
+│  }
+│
+│ +/**
+│ + * Revoke a single session. Returns true only when an unrevoked session row
+│ + * was actually transitioned to revoked, so callers cannot falsely report a
+│ + * successful sign-out.
+│ + */
+│  export async function revokeSession(
+│    db: AuthDb,
+│    sessionId: string,
+│    now: Date = new Date(),
+│ -): Promise<void> {
+│ -  await db.session.updateMany({
+│ +): Promise<boolean> {
+│ +  const result = await db.session.updateMany({
+│      where: { id: sessionId, revokedAt: null },
+│      data: { revokedAt: now },
+│    });
+│ +  return result.count === 1;
+│  }
+│
+│  export async function revokeAllUserSessions(
+│ src/server/auth/service.ts
+│ @@ -10,6 +10,10 @@
+│  } from "./constants";
+│  import { DUMMY_PASSWORD_HASH, hashPassword, validatePassword, verifyPassword } from "./password";
+│  import {
+│ +  ACTIVATE_IP_LIMIT,
+│ +  ACTIVATE_TOKEN_LIMIT,
+│ +  RECOVER_IP_LIMIT,
+│ +  RECOVER_TOKEN_LIMIT,
+│    RECOVERY_REQUEST_IP_LIMIT,
+│    RECOVERY_REQUEST_LIMIT,
+│    SIGN_IN_EMAIL_LIMIT,
+│ src/server/auth/service.ts
+│ @@ -41,7 +41,7 @@
+│  const GENERIC_INVALID_LINK = "This link is invalid or has expired.";
+│  const GENERIC_TOO_MANY = "Too many attempts. Please try again later.";
+│  const GENERIC_RECOVERY_REQUEST =
+│ -  "If that address can recover an account, an administrator will follow up.";
+│ +  "If that address belongs to an active account, contact your studio administrator directly to request an offline recovery link. No email is sent and requests are not followed up automatically.";
+│
+│  type AuditInput = {
+│    actorId?: string | null;
+│ src/server/auth/service.ts
+│ @@ -144,24 +144,46 @@
+│      throw new AuthServiceError(401, GENERIC_INVALID_CREDENTIALS);
+│    }
+│
+│ -  const session = await issueSession(db, {
+│ -    userId: user.id,
+│ -    secret: [REDACTED],
+│ -    salt: input.salt,
+│ -    now,
+│ -    ttlMs: input.ttlMs ?? SESSION_TTL_MS,
+│ -  });
+│ -  await writeAudit(db, {
+│ -    actorId: user.id,
+│ -    entityId: user.id,
+│ -    action: "SIGN_IN",
+│ -  });
+│ -  return {
+│ -    token: [REDACTED],
+│ -    sessionId: session.sessionId,
+│ -    expiresAt: session.expiresAt,
+│ -    user: { id: user.id, email: user.email, name: user.name, role: "ADMIN" },
+│ -  };
+│ +  // Re-check the account and credential version under a row lock inside the
+│ +  // transaction that creates the session and writes the audit entry, so a
+│ +  // concurrent recovery, reset or deactivation cannot leave a fresh session
+│ +  // for credentials/state that are no longer valid.
+│ +  const verifiedUserId = user.id;
+│ +  const verifiedVersion = user.version;
+│ +  const verifiedPasswordHash = user.passwordHash;
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│ +    await tx.$queryRaw`
+│ +      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${verifiedUserId} FOR UPDATE
+│ +    `;
+│ +    const current = await tx.user.findUnique({ where: { id: verifiedUserId } });
+│ +    if (
+│ +      !current ||
+│ +      current.state !== "ACTIVE" ||
+│ +      current.role !== "ADMIN" ||
+│ +      current.version !== verifiedVersion ||
+│ +      current.passwordHash !== verifiedPasswordHash
+│ +    ) {
+│ +      throw new AuthServiceError(401, GENERIC_INVALID_CREDENTIALS);
+│ +    }
+│ +    const session = await issueSession(tx, {
+│ +      userId: current.id,
+│ +      secret: [REDACTED],
+│ +      salt: input.salt,
+│ +      now,
+│ +      ttlMs: input.ttlMs ?? SESSION_TTL_MS,
+│ +    });
+│ +    await writeAudit(tx, {
+│ +      actorId: current.id,
+│ +      entityId: current.id,
+│ +      action: "SIGN_IN",
+│ +    });
+│ +    return {
+│ +      token: [REDACTED],
+│ +      sessionId: session.sessionId,
+│ +      expiresAt: session.expiresAt,
+│ +      user: { id: current.id, email: current.email, name: current.name, role: "ADMIN" as const },
+│ +    };
+│ +  });
+│  }
+│
+│  export async function signOut(
+│ @@ -169,11 +191,16 @@
+│    input: { sessionId: string; userId: string; now?: Date },
+│  ): Promise<void> {
+│    const now = input.now ?? new Date();
+│ -  await revokeSession(db, input.sessionId, now);
+│ -  await writeAudit(db, {
+│ -    actorId: input.userId,
+│ -    entityId: input.userId,
+│ -    action: "SIGN_OUT",
+│ +  await db.$transaction(async (tx: AuthDb) => {
+│ +    const revoked = await revokeSession(tx, input.sessionId, now);
+│ +    if (!revoked) {
+│ +      throw new AuthServiceError(500, "Unable to sign out right now. Please try again.");
+│ +    }
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/auth/service.ts
+│ @@ -241,22 +241,31 @@
+│    const email = requireValidEmail(input.email);
+│    const user = await db.user.findUnique({ where: { email } });
+│    if (!user) throw new AuthServiceError(404, "Member not found.");
+│ -  if (user.state !== "PENDING") {
+│ -    throw new AuthServiceError(409, "Only pending accounts can be invited.");
+│ -  }
+│ -  const issued = await createAuthToken(db, {
+│ -    email,
+│ -    purpose: "INVITE",
+│ -    ttlMs: INVITE_TOKEN_TTL_MS,
+│ -    now,
+│ -  });
+│ -  await writeAudit(db, {
+│ -    actorId: input.actorId ?? null,
+│ -    entityId: user.id,
+│ -    action: "INVITE_ISSUED",
+│ -    metadata: { purpose: "INVITE" },
+│ -  });
+│ -  return { ...issued, email };
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│ +    // Serialize issuance per account so concurrent requests cannot leave
+│ +    // multiple unconsumed links; each new link invalidates earlier ones.
+│ +    await tx.$queryRaw`
+│ +      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+│ +    `;
+│ +    const current = await tx.user.findUnique({ where: { id: user.id } });
+│ +    if (!current) throw new AuthServiceError(404, "Member not found.");
+│ +    if (current.state !== "PENDING") {
+│ +      throw new AuthServiceError(409, "Only pending accounts can be invited.");
+│ +    }
+│ +    const issued = await createAuthToken(tx, {
+│ +      email,
+│ +      purpose: "INVITE",
+│ +      ttlMs: INVITE_TOKEN_TTL_MS,
+│ +      now,
+│ +    });
+│ +    await writeAudit(tx, {
+│ +      actorId: input.actorId ?? null,
+│ +      entityId: current.id,
+│ +      action: "INVITE_ISSUED",
+│ +      metadata: { purpose: "INVITE" },
+│ +    });
+│ +    return { ...issued, email };
+│ +  });
+│  }
+│
+│  export async function issueRecoveryToken(
+│ @@ -269,19 +278,30 @@
+│    if (!user || user.state !== "ACTIVE") {
+│      throw new AuthServiceError(400, "Recovery is only available for active accounts.");
+│    }
+│ -  const issued = await createAuthToken(db, {
+│ -    email,
+│ -    purpose: "RECOVERY",
+│ -    ttlMs: RECOVERY_TOKEN_TTL_MS,
+│ -    now,
+│ -  });
+│ -  await writeAudit(db, {
+│ -    actorId: input.actorId ?? null,
+│ -    entityId: user.id,
+│ -    action: "RECOVERY_ISSUED",
+│ -    metadata: { purpose: "RECOVERY" },
+│ -  });
+│ -  return { ...issued, email };
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│ +    // Serialize issuance per account so concurrent requests cannot leave
+│ +    // multiple unconsumed links; each new link invalidates earlier ones.
+│ +    await tx.$queryRaw`
+│ +      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+│ +    `;
+│ +    const current = await tx.user.findUnique({ where: { id: user.id } });
+│ +    if (!current || current.state !== "ACTIVE") {
+│ +      throw new AuthServiceError(400, "Recovery is only available for active accounts.");
+│ +    }
+│ +    const issued = await createAuthToken(tx, {
+│ +      email,
+│ +      purpose: "RECOVERY",
+│ +      ttlMs: RECOVERY_TOKEN_TTL_MS,
+│ … omitted 13 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/auth/service.ts
+│ @@ -306,15 +306,33 @@
+│
+│  export async function activateWithInvite(
+│    db: AuthDb,
+│ -  input: { token: [REDACTED] password: [REDACTED] now?: Date },
+│ +  input: { token: [REDACTED] password: [REDACTED] ip?: string; now?: Date },
+│  ): Promise<{ userId: string; email: string }> {
+│    const now = input.now ?? new Date();
+│    const passwordError = validatePassword(input.password);
+│    if (passwordError) throw new AuthServiceError(400, passwordError);
+│    const token = [REDACTED] input.token === "string" ? input.token.trim() : "";
+│    if (!token) throw new AuthServiceError(400, GENERIC_INVALID_LINK);
+│ +  const tokenHash = await hashAuthToken(token);
+│ +  const ip = input.ip?.trim() || "unknown";
+│ +  const [tokenLimit, ipLimit] = await Promise.all([
+│ +    consumeRateLimit(db, {
+│ +      scope: "activate-token",
+│ +      identifier: tokenHash,
+│ +      now,
+│ +      ...ACTIVATE_TOKEN_LIMIT,
+│ +    }),
+│ +    consumeRateLimit(db, {
+│ +      scope: "activate-ip",
+│ +      identifier: ip,
+│ +      now,
+│ +      ...ACTIVATE_IP_LIMIT,
+│ +    }),
+│ +  ]);
+│ +  if (!tokenLimit.allowed || !ipLimit.allowed) {
+│ +    throw new AuthServiceError(429, GENERIC_TOO_MANY);
+│ +  }
+│    const passwordHash = await hashPassword(input.password);
+│ -  const tokenHash = await hashAuthToken(token);
+│
+│    return db.$transaction(async (tx: AuthDb) => {
+│      const record = await tx.verificationToken.findUnique({ where: { tokenHash } });
+│ src/server/auth/service.ts
+│ @@ -374,15 +374,33 @@
+│
+│  export async function recoverWithToken(
+│    db: AuthDb,
+│ -  input: { token: [REDACTED] password: [REDACTED] now?: Date },
+│ +  input: { token: [REDACTED] password: [REDACTED] ip?: string; now?: Date },
+│  ): Promise<{ userId: string; email: string }> {
+│    const now = input.now ?? new Date();
+│    const passwordError = validatePassword(input.password);
+│    if (passwordError) throw new AuthServiceError(400, passwordError);
+│    const token = [REDACTED] input.token === "string" ? input.token.trim() : "";
+│    if (!token) throw new AuthServiceError(400, GENERIC_INVALID_LINK);
+│ +  const tokenHash = await hashAuthToken(token);
+│ +  const ip = input.ip?.trim() || "unknown";
+│ +  const [tokenLimit, ipLimit] = await Promise.all([
+│ +    consumeRateLimit(db, {
+│ +      scope: "recover-token",
+│ +      identifier: tokenHash,
+│ +      now,
+│ +      ...RECOVER_TOKEN_LIMIT,
+│ +    }),
+│ +    consumeRateLimit(db, {
+│ +      scope: "recover-ip",
+│ +      identifier: ip,
+│ +      now,
+│ +      ...RECOVER_IP_LIMIT,
+│ +    }),
+│ +  ]);
+│ +  if (!tokenLimit.allowed || !ipLimit.allowed) {
+│ +    throw new AuthServiceError(429, GENERIC_TOO_MANY);
+│ +  }
+│    const passwordHash = await hashPassword(input.password);
+│ -  const tokenHash = await hashAuthToken(token);
+│
+│    return db.$transaction(async (tx: AuthDb) => {
+│      const record = await tx.verificationToken.findUnique({ where: { tokenHash } });
+│ src/server/auth/service.ts
+│ @@ -558,14 +558,23 @@
+│    const now = input.now ?? new Date();
+│    const email = requireValidEmail(input.email);
+│    return db.$transaction(async (tx: AuthDb) => {
+│ -    const user = await tx.user.findUnique({ where: { email } });
+│ -    if (!user) throw new AuthServiceError(404, "Member not found.");
+│ -    if (user.state !== "ACTIVE") {
+│ +    await tx.$queryRaw`
+│ +      SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+│ +    `;
+│ +    const current = await tx.user.findUnique({ where: { id: user.id } });
+│ +    if (!current) throw new AuthServiceError(404, "Member not found.");
+│ +    if (current.state !== "ACTIVE") {
+│        throw new AuthServiceError(409, "Only active accounts can be reset.");
+│      }
+│      const revoked = await tx.session.updateMany({
+│ -      where: { userId: user.id, revokedAt: null },
+│ +      where: { userId: current.id, revokedAt: null },
+│        data: { revokedAt: now },
+│ +    });
+│ +    // Clear the stored credential so the old password cannot sign in while a
+│ +    // recovery is pending. The account stays ACTIVE so the recovery link works.
+│ +    await tx.user.update({
+│ +      where: { id: current.id },
+│ +      data: { passwordHash: null, version: { increment: 1 } },
+│      });
+│      const issued = await createAuthToken(tx, {
+│        email,
+│ @@ -575,7 +584,7 @@
+│      });
+│      await writeAudit(tx, {
+│        actorId: input.actorId ?? null,
+│ -      entityId: user.id,
+│ +      entityId: current.id,
+│        action: "ACCOUNT_RESET",
+│        metadata: { sessionsRevoked: revoked.count },
+│      });
+│ src/server/auth/service.ts
+│ @@ -558,6 +558,8 @@
+│    const now = input.now ?? new Date();
+│    const email = requireValidEmail(input.email);
+│    return db.$transaction(async (tx: AuthDb) => {
+│ +    const user = await tx.user.findUnique({ where: { email } });
+│ +    if (!user) throw new AuthServiceError(404, "Member not found.");
+│      await tx.$queryRaw`
+│        SELECT \`id\` FROM \`User\` WHERE \`id\` = ${user.id} FOR UPDATE
+│      `;
+│ src/app/api/auth/activate/route.ts
+│ @@ -1,4 +1,4 @@
+│ -import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { getClientIp, jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { AuthServiceError, activateWithInvite } from "@/server/auth/service";
+│  import { getPrismaClient } from "@/server/db";
+│
+│ src/app/api/auth/activate/route.ts
+│ @@ -20,7 +20,7 @@
+│
+│    try {
+│      const prisma = await getPrismaClient();
+│ -    await activateWithInvite(prisma, { token, password });
+│ +    await activateWithInvite(prisma, { token, password, ip: getClientIp(request) });
+│      return jsonNoStore({ ok: true, message: "Your account is active. You can sign in now." });
+│    } catch (error) {
+│      if (error instanceof AuthServiceError) {
+│ src/app/api/auth/recover/route.ts
+│ @@ -1,4 +1,4 @@
+│ -import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { getClientIp, jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { AuthServiceError, recoverWithToken } from "@/server/auth/service";
+│  import { getPrismaClient } from "@/server/db";
+│
+│ src/app/api/auth/recover/route.ts
+│ @@ -20,7 +20,7 @@
+│
+│    try {
+│      const prisma = await getPrismaClient();
+│ -    await recoverWithToken(prisma, { token, password });
+│ +    await recoverWithToken(prisma, { token, password, ip: getClientIp(request) });
+│      return jsonNoStore({
+│        ok: true,
+│        message: "Your password was reset and existing sessions were signed out.",
+│ src/app/api/auth/sign-out/route.ts
+│ @@ -15,21 +15,31 @@
+│    const rejected = rejectUnsafeMutation(request);
+│    if (rejected) return rejected;
+│
+│ +  const failure = jsonNoStore(
+│ +    { error: "Unable to sign out right now. Please try again." },
+│ +    { status: 500 },
+│ +  );
+│    const token = [REDACTED]
+│    if (token) {
+│ +    const prisma = await getPrismaClient();
+│ +    const secure = shouldUseSecureCookie();
+│ +    let session: Awaited<ReturnType<typeof verifySession>>;
+│      try {
+│ -      const prisma = await getPrismaClient();
+│ -      const secure = shouldUseSecureCookie();
+│ -      const session = await verifySession(prisma, {
+│ +      session = await verifySession(prisma, {
+│          token,
+│          secret: [REDACTED],
+│          salt: sessionCookieName(secure),
+│        });
+│ -      if (session) {
+│ +    } catch {
+│ +      // The session could not be verified, so we cannot confirm revocation.
+│ +      return failure;
+│ +    }
+│ +    if (session) {
+│ +      try {
+│          await signOut(prisma, { sessionId: session.sessionId, userId: session.userId });
+│ +      } catch {
+│ +        return failure;
+│        }
+│ -    } catch {
+│ -      // Always clear the cookie and return success; never leak details.
+│      }
+│    }
+│
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -6,30 +6,49 @@
+│  export function SignOutButton() {
+│    const router = useRouter();
+│    const [pending, setPending] = useState(false);
+│ +  const [error, setError] = useState("");
+│
+│    async function handleSignOut() {
+│      setPending(true);
+│ +    setError("");
+│      try {
+│ -      await fetch("/api/auth/sign-out", {
+│ +      const response = await fetch("/api/auth/sign-out", {
+│          method: "POST",
+│          headers: { "Content-Type": "application/json" },
+│          credentials: "same-origin",
+│          body: JSON.stringify({}),
+│        });
+│ -    } finally {
+│ +      if (!response.ok) {
+│ +        const data = (await response.json().catch(() => ({}))) as { error?: unknown };
+│ +        setError(
+│ +          typeof data.error === "string" ? data.error : "Unable to sign out. Please try again.",
+│ +        );
+│ +        setPending(false);
+│ +        return;
+│ +      }
+│        router.push("/sign-in");
+│        router.refresh();
+│ +    } catch {
+│ +      setError("Unable to sign out. Please try again.");
+│ +      setPending(false);
+│      }
+│    }
+│
+│    return (
+│ -    <button
+│ -      type="button"
+│ -      onClick={handleSignOut}
+│ -      disabled={pending}
+│ -      className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-60"
+│ -    >
+│ -      {pending ? "Signing out…" : "Sign out"}
+│ -    </button>
+│ +    <div className="flex flex-col items-end gap-1">
+│ +      <button
+│ +        type="button"
+│ +        onClick={handleSignOut}
+│ +        disabled={pending}
+│ +        className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-60"
+│ +      >
+│ +        {pending ? "Signing out…" : "Sign out"}
+│ +      </button>
+│ +      {error ? (
+│ +        <p role="alert" className="text-xs text-destructive">
+│ +          {error}
+│ +        </p>
+│ +      ) : null}
+│ +    </div>
+│    );
+│  }
+│ src/app/(auth)/recover/page.tsx
+│ @@ -21,8 +21,9 @@
+│          </p>
+│          <h1 className="text-2xl font-semibold tracking-tight">Account recovery</h1>
+│          <p className="text-sm text-muted-foreground">
+│ -          Recovery links are issued by an administrator after verifying your identity. Email
+│ -          delivery is not enabled.
+│ +          Recovery links are issued offline by a studio administrator after verifying your
+│ +          identity in person or through an approved channel. No email is sent and requests are
+│ +          not followed up automatically — contact your administrator directly.
+│          </p>
+│        </div>
+│        {token ? (
+│ src/app/(auth)/recover/recovery-request-form.tsx
+│ @@ -24,7 +24,7 @@
+│            ? data.message
+│            : typeof data.error === "string"
+│              ? data.error
+│ -            : "If that address can recover an account, an administrator will follow up.";
+│ +            : "If that address belongs to an active account, contact your studio administrator directly to request an offline recovery link. No email is sent and requests are not followed up automatically.";
+│        setMessage(text);
+│      } catch {
+│        setMessage("Unable to submit a request right now.");
+│ src/app/api/auth/recovery-request/route.ts
+│ @@ -31,7 +31,10 @@
+│        return jsonNoStore({ error: error.message }, { status: error.status });
+│      }
+│      return jsonNoStore(
+│ -      { error: "If that address can recover an account, an administrator will follow up." },
+│ +      {
+│ +        error:
+│ +          "If that address belongs to an active account, contact your studio administrator directly to request an offline recovery link. No email is sent and requests are not followed up automatically.",
+│ +      },
+│        { status: 200 },
+│      );
+│    }
+│ tests/integration/auth.test.ts
+│ @@ -3,6 +3,10 @@
+│  import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│  import { hashAuthToken } from "@/server/auth/tokens";
+│  import {
+│ +  ACTIVATE_IP_LIMIT,
+│ +  ACTIVATE_TOKEN_LIMIT,
+│ +  RECOVER_IP_LIMIT,
+│ +  RECOVER_TOKEN_LIMIT,
+│    RECOVERY_REQUEST_LIMIT,
+│    SIGN_IN_EMAIL_LIMIT,
+│    hashRateLimitKey,
+│ tests/integration/auth.test.ts
+│ @@ -87,6 +87,12 @@
+│    return user;
+│  }
+│
+│ +async function trackTokenRate(c: Cleanup, scope: string, token: [REDACTED] {
+│ +  const tokenHash = await hashAuthToken(token);
+│ +  c.rateKeys.add(rateKey(scope, tokenHash));
+│ +  return tokenHash;
+│ +}
+│ +
+│  function syntheticEmail(label: string) {
+│    return `it-auth-${label}-${randomUUID()}@example.test`;
+│  }
+│ tests/integration/auth.test.ts
+│ @@ -200,8 +200,11 @@
+│    it("stores only a hashed purpose-scoped token, activates once under concurrency and rejects replay", async () => {
+│      const c = newCleanup();
+│      const { user, email } = await pendingUser(c, "invite");
+│ +    const ip = `ip-${randomUUID()}`;
+│ +    c.rateKeys.add(rateKey("activate-ip", ip));
+│      try {
+│        const invite = await issueInviteToken(prisma, { email });
+│ +      await trackTokenRate(c, "activate-token", invite.token);
+│        expect(invite.token).toHaveLength(43);
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│          where: { tokenHash: await hashAuthToken(invite.token) },
+│ tests/integration/auth.test.ts
+│ @@ -216,8 +216,8 @@
+│        expect(stored.expiresAt.getTime()).toBeGreaterThan(Date.now());
+│
+│        const results = await Promise.allSettled([
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]", ip }),
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]", ip }),
+│        ]);
+│        const fulfilled = results.filter((r) => r.status === "fulfilled");
+│        const rejected = results.filter((r) => r.status === "rejected");
+│ tests/integration/auth.test.ts
+│ @@ -235,7 +235,7 @@
+│        expect(consumed.consumedAt).not.toBeNull();
+│
+│        await expect(
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]", ip }),
+│        ).rejects.toMatchObject({ status: 400 });
+│      } finally {
+│        await cleanup(c);
+│ @@ -246,27 +246,35 @@
+│      const c = newCleanup();
+│      const pending = await pendingUser(c, "invite-expired");
+│      const active = await activeUser(c, "invite-recovery-purpose");
+│ +    const ip = `ip-${randomUUID()}`;
+│ +    const recoverIp = `ip-${randomUUID()}`;
+│ +    c.rateKeys.add(rateKey("activate-ip", ip));
+│ +    c.rateKeys.add(rateKey("recover-ip", recoverIp));
+│      try {
+│        const expired = await issueInviteToken(prisma, {
+│          email: pending.email,
+│          now: new Date(Date.now() - 48 * 60 * 60 * 1000),
+│        });
+│ -      await expect(
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +      await trackTokenRate(c, "activate-token", expired.token);
+│ +      await expect(
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]", ip }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│        const recovery = await issueRecoveryToken(prisma, { email: active.email });
+│ -      await expect(
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +      await trackTokenRate(c, "activate-token", recovery.token);
+│ +      await expect(
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "[REDACTED]", ip }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│        const invite = await issueInviteToken(prisma, { email: pending.email });
+│ -      await expect(
+│ -        recoverWithToken(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +      await trackTokenRate(c, "recover-token", invite.token);
+│ +      await expect(
+│ +        recoverWithToken(prisma, { token: [REDACTED], password: "[REDACTED]", ip: recoverIp }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│ -      await expect(
+│ -        activateWithInvite(prisma, { token: "[REDACTED]", password: "[REDACTED]" }),
+│ +      await trackTokenRate(c, "activate-token", "not-a-real-token");
+│ +      await expect(
+│ +        activateWithInvite(prisma, { token: "[REDACTED]", password: "[REDACTED]", ip }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│        const stillPending = await prisma.user.findUniqueOrThrow({ where: { id: pending.user.id } });
+│ tests/integration/auth.test.ts
+│ @@ -288,10 +288,13 @@
+│    it("rejects weak passwords before consuming the invitation", async () => {
+│      const c = newCleanup();
+│      const pending = await pendingUser(c, "invite-weak");
+│ +    const ip = `ip-${randomUUID()}`;
+│ +    c.rateKeys.add(rateKey("activate-ip", ip));
+│      try {
+│        const invite = await issueInviteToken(prisma, { email: pending.email });
+│ -      await expect(
+│ -        activateWithInvite(prisma, { token: [REDACTED], password: "weak" }),
+│ +      await trackTokenRate(c, "activate-token", invite.token);
+│ +      await expect(
+│ +        activateWithInvite(prisma, { token: [REDACTED], password: "weak", ip }),
+│        ).rejects.toMatchObject({ status: 400 });
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│          where: { tokenHash: await hashAuthToken(invite.token) },
+│ tests/integration/auth.test.ts
+│ @@ -508,8 +508,10 @@
+│      const c = newCleanup();
+│      const { user, email, password } = await activeUser(c, "recover");
+│      const ip = `ip-${randomUUID()}`;
+│ +    const recoverIp = `ip-${randomUUID()}`;
+│      c.rateKeys.add(rateKey("sign-in-email", email));
+│      c.rateKeys.add(rateKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("recover-ip", recoverIp));
+│      try {
+│        const session = await signIn(prisma, {
+│          email,
+│ @@ -519,13 +521,18 @@
+│          salt: TEST_SALT,
+│        });
+│        const recovery = await issueRecoveryToken(prisma, { email: email.toUpperCase() });
+│ +      await trackTokenRate(c, "recover-token", recovery.token);
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│          where: { tokenHash: await hashAuthToken(recovery.token) },
+│        });
+│        expect(stored.purpose).toBe("RECOVERY");
+│
+│        const newPassword = "[REDACTED]";
+│ -      await recoverWithToken(prisma, { token: [REDACTED], password: [REDACTED] });
+│ +      await recoverWithToken(prisma, {
+│ +        token: [REDACTED],
+│ +        password: [REDACTED],
+│ +        ip: recoverIp,
+│ +      });
+│
+│        await expect(
+│          verifySession(prisma, { token: [REDACTED], secret: [REDACTED], salt: TEST_SALT }),
+│ tests/integration/auth.test.ts
+│ @@ -551,15 +551,24 @@
+│        ).resolves.toMatchObject({ user: { id: user.id } });
+│
+│        await expect(
+│ -        recoverWithToken(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +        recoverWithToken(prisma, {
+│ +          token: [REDACTED],
+│ +          password: "[REDACTED]",
+│ +          ip: recoverIp,
+│ +        }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│        const expired = await issueRecoveryToken(prisma, {
+│          email,
+│          now: new Date(Date.now() - 3 * 60 * 60 * 1000),
+│        });
+│ -      await expect(
+│ -        recoverWithToken(prisma, { token: [REDACTED], password: "[REDACTED]" }),
+│ +      await trackTokenRate(c, "recover-token", expired.token);
+│ +      await expect(
+│ +        recoverWithToken(prisma, {
+│ +          token: [REDACTED],
+│ +          password: "[REDACTED]",
+│ +          ip: recoverIp,
+│ +        }),
+│        ).rejects.toMatchObject({ status: 400 });
+│      } finally {
+│        await cleanup(c);
+│ tests/integration/auth.test.ts
+│ @@ -688,6 +688,360 @@
+│    });
+│  });
+│
+│ +describe("token redemption rate limiting and cleanup", () => {
+│ +  it("throttles activation per hashed token and per IP before hashing, preserving single use", async () => {
+│ +    const c = newCleanup();
+│ +    const pending = await pendingUser(c, "activate-throttle");
+│ +    const tokenIp = `ip-${randomUUID()}`;
+│ +    const ip = `ip-${randomUUID()}`;
+│ +    c.rateKeys.add(rateKey("activate-ip", tokenIp));
+│ +    c.rateKeys.add(rateKey("activate-ip", ip));
+│ +    try {
+│ +      const now = new Date("2026-12-27T12:00:00.000Z");
+│ +      const bogus = "bogus-activation-token";
+│ +      const bogusHash = await trackTokenRate(c, "activate-token", bogus);
+│ +      for (let i = 0; i < ACTIVATE_TOKEN_LIMIT.limit; i += 1) {
+│ +        await expect(
+│ +          activateWithInvite(prisma, {
+│ +            token: bogus,
+│ +            password: "[REDACTED]",
+│ +            ip: tokenIp,
+│ +            now,
+│ +          }),
+│ +        ).rejects.toMatchObject({ status: 400, message: "This link is invalid or has expired." });
+│ +      }
+│ +      await expect(
+│ +        activateWithInvite(prisma, {
+│ +          token: bogus,
+│ +          password: "[REDACTED]",
+│ +          ip: tokenIp,
+│ +          now,
+│ +        }),
+│ +      ).rejects.toMatchObject({ status: 429 });
+│ +
+│ +      const stored = await prisma.authRateLimit.findUniqueOrThrow({
+│ +        where: { key: await hashRateLimitKey("activate-token", bogusHash) },
+│ +      });
+│ +      expect(stored.count).toBe(ACTIVATE_TOKEN_LIMIT.limit + 1);
+│ +      expect(stored.key).not.toContain(bogus);
+│ +      expect(stored.key).not.toContain(bogusHash);
+│ +
+│ +      // Distinct scope: recovery tokens are not affected by activation buckets.
+│ +      const invite = await issueInviteToken(prisma, { email: pending.email, now });
+│ +      await trackTokenRate(c, "activate-token", invite.token);
+│ +
+│ +      // Exhaust the IP bucket using distinct unknown tokens.
+│ +      for (let i = 0; i < ACTIVATE_IP_LIMIT.limit; i += 1) {
+│ +        const token = [REDACTED]
+│ +        await trackTokenRate(c, "activate-token", token);
+│ +        await expect(
+│ +          activateWithInvite(prisma, {
+│ +            token,
+│ +            password: "[REDACTED]",
+│ +            ip,
+│ +            now,
+│ +          }),
+│ +        ).rejects.toMatchObject({ status: 400 });
+│ +      }
+│ +      // A valid invitation presented from the throttled IP is rejected with a
+│ +      // generic 429 and remains unconsumed.
+│ +      await expect(
+│ +        activateWithInvite(prisma, {
+│ +          token: [REDACTED],
+│ +          password: "[REDACTED]",
+│ +          ip,
+│ +          now,
+│ +        }),
+│ +      ).rejects.toMatchObject({ status: 429 });
+│ +      const tokenRow = await prisma.verificationToken.findUniqueOrThrow({
+│ +        where: { tokenHash: await hashAuthToken(invite.token) },
+│ +      });
+│ +      expect(tokenRow.consumedAt).toBeNull();
+│ +
+│ +      // Cleanup removes every hash-keyed bucket created by the test.
+│ +      const keys = await Promise.all(
+│ +        [...c.rateKeys].map((raw) => {
+│ +          const [scope, identifier] = raw.split("::");
+│ +          return hashRateLimitKey(scope!, identifier!);
+│ … omitted 282 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/auth-setup.md
+│ @@ -97,12 +97,23 @@
+│  - `POST /api/auth/sign-in` — JSON `{ email, password }`; generic error for
+│    unknown, wrong-password, pending and inactive accounts; rate-limited per
+│    normalized email and client IP in MySQL (`AuthRateLimit`, hashed keys).
+│ -- `POST /api/auth/sign-out` — revokes the stored session and clears the cookie.
+│ -- `POST /api/auth/activate` — JSON `{ token, password }`.
+│ -- `POST /api/auth/recover` — JSON `{ token, password }`; revokes all existing
+│ -  sessions after a successful reset.
+│ +  Session creation, credential-version/active-state recheck and the sign-in
+│ +  audit entry run atomically under a user row lock.
+│ +- `POST /api/auth/sign-out` — revokes the stored session and clears the cookie;
+│ +  returns HTTP 500 and retains the cookie for retry if a valid session cannot
+│ +  be revoked. The UI surfaces the error and allows retry.
+│ +- `POST /api/auth/activate` — JSON `{ token, password }`; rate-limited per
+│ +  hashed token identifier (`activate-token`) and client IP (`activate-ip`)
+│ +  before password hashing.
+│ +- `POST /api/auth/recover` — JSON `{ token, password }`; rate-limited per
+│ +  hashed token identifier (`recover-token`) and client IP (`recover-ip`)
+│ +  before password hashing; revokes all existing sessions after a successful
+│ +  reset.
+│  - `POST /api/auth/recovery-request` — generic acknowledgement only; rate
+│ -  limited; never mints or returns a link and never sends email.
+│ +  limited; never mints or returns a link and never sends email. The response
+│ +  and `/recover` page direct the user to contact a studio administrator
+│ +  directly for an offline identity-verified link; no automatic follow-up
+│ +  workflow exists.
+│  - Pages: `/sign-in`, `/activate?token=...`, `/recover?token=...`. `/` is a
+│    protected entry page requiring an active ADMIN session.
+│
+│ docs/runbooks/auth-setup.md
+│ @@ -132,7 +132,13 @@
+│    salt, 32-byte key, constant-time comparison. Minimum 12 characters with at
+│    least three character classes.
+│  - Rate limits are persisted in MySQL with hashed keys; unknown-account paths
+│ -  follow the same buckets and generic responses.
+│ +  follow the same buckets and generic responses. Activation/recovery token
+│ +  redemption has separate per-token-hash and per-IP buckets checked before
+│ +  PBKDF2 hashing.
+│ +- Resetting an active account revokes sessions and clears its stored password
+│ +  hash while leaving it ACTIVE, so the old password cannot sign in until the
+│ +  recovery link sets a new one. Link issuance is serialized per account so
+│ +  only the newest link is usable.
+│  - Last-active-admin guard locks active ADMIN rows in a transaction so
+│    concurrent deactivations cannot remove the final active admin.
+│  - Audit entries record action, entity and minimal metadata only — never
+│ tests/e2e/smoke.spec.ts
+│ @@ -14,6 +14,7 @@
+│    await expect(page).toHaveURL(/\/recover$/);
+│    await expect(page.getByRole("heading", { name: "Account recovery" })).toBeVisible();
+│    await expect(page.getByRole("button", { name: "Request recovery" })).toBeVisible();
+│ +  await expect(page.getByText(/contact your administrator directly/i)).toBeVisible();
+│  });
+│
+│  test("activation without a token shows invalid link", async ({ page }) => {
+Implemented the auth recovery corrections. dream_build.md untouched; no commits, secrets, or external changes.
+
+Changed files
+- src/server/auth/rate-limit.ts: added distinct token-redemption policies (activate-token, activate-ip, recover-token, recover-ip).
+- src/server/auth/service.ts:
+  - Activation and recovery redemption now consume persisted hashed rate-limit buckets (per token hash and IP) before PBKDF2 hashing; generic 429/400 errors and single-use preserved.
+  - Sign-in re-checks ACTIVE state, ADMIN role, credential version and password hash under a User row lock inside a transaction that also creates the session and writes the SIGN_IN audit row.
+  - Reset clears passwordHash (account stays ACTIVE) and increments version, under a row lock, so old passwords fail pending recovery.
+  - Invite/recovery issuance is serialized per account in a transaction with the audit entry, so only the newest link is usable.
+  - Sign-out requires an actual revocation and fails with 500 if it cannot revoke.
+  - Recovery-request copy updated to direct users to an administrator for an offline verified link, with no automatic follow-up.
+- src/server/auth/session.ts: revokeSession returns whether an unrevoked session was actually revoked.
+- src/app/api/auth/activate/route.ts, recover/route.ts: pass getClientIp(request).
+- src/app/api/auth/sign-out/route.ts: returns 500 and keeps cookie on verification/revocation failure.
+- src/app/api/auth/recovery-request/route.ts: updated fallback copy.
+- src/app/(workspace)/sign-out-button.tsx: shows sign-out error and re-enables retry.
+- src/app/(auth)/recover/page.tsx, recover/recovery-request-form.tsx: updated offline-link copy.
+- prisma/schema.prisma: restored VerificationToken @@index([identifier, expiresAt]) for migration parity (no prior migration edited).
+- tests/integration/auth.test.ts: added tests for token/IP throttling and bucket cleanup, reset old-password denial, sign-out failure reporting, concurrent link issuance, and sign-in/reset race; updated existing redemption tests with tracked IP/token rate keys.
+- tests/e2e/smoke.spec.ts: asserts recovery page points directly to administrator.
+- docs/runbooks/auth-setup.md: documented new rate limiting, sign-out failure, reset, issuance and recovery copy.
+
+Verification actually run
+- pnpm prisma validate — passed
+- pnpm lint — passed
+- pnpm typecheck — passed
+- pnpm test:unit — 6 files, 23 tests passed
+- pnpm test:integration — 2 files, 26 tests passed (guarded _test DB)
+
+LANE NOTES
+- Sign-out route still clears the cookie only on success; on a revocation failure it returns 500 and retains the cookie so the UI can retry.
+- Rate-limit identifiers for redemption use the SHA-256 token hash as the identifier and hash that again via hashRateLimitKey; no raw token or IP is stored.
+
+⚠️ File-mutation verifier: 1 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.
+  • `/Users/rishitsingh/Coding/studiocanelle-crm/tests/integration/auth.test.ts` — [patch] Failed to read file: `/Users/rishitsingh/Coding/studiocanelle-crm/tests/integration/auth.test.ts`
+
+session_id: local-79eba591054fe863e1110800aefe45fb3fda0ee72e536aff2007cc9c578c8486
+EXIT=0

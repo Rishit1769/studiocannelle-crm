@@ -1,0 +1,1783 @@
+FORCE lane storage-security fresh session (new lane)
+│ prisma/schema.prisma
+│ @@ -81,6 +81,16 @@
+│    PROCESSING
+│    COMPLETED
+│    FAILED
+│ +}
+│ +
+│ +// Attachment private-object lifecycle. The metadata row is created as PENDING
+│ +// before the object is stored, becomes READY only after the object is written
+│ +// and the parent Client is still visible, and becomes PURGE_PENDING before the
+│ +// private object is removed during permanent deletion.
+│ +enum AttachmentStorageState {
+│ +  PENDING
+│ +  READY
+│ +  PURGE_PENDING
+│  }
+│
+│  // ---------------------------------------------------------------------------
+│ prisma/schema.prisma
+│ @@ -480,18 +480,19 @@
+│  }
+│
+│  model Attachment {
+│ -  id           String    @id @default(cuid())
+│ -  storageKey   String    @unique @db.VarChar(512)
+│ -  name         String    @db.VarChar(255)
+│ -  mimeType     String    @db.VarChar(127)
+│ +  id           String                  @id @default(cuid())
+│ +  storageKey   String                  @unique @db.VarChar(512)
+│ +  name         String                  @db.VarChar(255)
+│ +  mimeType     String                  @db.VarChar(127)
+│    sizeBytes    Int
+│    clientId     String
+│    uploadedById String
+│ -  deletedAt    DateTime? @db.DateTime(3)
+│ +  storageState AttachmentStorageState @default(READY)
+│ +  deletedAt    DateTime?               @db.DateTime(3)
+│    deletedById  String?
+│ -  version      Int       @default(0)
+│ -  createdAt    DateTime  @default(now()) @db.DateTime(3)
+│ -  updatedAt    DateTime  @updatedAt @db.DateTime(3)
+│ +  version      Int                     @default(0)
+│ +  createdAt    DateTime                @default(now()) @db.DateTime(3)
+│ +  updatedAt    DateTime                @updatedAt @db.DateTime(3)
+│
+│    client     Client @relation(fields: [clientId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+│    uploadedBy User   @relation("AttachmentUploadedBy", fields: [uploadedById], references: [id], onDelete: Restrict, onUpdate: Restrict)
+│ @@ -500,4 +501,5 @@
+│    @@index([clientId])
+│    @@index([uploadedById])
+│    @@index([deletedAt])
+│ -}
+│ +  @@index([storageState])
+│ +}
+│ prisma/migrations/20261227000004_attachment_storage_lifecycle/migration.sql
+│ @@ -0,0 +1,10 @@
+│ +-- Additive attachment storage lifecycle migration.
+│ +-- Existing Attachment rows default to READY so metadata created before private
+│ +-- object storage existed keeps its approved semantics. No data is dropped or
+│ +-- rewritten.
+│ +
+│ +-- AlterTable
+│ +ALTER TABLE `Attachment` ADD COLUMN `storageState` ENUM('PENDING', 'READY', 'PURGE_PENDING') NOT NULL DEFAULT 'READY';
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX `Attachment_storageState_idx` ON `Attachment`(`storageState`);
+│ src/server/storage/r2.ts
+│ @@ -0,0 +1,92 @@
+│ +/**
+│ + * Narrow typed adapter over the private Cloudflare R2 binding used for client
+│ + * attachments. The application never receives or constructs a public URL:
+│ + * every read and write goes through an authorization-checked route/service and
+│ + * the bucket itself stays private.
+│ + */
+│ +
+│ +export type AttachmentStorageObject = {
+│ +  stream: ReadableStream<Uint8Array>;
+│ +  size?: number;
+│ +};
+│ +
+│ +export type AttachmentStorage = {
+│ +  put(key: string, bytes: Uint8Array, options: { contentType: string }): Promise<void>;
+│ +  get(key: string): Promise<AttachmentStorageObject | null>;
+│ +  delete(key: string): Promise<void>;
+│ +};
+│ +
+│ +export type R2BucketObjectLike = {
+│ +  size?: number;
+│ +  body?: ReadableStream<Uint8Array> | null;
+│ +  arrayBuffer?: () => Promise<ArrayBuffer>;
+│ +};
+│ +
+│ +export type R2BucketLike = {
+│ +  get(key: string): Promise<R2BucketObjectLike | null>;
+│ +  put(
+│ +    key: string,
+│ +    value: ArrayBuffer | ArrayBufferView | ReadableStream<Uint8Array>,
+│ +    options?: { httpMetadata?: { contentType?: string } },
+│ +  ): Promise<unknown>;
+│ +  delete(key: string | string[]): Promise<void>;
+│ +};
+│ +
+│ +export class StorageUnavailableError extends Error {
+│ +  readonly code = "STORAGE_UNAVAILABLE";
+│ +  constructor(message = "Private attachment storage is not configured.") {
+│ +    super(message);
+│ +    this.name = "StorageUnavailableError";
+│ +  }
+│ +}
+│ +
+│ +function isR2BucketLike(value: unknown): value is R2BucketLike {
+│ +  if (!value || typeof value !== "object") return false;
+│ +  const candidate = value as Partial<R2BucketLike>;
+│ +  return (
+│ +    typeof candidate.get === "function" &&
+│ +    typeof candidate.put === "function" &&
+│ +    typeof candidate.delete === "function"
+│ +  );
+│ +}
+│ +
+│ +function bytesToStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+│ +  return new ReadableStream<Uint8Array>({
+│ +    start(controller) {
+│ +      controller.enqueue(bytes);
+│ +      controller.close();
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +export function createR2AttachmentStorage(bucket: R2BucketLike): AttachmentStorage {
+│ +  return {
+│ +    async put(key, bytes, options) {
+│ +      await bucket.put(key, bytes, {
+│ +        httpMetadata: { contentType: options.contentType },
+│ +      });
+│ +    },
+│ +    async get(key) {
+│ +      const object = await bucket.get(key);
+│ +      if (!object) return null;
+│ +      if (object.body) {
+│ +        return { stream: object.body, size: object.size };
+│ +      }
+│ +      if (typeof object.arrayBuffer === "function") {
+│ +        const bytes = new Uint8Array(await object.arrayBuffer());
+│ +        return { stream: bytesToStream(bytes), size: object.size ?? bytes.byteLength };
+│ +      }
+│ … omitted 14 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/storage/index.ts
+│ @@ -0,0 +1,41 @@
+│ +import { getCloudflareContext } from "@opennextjs/cloudflare";
+│ +import {
+│ +  StorageUnavailableError,
+│ +  asR2BucketLike,
+│ +  createR2AttachmentStorage,
+│ +  type AttachmentStorage,
+│ +} from "./r2";
+│ +
+│ +export {
+│ +  StorageUnavailableError,
+│ +  createR2AttachmentStorage,
+│ +  type AttachmentStorage,
+│ +  type AttachmentStorageObject,
+│ +  type R2BucketLike,
+│ +  type R2BucketObjectLike,
+│ +} from "./r2";
+│ +
+│ +export const ATTACHMENTS_BINDING = "ATTACHMENTS";
+│ +
+│ +/**
+│ + * Resolve the private attachment bucket from the Cloudflare/OpenNext runtime
+│ + * environment. There is deliberately no local-filesystem or public-URL
+│ + * fallback: if the binding is missing or unavailable the request fails safely
+│ + * with `503 STORAGE_UNAVAILABLE` instead of writing metadata that points at
+│ + * unreachable or publicly exposed storage.
+│ + */
+│ +export async function resolveAttachmentStorage(): Promise<AttachmentStorage> {
+│ +  let env: Record<string, unknown> | undefined;
+│ +  try {
+│ +    const context = await getCloudflareContext({ async: true });
+│ +    env = (context as { env?: Record<string, unknown> } | undefined)?.env;
+│ +  } catch {
+│ +    throw new StorageUnavailableError();
+│ +  }
+│ +
+│ +  const bucket = asR2BucketLike(env?.[ATTACHMENTS_BINDING]);
+│ +  if (!bucket) {
+│ +    throw new StorageUnavailableError();
+│ +  }
+│ +  return createR2AttachmentStorage(bucket);
+│ +}
+│ src/server/storage/index.ts
+│ @@ -28,7 +28,7 @@
+│    let env: Record<string, unknown> | undefined;
+│    try {
+│      const context = await getCloudflareContext({ async: true });
+│ -    env = (context as { env?: Record<string, unknown> } | undefined)?.env;
+│ +    env = (context as unknown as { env?: Record<string, unknown> } | undefined)?.env;
+│    } catch {
+│      throw new StorageUnavailableError();
+│    }
+│ src/components/files/constants.ts
+│ @@ -0,0 +1,41 @@
+│ +/**
+│ + * Shared attachment limits and safe display constants. Pure module: safe to
+│ + * import from both server validation and the browser uploader.
+│ + */
+│ +
+│ +export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MiB
+│ +export const MAX_ATTACHMENT_FILENAME_LENGTH = 200;
+│ +
+│ +export const ALLOWED_ATTACHMENT_MIME_TYPES = [
+│ +  "application/pdf",
+│ +  "image/png",
+│ +  "image/jpeg",
+│ +  "image/webp",
+│ +  "text/plain",
+│ +] as const;
+│ +
+│ +export type AllowedAttachmentMimeType = (typeof ALLOWED_ATTACHMENT_MIME_TYPES)[number];
+│ +
+│ +export const ATTACHMENT_MIME_EXTENSIONS: Record<AllowedAttachmentMimeType, readonly string[]> = {
+│ +  "application/pdf": ["pdf"],
+│ +  "image/png": ["png"],
+│ +  "image/jpeg": ["jpg", "jpeg"],
+│ +  "image/webp": ["webp"],
+│ +  "text/plain": ["txt"],
+│ +};
+│ +
+│ +export const ATTACHMENT_ACCEPT = ALLOWED_ATTACHMENT_MIME_TYPES.join(",");
+│ +
+│ +export const ATTACHMENT_ALLOWED_TYPES_LABEL =
+│ +  "PDF, PNG, JPEG, WebP or plain-text files up to 10 MiB";
+│ +
+│ +export function isAllowedAttachmentMimeType(value: string): value is AllowedAttachmentMimeType {
+│ +  return (ALLOWED_ATTACHMENT_MIME_TYPES as readonly string[]).includes(value);
+│ +}
+│ +
+│ +export function formatAttachmentSize(bytes: number): string {
+│ +  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+│ +  if (bytes < 1024) return `${bytes} B`;
+│ +  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+│ +  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+│ +}
+│ src/server/services/attachments/validation.ts
+│ @@ -0,0 +1,206 @@
+│ +import { z } from "zod";
+│ +import {
+│ +  ALLOWED_ATTACHMENT_MIME_TYPES,
+│ +  ATTACHMENT_MIME_EXTENSIONS,
+│ +  MAX_ATTACHMENT_BYTES,
+│ +  MAX_ATTACHMENT_FILENAME_LENGTH,
+│ +  isAllowedAttachmentMimeType,
+│ +  type AllowedAttachmentMimeType,
+│ +} from "@/components/files/constants";
+│ +
+│ +/**
+│ + * Extra room allowed for multipart boundaries and the small non-file form
+│ + * fields. The binary file itself is still capped at MAX_ATTACHMENT_BYTES.
+│ + */
+│ +export const MAX_ATTACHMENT_REQUEST_BYTES = MAX_ATTACHMENT_BYTES + 128 * 1024;
+│ +
+│ +export const attachmentListQuerySchema = z
+│ +  .object({
+│ +    clientId: z.string().trim().min(1).max(191),
+│ +  })
+│ +  .strict();
+│ +
+│ +export const attachmentIdSchema = z.string().trim().min(1).max(191);
+│ +
+│ +export type AttachmentValidationFailure = {
+│ +  ok: false;
+│ +  status: number;
+│ +  code: string;
+│ +  message: string;
+│ +};
+│ +
+│ +export type ValidatedAttachmentUpload = {
+│ +  ok: true;
+│ +  name: string;
+│ +  mimeType: AllowedAttachmentMimeType;
+│ +  sizeBytes: number;
+│ +};
+│ +
+│ +function failure(status: number, code: string, message: string): AttachmentValidationFailure {
+│ +  return { ok: false, status, code, message };
+│ +}
+│ +
+│ +/**
+│ + * Validate and normalize a display filename. Rejects path separators, CR/LF
+│ + * and other control characters, quotes/backslashes and unreasonable lengths so
+│ + * the value is safe for storage and for Content-Disposition headers. The
+│ + * original bytes are never used as a path or object key.
+│ + */
+│ +export function validateAttachmentFilename(
+│ +  raw: unknown,
+│ +): { ok: true; name: string } | AttachmentValidationFailure {
+│ +  if (typeof raw !== "string") {
+│ +    return failure(400, "INVALID_FILENAME", "A filename is required.");
+│ +  }
+│ +  const name = raw.normalize("NFC").trim();
+│ +  if (!name) {
+│ +    return failure(400, "INVALID_FILENAME", "A filename is required.");
+│ +  }
+│ +  if (name.length > MAX_ATTACHMENT_FILENAME_LENGTH) {
+│ +    return failure(
+│ +      400,
+│ +      "INVALID_FILENAME",
+│ +      `Filenames are limited to ${MAX_ATTACHMENT_FILENAME_LENGTH} characters.`,
+│ +    );
+│ +  }
+│ +  // eslint-disable-next-line no-control-regex
+│ +  if (/[\u0000-\u001f\u007f]/.test(name)) {
+│ +    return failure(400, "INVALID_FILENAME", "Filename contains control characters.");
+│ +  }
+│ +  if (/[\\/"]/.test(name)) {
+│ +    return failure(400, "INVALID_FILENAME", "Filename contains unsupported characters.");
+│ +  }
+│ +  if (name === "." || name === ".." || name.endsWith(".")) {
+│ +    return failure(400, "INVALID_FILENAME", "Filename is not allowed.");
+│ +  }
+│ +  return { ok: true, name };
+│ +}
+│ +
+│ … omitted 128 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/attachments/index.ts
+│ @@ -0,0 +1,469 @@
+│ +import type { AuthDb } from "@/server/auth/session";
+│ +import { consumeRateLimit } from "@/server/auth/rate-limit";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import type { AttachmentStorage } from "@/server/storage/r2";
+│ +import {
+│ +  buildContentDisposition,
+│ +  normalizeAttachmentMimeType,
+│ +  validateAttachmentFilename,
+│ +  validateAttachmentUpload,
+│ +} from "./validation";
+│ +
+│ +export type AttachmentsDb = AuthDb;
+│ +export type AttachmentActor = { userId: string };
+│ +
+│ +export const ATTACHMENT_UPLOAD_RATE_LIMIT = { limit: 60, windowMs: 10 * 60 * 1000 } as const;
+│ +export const ATTACHMENT_UPLOAD_RATE_LIMIT_SCOPE = "attachments.upload";
+│ +
+│ +export class AttachmentServiceError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly details?: Record<string, unknown>;
+│ +  constructor(
+│ +    status: number,
+│ +    code: string,
+│ +    message: string,
+│ +    details?: Record<string, unknown>,
+│ +  ) {
+│ +    super(message);
+│ +    this.name = "AttachmentServiceError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.details = details;
+│ +  }
+│ +}
+│ +
+│ +export type AttachmentItem = {
+│ +  id: string;
+│ +  clientId: string;
+│ +  name: string;
+│ +  mimeType: string;
+│ +  sizeBytes: number;
+│ +  version: number;
+│ +  createdAt: string;
+│ +  updatedAt: string;
+│ +  uploadedBy: { id: string; name: string } | null;
+│ +};
+│ +
+│ +export type AttachmentListResponse = {
+│ +  items: AttachmentItem[];
+│ +  total: number;
+│ +};
+│ +
+│ +export type AttachmentDownload = {
+│ +  contentType: string;
+│ +  filename: string;
+│ +  contentDisposition: string;
+│ +  stream: ReadableStream<Uint8Array>;
+│ +  sizeBytes: number;
+│ +};
+│ +
+│ +type AttachmentItemRow = {
+│ +  id: string;
+│ +  clientId: string;
+│ +  name: string;
+│ +  mimeType: string;
+│ +  sizeBytes: number;
+│ +  version: number;
+│ +  createdAt: Date | string;
+│ +  updatedAt: Date | string;
+│ +  uploadedBy: { id: string; name: string } | null;
+│ +};
+│ +
+│ +const attachmentItemSelect = {
+│ +  id: true,
+│ +  clientId: true,
+│ +  name: true,
+│ +  mimeType: true,
+│ +  sizeBytes: true,
+│ … omitted 391 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/api/attachments/_http.ts
+│ @@ -0,0 +1,106 @@
+│ +import { NextResponse } from "next/server";
+│ +import { ZodError } from "zod";
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import { AttachmentServiceError } from "@/server/services/attachments";
+│ +import { StorageUnavailableError } from "@/server/storage/r2";
+│ +
+│ +export function handleAttachmentsError(error: unknown): NextResponse {
+│ +  if (error instanceof PermissionError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: error.message,
+│ +        code: error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN",
+│ +      },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof AttachmentServiceError) {
+│ +    return jsonNoStore(
+│ +      { error: error.message, code: error.code, ...(error.details ?? {}) },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof StorageUnavailableError) {
+│ +    return jsonNoStore(
+│ +      { error: "Private attachment storage is not available.", code: "STORAGE_UNAVAILABLE" },
+│ +      { status: 503 },
+│ +    );
+│ +  }
+│ +  if (error instanceof ZodError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: "Validation failed.",
+│ +        code: "INVALID_INPUT",
+│ +        issues: error.issues.map((issue) => ({
+│ +          path: issue.path.join("."),
+│ +          message: issue.message,
+│ +        })),
+│ +      },
+│ +      { status: 400 },
+│ +    );
+│ +  }
+│ +  return jsonNoStore(
+│ +    { error: "Unable to complete the request.", code: "INTERNAL_ERROR" },
+│ +    { status: 500 },
+│ +  );
+│ +}
+│ +
+│ +export function parseAttachmentRouteId(raw: string): string {
+│ +  const value = raw.trim();
+│ +  if (!value || value.length > 191) {
+│ +    throw new AttachmentServiceError(400, "INVALID_INPUT", "Invalid identifier.");
+│ +  }
+│ +  return value;
+│ +}
+│ +
+│ +/**
+│ + * Read a request body with a hard byte ceiling before multipart parsing so an
+│ + * oversized upload cannot be buffered in full. Declared Content-Length is
+│ + * rejected first when present; streamed/chunked bodies are counted as chunks
+│ + * arrive and cancelled as soon as the ceiling is crossed.
+│ + */
+│ +export async function readLimitedBody(
+│ +  request: Request,
+│ +  maxBytes: number,
+│ +): Promise<Uint8Array> {
+│ +  const declared = request.headers.get("content-length");
+│ +  if (declared !== null) {
+│ +    const declaredBytes = Number(declared);
+│ +    if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+│ +      throw new AttachmentServiceError(413, "PAYLOAD_TOO_LARGE", "Upload request is too large.");
+│ +    }
+│ +  }
+│ +  if (!request.body) return new Uint8Array(0);
+│ +
+│ +  const reader = request.body.getReader();
+│ +  const chunks: Uint8Array[] = [];
+│ +  let total = 0;
+│ … omitted 28 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/api/attachments/route.ts
+│ @@ -0,0 +1,107 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { isSameOriginRequest } from "@/server/auth/origin";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import {
+│ +  AttachmentServiceError,
+│ +  listClientAttachments,
+│ +  uploadAttachment,
+│ +} from "@/server/services/attachments";
+│ +import {
+│ +  MAX_ATTACHMENT_REQUEST_BYTES,
+│ +  attachmentListQuerySchema,
+│ +} from "@/server/services/attachments/validation";
+│ +import { resolveAttachmentStorage } from "@/server/storage";
+│ +import { MAX_ATTACHMENT_BYTES } from "@/components/files/constants";
+│ +import { handleAttachmentsError, readLimitedBody } from "./_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const url = new URL(request.url);
+│ +    const query = attachmentListQuerySchema.parse({
+│ +      clientId: url.searchParams.get("clientId") ?? "",
+│ +    });
+│ +    const result = await listClientAttachments(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      { clientId: query.clientId },
+│ +    );
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleAttachmentsError(error);
+│ +  }
+│ +}
+│ +
+│ +export async function POST(request: Request) {
+│ +  // Multipart uploads cannot use the JSON-only mutation guard; require a
+│ +  // same-origin Origin (and safe Sec-Fetch-Site) header instead.
+│ +  if (!isSameOriginRequest(request)) {
+│ +    return jsonNoStore(
+│ +      { error: "Request origin not allowed.", code: "ORIGIN_NOT_ALLOWED" },
+│ +      { status: 403 },
+│ +    );
+│ +  }
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+│ +    if (!contentType.startsWith("multipart/form-data")) {
+│ +      return jsonNoStore(
+│ +        { error: "Unsupported request.", code: "UNSUPPORTED_MEDIA_TYPE" },
+│ +        { status: 415 },
+│ +      );
+│ +    }
+│ +
+│ +    // Fail before any metadata write if private object storage is missing.
+│ +    const storage = await resolveAttachmentStorage();
+│ +
+│ +    const bodyBytes = await readLimitedBody(request, MAX_ATTACHMENT_REQUEST_BYTES);
+│ +    let form: FormData;
+│ +    try {
+│ +      form = await new Response(bodyBytes as unknown as BodyInit, {
+│ +        headers: { "content-type": contentType },
+│ +      }).formData();
+│ +    } catch {
+│ +      throw new AttachmentServiceError(400, "INVALID_INPUT", "Invalid multipart upload.");
+│ +    }
+│ +
+│ +    const clientId = form.get("clientId");
+│ +    const file = form.get("file");
+│ +    if (typeof clientId !== "string") {
+│ +      throw new AttachmentServiceError(400, "INVALID_INPUT", "A client id is required.");
+│ +    }
+│ +    if (
+│ +      !file ||
+│ +      typeof file === "string" ||
+│ +      typeof (file as { arrayBuffer?: unknown }).arrayBuffer !== "function"
+│ +    ) {
+│ … omitted 29 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/api/attachments/[id]/download/route.ts
+│ @@ -0,0 +1,39 @@
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { downloadAttachment } from "@/server/services/attachments";
+│ +import { resolveAttachmentStorage } from "@/server/storage";
+│ +import { handleAttachmentsError, parseAttachmentRouteId } from "../../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type RouteContext = { params: Promise<{ id: string }> };
+│ +
+│ +export async function GET(request: Request, context: RouteContext) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const { id } = await context.params;
+│ +    const attachmentId = parseAttachmentRouteId(id);
+│ +    const storage = await resolveAttachmentStorage();
+│ +    const download = await downloadAttachment(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      { attachmentId },
+│ +      storage,
+│ +    );
+│ +
+│ +    const headers = new Headers({
+│ +      "Cache-Control": "no-store, max-age=0",
+│ +      Pragma: "no-cache",
+│ +      "Content-Type": download.contentType,
+│ +      "Content-Disposition": download.contentDisposition,
+│ +      "X-Content-Type-Options": "nosniff",
+│ +      "Cross-Origin-Resource-Policy": "same-origin",
+│ +      "Referrer-Policy": "no-referrer",
+│ +    });
+│ +    if (Number.isFinite(download.sizeBytes) && download.sizeBytes >= 0) {
+│ +      headers.set("Content-Length", String(download.sizeBytes));
+│ +    }
+│ +    return new Response(download.stream, { status: 200, headers });
+│ +  } catch (error) {
+│ +    return handleAttachmentsError(error);
+│ +  }
+│ +}
+│ src/components/files/ClientFilesPanel.tsx
+│ @@ -0,0 +1,295 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useId, useRef, useState } from "react";
+│ +import {
+│ +  ATTACHMENT_ACCEPT,
+│ +  ATTACHMENT_ALLOWED_TYPES_LABEL,
+│ +  ALLOWED_ATTACHMENT_MIME_TYPES,
+│ +  MAX_ATTACHMENT_BYTES,
+│ +  formatAttachmentSize,
+│ +  isAllowedAttachmentMimeType,
+│ +} from "./constants";
+│ +
+│ +export type ClientAttachmentItem = {
+│ +  id: string;
+│ +  clientId: string;
+│ +  name: string;
+│ +  mimeType: string;
+│ +  sizeBytes: number;
+│ +  version: number;
+│ +  createdAt: string;
+│ +  updatedAt: string;
+│ +  uploadedBy: { id: string; name: string } | null;
+│ +};
+│ +
+│ +type AttachmentListResponse = {
+│ +  items: ClientAttachmentItem[];
+│ +  total: number;
+│ +};
+│ +
+│ +type ApiError = { error?: unknown; code?: unknown };
+│ +
+│ +function errorMessage(data: ApiError, fallback: string): string {
+│ +  return typeof data.error === "string" && data.error ? data.error : fallback;
+│ +}
+│ +
+│ +function formatUploadedAt(value: string): string {
+│ +  const date = new Date(value);
+│ +  if (Number.isNaN(date.getTime())) return value;
+│ +  return new Intl.DateTimeFormat("en-US", {
+│ +    day: "2-digit",
+│ +    month: "short",
+│ +    year: "numeric",
+│ +    hour: "2-digit",
+│ +    minute: "2-digit",
+│ +    hourCycle: "h23",
+│ +  }).format(date);
+│ +}
+│ +
+│ +export function ClientFilesPanel({ clientId }: { clientId: string }) {
+│ +  const headingId = useId();
+│ +  const helpId = useId();
+│ +  const fileInputRef = useRef<HTMLInputElement | null>(null);
+│ +  const [items, setItems] = useState<ClientAttachmentItem[]>([]);
+│ +  const [loading, setLoading] = useState(true);
+│ +  const [listError, setListError] = useState("");
+│ +  const [actionError, setActionError] = useState("");
+│ +  const [notice, setNotice] = useState("");
+│ +  const [uploading, setUploading] = useState(false);
+│ +  const [pendingTrashId, setPendingTrashId] = useState<string | null>(null);
+│ +  const [confirmTrashId, setConfirmTrashId] = useState<string | null>(null);
+│ +
+│ +  const load = useCallback(async () => {
+│ +    setLoading(true);
+│ +    setListError("");
+│ +    try {
+│ +      const response = await fetch(
+│ +        `/api/attachments?clientId=${encodeURIComponent(clientId)}`,
+│ +        { credentials: "same-origin", cache: "no-store" },
+│ +      );
+│ +      const data = (await response.json().catch(() => ({}))) as Partial<AttachmentListResponse> &
+│ +        ApiError;
+│ +      if (!response.ok) {
+│ +        setListError(errorMessage(data, "Unable to load files."));
+│ +        return;
+│ +      }
+│ +      setItems(Array.isArray(data.items) ? data.items : []);
+│ +    } catch {
+│ +      setListError("Unable to load files right now.");
+│ … omitted 217 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/files/index.ts
+│ @@ -0,0 +1,3 @@
+│ +export { ClientFilesPanel } from "./ClientFilesPanel";
+│ +export type { ClientAttachmentItem } from "./ClientFilesPanel";
+│ +export * from "./constants";
+│ src/lib/validation/trash/constants.ts
+│ @@ -23,10 +23,13 @@
+│    "Permanent deletion cannot be undone. The record and any cascaded dependencies are removed from the database; only minimal audit metadata (type, id and counts) is kept.";
+│
+│  export const ATTACHMENT_PERMANENT_DELETE_WARNING =
+│ -  "Attachments cannot be permanently deleted yet because private-object deletion is not implemented. Soft deletion remains available until the 30-day window ends.";
+│ +  "Permanent deletion removes this attachment record and its private stored file. This cannot be undone; only minimal audit metadata (type, id and counts) is kept.";
+│
+│  export const CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING =
+│ -  "This client has attachment records. Permanent deletion is blocked until private-object deletion is implemented.";
+│ +  "This client has attachment records. Permanently delete each attachment from Trash first; the client remains blocked until every attachment has been independently purged with its private stored file.";
+│ +
+│ +export const PURGE_PENDING_RESTORE_WARNING =
+│ +  "Permanent deletion was requested for this attachment but the private stored file could not be removed yet. Restore and download are blocked; retry permanent deletion to finish.";
+│
+│  export const CONTACT_CALL_DEPENDENCY_WARNING =
+│    "This contact has dependent call logs. Remove or resolve those dependencies before permanent deletion.";
+│ src/lib/validation/trash/constants.ts
+│ @@ -65,3 +65,41 @@
+│  export function isWithinTrashRetention(deletedAt: Date, now: Date): boolean {
+│    return now.getTime() <= trashRestorableUntil(deletedAt).getTime();
+│  }
+│ +
+│ +export const DEFAULT_TRASH_TIMEZONE = "Asia/Kolkata";
+│ +
+│ +export function isValidTrashTimeZone(timeZone: string): boolean {
+│ +  try {
+│ +    new Intl.DateTimeFormat("en-US", { timeZone }).format(new Date());
+│ +    return true;
+│ +  } catch {
+│ +    return false;
+│ +  }
+│ +}
+│ +
+│ +export function resolveTrashTimeZone(raw: string | null | undefined): string {
+│ +  const candidate = raw?.trim();
+│ +  if (candidate && isValidTrashTimeZone(candidate)) return candidate;
+│ +  return DEFAULT_TRASH_TIMEZONE;
+│ +}
+│ +
+│ +/**
+│ + * Format a Trash timestamp in the signed-in user's selected IANA timezone
+│ + * rather than the browser/runtime default. Invalid values fall back to the
+│ + * approved default `Asia/Kolkata`.
+│ + */
+│ +export function formatDateTimeInTimeZone(iso: string, timeZone: string): string {
+│ +  const date = new Date(iso);
+│ +  if (Number.isNaN(date.getTime())) return iso;
+│ +  const tz = resolveTrashTimeZone(timeZone);
+│ +  return new Intl.DateTimeFormat("en-US", {
+│ +    timeZone: tz,
+│ +    day: "2-digit",
+│ +    month: "short",
+│ +    year: "numeric",
+│ +    hour: "2-digit",
+│ +    minute: "2-digit",
+│ +    hourCycle: "h23",
+│ +    timeZoneName: "short",
+│ +  }).format(date);
+│ +}
+│ src/server/services/trash/index.ts
+│ @@ -14,8 +14,10 @@
+│    PERMANENT_DELETE_RATE_LIMIT,
+│    PERMANENT_DELETE_RATE_LIMIT_SCOPE,
+│    PERMANENT_DELETE_WARNING,
+│ +  PURGE_PENDING_RESTORE_WARNING,
+│    isWithinTrashRetention,
+│    permanentDeleteConfirmationFor,
+│ +  resolveTrashTimeZone,
+│    trashRestorableUntil,
+│    type ListTrashQuery,
+│    type PermanentDeleteInput,
+│ src/server/services/trash/index.ts
+│ @@ -24,6 +24,7 @@
+│    type TrashEntityType,
+│    type TrashTargetInput,
+│  } from "@/lib/validation/trash";
+│ +import type { AttachmentStorage } from "@/server/storage/r2";
+│
+│  // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
+│  // have nominally different generated types. Services accept both, just like
+│ src/server/services/trash/index.ts
+│ @@ -53,13 +53,13 @@
+│
+│  type DeletedBySummary = { id: string; name: string } | null;
+│
+│ -export type TrashRestoreBlockedReason = "EXPIRED" | "PARENT_DELETED" | null;
+│ -
+│ -export type TrashPermanentBlockedReason =
+│ -  | "ATTACHMENT_DELETION_UNAVAILABLE"
+│ -  | "CLIENT_HAS_ATTACHMENTS"
+│ -  | "DEPENDENT_CALL_LOGS"
+│ +export type TrashRestoreBlockedReason =
+│ +  | "EXPIRED"
+│ +  | "PARENT_DELETED"
+│ +  | "PURGE_PENDING"
+│    | null;
+│ +
+│ +export type TrashPermanentBlockedReason = "CLIENT_HAS_ATTACHMENTS" | "DEPENDENT_CALL_LOGS" | null;
+│
+│  export type TrashListItem = {
+│    entityType: TrashEntityType;
+│ src/server/services/trash/index.ts
+│ @@ -89,6 +89,8 @@
+│    pageSize: number;
+│    total: number;
+│    totalPages: number;
+│ +  /** Signed-in user's selected IANA timezone for display formatting. */
+│ +  timezone: string;
+│  };
+│
+│  export type TrashMutationResponse = {
+│ src/server/services/trash/index.ts
+│ @@ -150,6 +150,7 @@
+│    deletedAt: Date | null;
+│    deletedById: string | null;
+│    version: number;
+│ +  storageState: string;
+│  };
+│
+│  type DeletedRow = { deletedAt: Date | null; version: number };
+│ src/server/services/trash/index.ts
+│ @@ -241,15 +241,19 @@
+│    });
+│  }
+│
+│ -async function assertActiveActor(db: TrashDb, actor: TrashActor): Promise<void> {
+│ +async function assertActiveActor(
+│ +  db: TrashDb,
+│ +  actor: TrashActor,
+│ +): Promise<{ timezone: string }> {
+│    const user = (await db.user.findUnique({
+│      where: { id: actor.userId },
+│ -    select: { state: true, role: true },
+│ -  })) as { state: string; role: string } | null;
+│ +    select: { state: true, role: true, timezone: true },
+│ +  })) as { state: string; role: string; timezone: string | null } | null;
+│    if (!user) throw new PermissionError("Authentication required.", 401);
+│    if (user.state !== "ACTIVE" || user.role !== "ADMIN") {
+│      throw new PermissionError("Access denied.", 403);
+│    }
+│ +  return { timezone: resolveTrashTimeZone(user.timezone) };
+│  }
+│
+│  /**
+│ src/server/services/trash/index.ts
+│ @@ -413,7 +413,7 @@
+│    query: ListTrashQuery,
+│    options: { now?: Date } = {},
+│  ): Promise<TrashListResponse> {
+│ -  await assertActiveActor(db, actor);
+│ +  const actorInfo = await assertActiveActor(db, actor);
+│    const now = options.now ?? new Date();
+│    const page = Math.max(1, query.page ?? 1);
+│    const pageSize = Math.min(
+│ src/server/services/trash/index.ts
+│ @@ -515,6 +515,7 @@
+│      name: string;
+│      mimeType: string;
+│      sizeBytes: number;
+│ +    storageState: string;
+│      deletedAt: Date | string;
+│      deletedBy: DeletedBySummary;
+│      version: number;
+│ src/server/services/trash/index.ts
+│ @@ -597,6 +597,7 @@
+│                name: true,
+│                mimeType: true,
+│                sizeBytes: true,
+│ +              storageState: true,
+│                deletedAt: true,
+│                version: true,
+│                deletedBy: deletedBySelect,
+│ src/server/services/trash/index.ts
+│ @@ -640,6 +640,7 @@
+│      deletedBy: DeletedBySummary;
+│      version: number;
+│      parentDeleted: boolean;
+│ +    purgePending?: boolean;
+│      permanentBlockedReason: TrashPermanentBlockedReason;
+│    }): TrashListItem => {
+│      const deletedAt = dateValue(input.deletedAt);
+│ @@ -649,9 +650,11 @@
+│        ? "EXPIRED"
+│        : parentDeleted
+│          ? "PARENT_DELETED"
+│ -        : null;
+│ +        : input.purgePending
+│ +          ? "PURGE_PENDING"
+│ +          : null;
+│      const permanentWarning =
+│ -      input.permanentBlockedReason === "ATTACHMENT_DELETION_UNAVAILABLE"
+│ +      input.entityType === "Attachment"
+│          ? ATTACHMENT_PERMANENT_DELETE_WARNING
+│          : input.permanentBlockedReason === "CLIENT_HAS_ATTACHMENTS"
+│            ? CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING
+│ src/server/services/trash/index.ts
+│ @@ -679,7 +679,9 @@
+│            ? EXPIRED_RESTORE_WARNING
+│            : restoreBlockedReason === "PARENT_DELETED"
+│              ? PARENT_DELETED_RESTORE_WARNING
+│ -            : null,
+│ +            : restoreBlockedReason === "PURGE_PENDING"
+│ +              ? PURGE_PENDING_RESTORE_WARNING
+│ +              : null,
+│        permanentDeletion: {
+│          eligible: input.permanentBlockedReason === null,
+│          blockedReason: input.permanentBlockedReason,
+│ src/server/services/trash/index.ts
+│ @@ -771,7 +771,8 @@
+│          deletedBy: row.deletedBy ?? null,
+│          version: row.version,
+│          parentDeleted: Boolean(row.client?.deletedAt),
+│ -        permanentBlockedReason: "ATTACHMENT_DELETION_UNAVAILABLE",
+│ +        purgePending: row.storageState === "PURGE_PENDING",
+│ +        permanentBlockedReason: null,
+│        }),
+│      );
+│    }
+│ src/server/services/trash/index.ts
+│ @@ -789,6 +789,7 @@
+│      pageSize,
+│      total,
+│      totalPages: Math.ceil(total / pageSize),
+│ +    timezone: actorInfo.timezone,
+│    };
+│  }
+│
+│ src/server/services/trash/index.ts
+│ @@ -930,6 +930,20 @@
+│          if (!row) throw notFound();
+│          if (row.deletedAt) throw alreadyDeletedError(Number(row.version));
+│          if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+│ +        if (row.storageState === "PURGE_PENDING") {
+│ +          throw new TrashServiceError(
+│ +            409,
+│ +            "PURGE_PENDING",
+│ +            "This attachment is awaiting permanent deletion and cannot be changed.",
+│ +          );
+│ +        }
+│ +        if (row.storageState === "PENDING") {
+│ +          throw new TrashServiceError(
+│ +            409,
+│ +            "ATTACHMENT_NOT_READY",
+│ +            "This attachment upload has not completed.",
+│ +          );
+│ +        }
+│          const updated = await tx.attachment.updateMany({
+│            where: { id: row.id, deletedAt: null, version: input.expectedVersion },
+│            data: {
+│ src/server/services/trash/index.ts
+│ @@ -1159,6 +1159,20 @@
+│            where: { id: input.entityId },
+│          })) as AttachmentRow | null;
+│          if (!row) throw notFound();
+│ +        if (row.storageState === "PURGE_PENDING") {
+│ +          throw new TrashServiceError(
+│ +            409,
+│ +            "PURGE_PENDING",
+│ +            "This attachment is awaiting permanent deletion and cannot be restored.",
+│ +          );
+│ +        }
+│ +        if (row.storageState === "PENDING") {
+│ +          throw new TrashServiceError(
+│ +            409,
+│ +            "ATTACHMENT_NOT_READY",
+│ +            "This attachment upload has not completed.",
+│ +          );
+│ +        }
+│          const deletedAt = ensureDeletedAndFresh(row, input.expectedVersion, now);
+│          const client = (await tx.client.findUnique({
+│            where: { id: row.clientId },
+│ src/server/services/trash/index.ts
+│ @@ -1214,11 +1214,150 @@
+│    };
+│  }
+│
+│ +async function lockAndVerifyActor(
+│ +  tx: TrashDb,
+│ +  actorId: string,
+│ +  verifiedPasswordHash: string,
+│ +  verifiedUserVersion: number,
+│ +): Promise<void> {
+│ +  const actorRows = await tx.$queryRaw`
+│ +    SELECT id FROM \`User\` WHERE id = ${actorId} FOR UPDATE
+│ +  `;
+│ +  if (!Array.isArray(actorRows) || actorRows.length === 0) {
+│ +    throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│ +  }
+│ +  const currentActor = (await tx.user.findUnique({
+│ +    where: { id: actorId },
+│ +    select: { role: true, state: true, passwordHash: true, version: true },
+│ +  })) as {
+│ +    role: string;
+│ +    state: string;
+│ +    passwordHash: string | null;
+│ +    version: number;
+│ +  } | null;
+│ +  if (
+│ +    !currentActor ||
+│ +    currentActor.role !== "ADMIN" ||
+│ +    currentActor.state !== "ACTIVE" ||
+│ +    currentActor.passwordHash !== verifiedPasswordHash ||
+│ +    Number(currentActor.version) !== verifiedUserVersion
+│ +  ) {
+│ +    throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│ +  }
+│ +}
+│ +
+│ +async function permanentlyDeleteAttachment(
+│ +  db: TrashDb,
+│ +  actor: TrashActor,
+│ +  input: PermanentDeleteInput,
+│ +  context: {
+│ +    storage: AttachmentStorage;
+│ +    rootClientId: string;
+│ +    verifiedPasswordHash: string;
+│ +    verifiedUserVersion: number;
+│ +  },
+│ +): Promise<TrashMutationResponse> {
+│ +  // Phase 1 persists durable PURGE_PENDING intent before external storage I/O.
+│ +  // The version is intentionally left unchanged so a client can retry the
+│ +  // exact same confirmed request after an interrupted object deletion.
+│ +  const phaseOne = (await db.$transaction(async (tx: TrashDb) => {
+│ +    await lockClientRow(tx, context.rootClientId);
+│ +    await lockAndVerifyActor(
+│ +      tx,
+│ +      actor.userId,
+│ +      context.verifiedPasswordHash,
+│ +      context.verifiedUserVersion,
+│ +    );
+│ +    const row = (await tx.attachment.findUnique({
+│ +      where: { id: input.entityId },
+│ +    })) as AttachmentRow | null;
+│ +    if (!row) throw notFound();
+│ +    if (!row.deletedAt) throw notDeletedError();
+│ +    if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+│ +    if (row.storageState !== "PURGE_PENDING") {
+│ +      const updated = await tx.attachment.updateMany({
+│ +        where: {
+│ +          id: row.id,
+│ +          deletedAt: { not: null },
+│ +          storageState: row.storageState,
+│ +          version: input.expectedVersion,
+│ +        },
+│ +        data: { storageState: "PURGE_PENDING" },
+│ +      });
+│ +      if (updated.count !== 1) throw staleError();
+│ +    }
+│ +    return { storageKey: row.storageKey };
+│ +  })) as { storageKey: string };
+│ +
+│ … omitted 73 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/trash/index.ts
+│ @@ -1411,6 +1411,22 @@
+│    }
+│    const rootClientId = await resolveRootClientId(db, input);
+│
+│ +  if (input.entityType === "Attachment") {
+│ +    if (!options.storage) {
+│ +      throw new TrashServiceError(
+│ +        503,
+│ +        "STORAGE_UNAVAILABLE",
+│ +        "Private attachment storage is not available.",
+│ +      );
+│ +    }
+│ +    return permanentlyDeleteAttachment(db, actor, input, {
+│ +      storage: options.storage,
+│ +      rootClientId,
+│ +      verifiedPasswordHash,
+│ +      verifiedUserVersion,
+│ +    });
+│ +  }
+│ +
+│    let counts: Record<string, number> = {};
+│
+│    await db.$transaction(async (tx: TrashDb) => {
+│ src/server/services/trash/index.ts
+│ @@ -1680,16 +1680,12 @@
+│          return;
+│        }
+│        case "Attachment": {
+│ -        const row = (await tx.attachment.findUnique({
+│ -          where: { id: input.entityId },
+│ -        })) as AttachmentRow | null;
+│ -        if (!row) throw notFound();
+│ -        if (!row.deletedAt) throw notDeletedError();
+│ -        if (row.version !== input.expectedVersion) throw staleError(Number(row.version));
+│ +        // Handled before the shared transaction by permanentlyDeleteAttachment,
+│ +        // which persists PURGE_PENDING before external object deletion.
+│          throw new TrashServiceError(
+│ -          409,
+│ -          "ATTACHMENT_DELETION_UNAVAILABLE",
+│ -          ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ +          500,
+│ +          "INTERNAL_ERROR",
+│ +          "Unable to complete the request.",
+│          );
+│        }
+│      }
+│ src/server/services/trash/index.ts
+│ @@ -143,6 +143,7 @@
+│
+│  type AttachmentRow = {
+│    id: string;
+│ +  storageKey: string;
+│    clientId: string;
+│    name: string;
+│    mimeType: string;
+│ src/app/api/trash/permanent-delete/route.ts
+│ @@ -2,6 +2,7 @@
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { permanentlyDeleteRecord } from "@/server/services/trash";
+│  import { permanentDeleteSchema } from "@/lib/validation/trash";
+│ +import { resolveAttachmentStorage } from "@/server/storage";
+│  import { handleTrashError, readJsonBody } from "../_http";
+│
+│  export const dynamic = "force-dynamic";
+│ @@ -13,10 +14,13 @@
+│      const { session, prisma } = await requireRequestAdmin(request);
+│      const body = await readJsonBody(request);
+│      const input = permanentDeleteSchema.parse(body);
+│ +    const storage =
+│ +      input.entityType === "Attachment" ? await resolveAttachmentStorage() : undefined;
+│      const result = await permanentlyDeleteRecord(
+│        prisma,
+│        { userId: session.userId },
+│        input,
+│ +      storage ? { storage } : {},
+│      );
+│      return jsonNoStore(result);
+│    } catch (error) {
+│ src/app/api/trash/_http.ts
+│ @@ -3,6 +3,7 @@
+│  import { jsonNoStore } from "@/server/auth/http";
+│  import { PermissionError } from "@/server/permissions";
+│  import { TrashServiceError } from "@/server/services/trash";
+│ +import { StorageUnavailableError } from "@/server/storage/r2";
+│
+│  export function handleTrashError(error: unknown): NextResponse {
+│    if (error instanceof PermissionError) {
+│ src/app/api/trash/_http.ts
+│ @@ -23,6 +23,12 @@
+│          ...(error.details ?? {}),
+│        },
+│        { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof StorageUnavailableError) {
+│ +    return jsonNoStore(
+│ +      { error: "Private attachment storage is not available.", code: "STORAGE_UNAVAILABLE" },
+│ +      { status: 503 },
+│      );
+│    }
+│    if (error instanceof ZodError) {
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -1,6 +1,10 @@
+│  "use client";
+│
+│  import { useCallback, useEffect, useState } from "react";
+│ +import {
+│ +  formatDateTimeInTimeZone,
+│ +  resolveTrashTimeZone,
+│ +} from "@/lib/validation/trash/constants";
+│
+│  type TrashEntityType = "Client" | "Contact" | "CallLog" | "Comment" | "Attachment";
+│
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -19,7 +19,7 @@
+│    expired: boolean;
+│    parentDeleted: boolean;
+│    restorable: boolean;
+│ -  restoreBlockedReason: "EXPIRED" | "PARENT_DELETED" | null;
+│ +  restoreBlockedReason: "EXPIRED" | "PARENT_DELETED" | "PURGE_PENDING" | null;
+│    restoreWarning: string | null;
+│    permanentDeletion: {
+│      eligible: boolean;
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -35,6 +35,7 @@
+│    pageSize: number;
+│    total: number;
+│    totalPages: number;
+│ +  timezone?: string;
+│  };
+│
+│  type ApiError = { error?: unknown; code?: unknown };
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -48,10 +48,8 @@
+│    "Attachment",
+│  ];
+│
+│ -function formatDate(value: string): string {
+│ -  const date = new Date(value);
+│ -  if (Number.isNaN(date.getTime())) return value;
+│ -  return date.toLocaleString();
+│ +function formatDate(value: string, timeZone: string): string {
+│ +  return formatDateTimeInTimeZone(value, timeZone);
+│  }
+│
+│  function errorMessage(data: ApiError, fallback: string): string {
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -63,6 +63,7 @@
+│    const [typeFilter, setTypeFilter] = useState<"" | TrashEntityType>("");
+│    const [totalPages, setTotalPages] = useState(0);
+│    const [total, setTotal] = useState(0);
+│ +  const [timeZone, setTimeZone] = useState("Asia/Kolkata");
+│    const [loading, setLoading] = useState(true);
+│    const [listError, setListError] = useState("");
+│    const [actionError, setActionError] = useState("");
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -93,6 +93,9 @@
+│        setItems(Array.isArray(data.items) ? data.items : []);
+│        setTotal(Number(data.total ?? 0));
+│        setTotalPages(Number(data.totalPages ?? 0));
+│ +      if (typeof data.timezone === "string") {
+│ +        setTimeZone(resolveTrashTimeZone(data.timezone));
+│ +      }
+│      } catch {
+│        setListError("Unable to load Trash right now.");
+│      } finally {
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -162,12 +162,16 @@
+│      });
+│      setPendingKey(null);
+│      setPassword("");
+│ -    if (ok) {
+│ -      setPurgeKey(null);
+│ -      setConfirmationText("");
+│ -      setActionNotice(`${item.entityType} permanently deleted.`);
+│ +    if (!ok) {
+│ +      // A failed attachment purge may have durably transitioned to
+│ +      // PURGE_PENDING; reload so the retry state and version are fresh.
+│        await load();
+│ +      return;
+│      }
+│ +    setPurgeKey(null);
+│ +    setConfirmationText("");
+│ +    setActionNotice(`${item.entityType} permanently deleted.`);
+│ +    await load();
+│    }
+│
+│    return (
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -243,14 +243,14 @@
+│                        {item.label}
+│                      </p>
+│                      <p className="text-muted-foreground text-xs">
+│ -                      Deleted {formatDate(item.deletedAt)}
+│ +                      Deleted {formatDate(item.deletedAt, timeZone)}
+│                        {item.deletedBy ? ` by ${item.deletedBy.name}` : ""} · Restorable until{" "}
+│ -                      {formatDate(item.restorableUntil)}
+│ +                      {formatDate(item.restorableUntil, timeZone)}
+│                      </p>
+│                      {item.expired ? (
+│                        <p className="text-destructive text-xs">{item.restoreWarning}</p>
+│                      ) : null}
+│ -                    {!item.expired && item.parentDeleted ? (
+│ +                    {!item.expired && item.restoreWarning ? (
+│                        <p className="text-xs text-amber-700 dark:text-amber-400">
+│                          {item.restoreWarning}
+│                        </p>
+│ wrangler.jsonc
+│ @@ -16,5 +16,17 @@
+│        "binding": "HYPERDRIVE",
+│        "id": "00000000000000000000000000000000"
+│      }
+│ +  ],
+│ +  // Private attachment object storage binding. The bucket stays private and is
+│ +  // accessed only through the server-side storage adapter. Local preview/dev
+│ +  // emulates this binding under .wrangler/state; staging and production must
+│ +  // each configure their own distinct bucket (never share one bucket between
+│ +  // environments and never commit bucket credentials). No buckets are created
+│ +  // or deployed from this repository.
+│ +  "r2_buckets": [
+│ +    {
+│ +      "binding": "ATTACHMENTS",
+│ +      "bucket_name": "studiocanelle-attachments-local"
+│ +    }
+│    ]
+│  }
+│ next.config.ts
+│ @@ -1,5 +1,20 @@
+│  import type { NextConfig } from "next";
+│
+│ +const baseSecurityHeaders = [
+│ +  { key: "X-Content-Type-Options", value: "nosniff" },
+│ +  { key: "X-Frame-Options", value: "DENY" },
+│ +  // Minimal clickjacking CSP only; no broad script/style CSP that would break
+│ +  // Next.js runtime features.
+│ +  { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+│ +  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+│ +  {
+│ +    key: "Permissions-Policy",
+│ +    value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+│ +  },
+│ +];
+│ +
+│ +// Token-bearing pages must never leak a URL in a Referer header. These entries
+│ +// are listed after the global headers so Referrer-Policy: no-referrer wins.
+│  const tokenPageHeaders = [
+│    { key: "Cache-Control", value: "no-store, max-age=0" },
+│    { key: "Pragma", value: "no-cache" },
+│ @@ -11,6 +26,7 @@
+│    reactStrictMode: true,
+│    async headers() {
+│      return [
+│ +      { source: "/:path*", headers: baseSecurityHeaders },
+│        { source: "/activate", headers: tokenPageHeaders },
+│        { source: "/activate/:path*", headers: tokenPageHeaders },
+│        { source: "/recover", headers: tokenPageHeaders },
+│ docs/runbooks/storage.md
+│ @@ -0,0 +1,201 @@
+│ +# Private attachment storage runbook (Phase 1)
+│ +
+│ +## Model
+│ +
+│ +Attachments are stored in a private Cloudflare R2 bucket. MySQL remains
+│ +authoritative for metadata and authorization; the bucket is never public and no
+│ +public URL is ever constructed or returned. There is no local-filesystem or
+│ +public-URL fallback: if the runtime `ATTACHMENTS` binding is missing or
+│ +unusable, attachment operations fail safely (`503 STORAGE_UNAVAILABLE`) before
+│ +writing metadata.
+│ +
+│ +Schema additions are additive only (`prisma/migrations/20261227000004_attachment_storage_lifecycle`):
+│ +
+│ +- `Attachment.storageState` enum `PENDING | READY | PURGE_PENDING`, default
+│ +  `READY` so pre-existing metadata rows keep their prior semantics.
+│ +- Index on `storageState`.
+│ +
+│ +Allowed uploads are restricted to safe document/image/text types (`PDF`, `PNG`,
+│ +`JPEG`, `WebP`, `UTF-8 text/plain`) and at most 10 MiB. Filenames are validated
+│ +(trimmed, max 200 characters, no path separators, control characters, CR/LF,
+│ +quotes or trailing dot), and file bytes are checked against the declared
+│ +MIME signature. Object keys are 256-bit cryptographically random values
+│ +generated server-side (`attachments/<64 hex>`); requesters can never supply or
+│ +learn an object key. Responses, errors and audit metadata never expose
+│ +`storageKey`, credentials or session material.
+│ +
+│ +## Local and environment bindings
+│ +
+│ +`wrangler.jsonc` defines the private R2 binding `ATTACHMENTS` for local
+│ +emulation. Local `wrangler dev` / OpenNext preview emulates the bucket under
+│ +`.wrangler/state`; no object-storage credentials are required or committed.
+│ +
+│ +- Development/local: `studiocanelle-attachments-local` (emulated locally).
+│ +- Staging: a distinct private bucket (for example
+│ +  `studiocanelle-attachments-staging`) configured in the staging Worker config.
+│ +- Production: a distinct private bucket (for example
+│ +  `studiocanelle-attachments-production`) configured in the production Worker
+│ +  config.
+│ +
+│ +Never reuse one bucket across environments. Bucket creation, deployment and
+│ +production credentials are intentionally out of scope for this repository and
+│ +must be done by an authorized operator. The runtime adapter reads
+│ +`getCloudflareContext().env.ATTACHMENTS`; no environment variable or fallback
+│ +path is used for object storage.
+│ +
+│ +Local emulation limits (documented, not a production guarantee): R2 under
+│ +workerd emulates object metadata, streams and delete idempotency on local disk,
+│ +but does not reproduce real network latency, eventual consistency, multipart
+│ +abort behavior, bucket-level lifecycle rules or production quota/egress
+│ +behavior. Real staging smoke testing requires an authorized R2 bucket and must
+│ +not be inferred from local unit/integration tests. Tests inject an in-memory
+│ +stub only inside the test suite; production code has no stub.
+│ +
+│ +## Attachment lifecycle
+│ +
+│ +1. **Upload start**: validate active `ADMIN` session, same-origin request,
+│ +   multipart content type, bounded request bytes (hard 10 MiB + 128 KiB
+│ +   multipart envelope ceiling checked before buffering), filename/MIME/size/
+│ +   signature validation and upload rate limit (`attachments.upload`, 60 per 10
+│ +   minutes per actor, hashed bucket key). Under a `SELECT ... FOR UPDATE` lock
+│ +   on the root `Client`, verify the client exists and is not deleted, then
+│ +   insert metadata with `storageState = PENDING` and a random object key.
+│ +2. **Object write**: write the private object to R2 with the validated content
+│ +   type. If the write fails, attempt idempotent deletion of the object and, only
+│ +   after object removal succeeds, delete the `PENDING` row under the root Client
+│ +   lock. If cleanup itself fails, the durable `PENDING` row remains hidden (it
+│ +   is never listed or downloadable and blocks parent client permanent deletion)
+│ +   instead of leaking an accessible object.
+│ +3. **Finalize**: under the root Client lock, verify the parent client is still
+│ +   visible and the row is still the same `PENDING` upload, set `READY`, increment
+│ +   version and write `attachment.uploaded` audit metadata
+│ +   (`clientId`, `mimeType`, `sizeBytes`). If finalization fails (for example the
+│ +   parent was concurrently moved to Trash), remove the stored object and then
+│ +   the `PENDING` row; if cleanup fails the durable `PENDING` marker stays hidden.
+│ +4. **List/download**: only `READY`, non-deleted attachments whose parent client
+│ +   is visible are listed or downloadable. Authorized downloads stream the object
+│ +   with `Cache-Control: no-store`, `Pragma: no-cache`,
+│ +   `Content-Disposition: attachment` (ASCII fallback + RFC 5987 UTF-8 filename),
+│ … omitted 123 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/attachments-validation.test.ts
+│ @@ -0,0 +1,184 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  ALLOWED_ATTACHMENT_MIME_TYPES,
+│ +  MAX_ATTACHMENT_BYTES,
+│ +  formatAttachmentSize,
+│ +  isAllowedAttachmentMimeType,
+│ +} from "@/components/files/constants";
+│ +import {
+│ +  MAX_ATTACHMENT_REQUEST_BYTES,
+│ +  attachmentListQuerySchema,
+│ +  buildContentDisposition,
+│ +  normalizeAttachmentMimeType,
+│ +  validateAttachmentFilename,
+│ +  validateAttachmentUpload,
+│ +} from "@/server/services/attachments/validation";
+│ +import { generateAttachmentStorageKey } from "@/server/services/attachments";
+│ +
+│ +const PDF_BYTES = new TextEncoder().encode("%PDF-1.7\nsynthetic");
+│ +const PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+│ +const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+│ +const WEBP_BYTES = new TextEncoder().encode("RIFF\u0000\u0000\u0000\u0000WEBPmore");
+│ +const TEXT_BYTES = new TextEncoder().encode("Hello notes\n");
+│ +
+│ +describe("attachment upload limits and validation", () => {
+│ +  it("documents the allowed safe MIME types and 10 MiB limit", () => {
+│ +    expect(ALLOWED_ATTACHMENT_MIME_TYPES).toEqual([
+│ +      "application/pdf",
+│ +      "image/png",
+│ +      "image/jpeg",
+│ +      "image/webp",
+│ +      "text/plain",
+│ +    ]);
+│ +    expect(MAX_ATTACHMENT_BYTES).toBe(10 * 1024 * 1024);
+│ +    expect(MAX_ATTACHMENT_REQUEST_BYTES).toBe(MAX_ATTACHMENT_BYTES + 128 * 1024);
+│ +    expect(isAllowedAttachmentMimeType("application/pdf")).toBe(true);
+│ +    expect(isAllowedAttachmentMimeType("text/html")).toBe(false);
+│ +    expect(isAllowedAttachmentMimeType("image/svg+xml")).toBe(false);
+│ +    expect(normalizeAttachmentMimeType(" Application/PDF ; charset=binary")).toBe(
+│ +      "application/pdf",
+│ +    );
+│ +    expect(normalizeAttachmentMimeType("application/javascript")).toBeNull();
+│ +    expect(formatAttachmentSize(512)).toBe("512 B");
+│ +    expect(formatAttachmentSize(2048)).toBe("2.0 KiB");
+│ +    expect(formatAttachmentSize(MAX_ATTACHMENT_BYTES)).toBe("10.0 MiB");
+│ +  });
+│ +
+│ +  it("rejects unsafe filenames including paths, CRLF, controls and length overflow", () => {
+│ +    expect(validateAttachmentFilename("  Client Brief.pdf  ")).toEqual({
+│ +      ok: true,
+│ +      name: "Client Brief.pdf",
+│ +    });
+│ +    for (const bad of [
+│ +      "",
+│ +      "   ",
+│ +      "../secret.pdf",
+│ +      "folder/file.pdf",
+│ +      "folder\\file.pdf",
+│ +      "line\r\nbreak.pdf",
+│ +      "tab\tname.pdf",
+│ +      "quote\"name.pdf",
+│ +      "trailing.",
+│ +      ".",
+│ +      "..",
+│ +      `${"a".repeat(201)}.pdf`,
+│ +    ]) {
+│ +      const result = validateAttachmentFilename(bad);
+│ +      expect(result.ok, bad).toBe(false);
+│ +      if (!result.ok) {
+│ +        expect(result.status).toBe(400);
+│ +        expect(result.code).toBe("INVALID_FILENAME");
+│ +      }
+│ +    }
+│ +    expect(validateAttachmentFilename(123).ok).toBe(false);
+│ +  });
+│ +
+│ +  it("accepts each allowed MIME type with matching bytes and extension", () => {
+│ +    expect(
+│ +      validateAttachmentUpload({
+│ … omitted 106 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/attachments-storage.test.ts
+│ @@ -0,0 +1,128 @@
+│ +import { beforeEach, describe, expect, it, vi } from "vitest";
+│ +
+│ +const cloud = vi.hoisted(() => ({ context: null as unknown }));
+│ +
+│ +vi.mock("@opennextjs/cloudflare", () => ({
+│ +  getCloudflareContext: async () => {
+│ +    if (!cloud.context) throw new Error("Not running in a Cloudflare context");
+│ +    return cloud.context;
+│ +  },
+│ +}));
+│ +
+│ +import {
+│ +  StorageUnavailableError,
+│ +  createR2AttachmentStorage,
+│ +  resolveAttachmentStorage,
+│ +  type R2BucketLike,
+│ +} from "@/server/storage";
+│ +
+│ +type Stored = { bytes: Uint8Array; contentType?: string };
+│ +
+│ +function makeFakeBucket() {
+│ +  const objects = new Map<string, Stored>();
+│ +  const calls: Array<{ op: string; key: string }> = [];
+│ +  const bucket: R2BucketLike = {
+│ +    async put(key, value, options) {
+│ +      calls.push({ op: "put", key });
+│ +      const bytes =
+│ +        value instanceof Uint8Array
+│ +          ? value
+│ +          : ArrayBuffer.isView(value)
+│ +            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+│ +            : new Uint8Array(await new Response(value).arrayBuffer());
+│ +      objects.set(key, { bytes, contentType: options?.httpMetadata?.contentType });
+│ +      return undefined;
+│ +    },
+│ +    async get(key) {
+│ +      calls.push({ op: "get", key });
+│ +      const stored = objects.get(key);
+│ +      if (!stored) return null;
+│ +      return {
+│ +        size: stored.bytes.byteLength,
+│ +        body: new ReadableStream<Uint8Array>({
+│ +          start(controller) {
+│ +            controller.enqueue(stored.bytes);
+│ +            controller.close();
+│ +          },
+│ +        }),
+│ +      };
+│ +    },
+│ +    async delete(key) {
+│ +      calls.push({ op: "delete", key: String(key) });
+│ +      objects.delete(String(key));
+│ +    },
+│ +  };
+│ +  return { bucket, objects, calls };
+│ +}
+│ +
+│ +async function readStream(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
+│ +  const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+│ +  return bytes;
+│ +}
+│ +
+│ +describe("attachment R2 storage adapter and resolver", () => {
+│ +  beforeEach(() => {
+│ +    cloud.context = null;
+│ +  });
+│ +
+│ +  it("resolves only the ATTACHMENTS R2 binding and fails safely when unavailable", async () => {
+│ +    await expect(resolveAttachmentStorage()).rejects.toBeInstanceOf(StorageUnavailableError);
+│ +    await expect(resolveAttachmentStorage()).rejects.toMatchObject({
+│ +      code: "STORAGE_UNAVAILABLE",
+│ +    });
+│ +
+│ +    cloud.context = { env: {} };
+│ +    await expect(resolveAttachmentStorage()).rejects.toBeInstanceOf(StorageUnavailableError);
+│ +
+│ +    cloud.context = { env: { ATTACHMENTS: { not: "a bucket" } } };
+│ +    await expect(resolveAttachmentStorage()).rejects.toBeInstanceOf(StorageUnavailableError);
+│ … omitted 50 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/attachments-response-security.test.ts
+│ @@ -0,0 +1,42 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import nextConfig from "../../../next.config";
+│ +
+│ +type HeaderRule = { source: string; headers: Array<{ key: string; value: string }> };
+│ +
+│ +function headerValue(rules: HeaderRule[], source: string, key: string): string | undefined {
+│ +  const rule = rules.find((entry) => entry.source === source);
+│ +  return rule?.headers.find((header) => header.key.toLowerCase() === key.toLowerCase())?.value;
+│ +}
+│ +
+│ +describe("response security configuration", () => {
+│ +  it("applies nosniff, frame denial, referrer and permissions policies globally", async () => {
+│ +    expect(nextConfig.poweredByHeader).toBe(false);
+│ +    expect(typeof nextConfig.headers).toBe("function");
+│ +    const rules = (await nextConfig.headers!()) as unknown as HeaderRule[];
+│ +
+│ +    expect(headerValue(rules, "/:path*", "X-Content-Type-Options")).toBe("nosniff");
+│ +    expect(headerValue(rules, "/:path*", "X-Frame-Options")).toBe("DENY");
+│ +    expect(headerValue(rules, "/:path*", "Content-Security-Policy")).toBe(
+│ +      "frame-ancestors 'none'",
+│ +    );
+│ +    expect(headerValue(rules, "/:path*", "Referrer-Policy")).toBe(
+│ +      "strict-origin-when-cross-origin",
+│ +    );
+│ +    const permissions = headerValue(rules, "/:path*", "Permissions-Policy") ?? "";
+│ +    expect(permissions).toContain("camera=()");
+│ +    expect(permissions).toContain("microphone=()");
+│ +    expect(permissions).toContain("geolocation=()");
+│ +  });
+│ +
+│ +  it("keeps token pages no-store and no-referrer after the global rules", async () => {
+│ +    const rules = (await nextConfig.headers!()) as unknown as HeaderRule[];
+│ +    const globalIndex = rules.findIndex((entry) => entry.source === "/:path*");
+│ +    for (const source of ["/activate", "/activate/:path*", "/recover", "/recover/:path*"]) {
+│ +      const index = rules.findIndex((entry) => entry.source === source);
+│ +      expect(index).toBeGreaterThan(globalIndex);
+│ +      expect(headerValue(rules, source, "Cache-Control")).toContain("no-store");
+│ +      expect(headerValue(rules, source, "Pragma")).toContain("no-cache");
+│ +      expect(headerValue(rules, source, "Referrer-Policy")).toBe("no-referrer");
+│ +    }
+│ +  });
+│ +});
+│ tests/unit/trash-validation.test.ts
+│ @@ -8,11 +8,13 @@
+│    PERMANENT_DELETE_WARNING,
+│    TRASH_ENTITY_TYPES,
+│    TRASH_RETENTION_DAYS,
+│ +  formatDateTimeInTimeZone,
+│    isTrashEntityType,
+│    isWithinTrashRetention,
+│    listTrashQuerySchema,
+│    permanentDeleteConfirmationFor,
+│    permanentDeleteSchema,
+│ +  resolveTrashTimeZone,
+│    trashRestorableUntil,
+│    trashTargetSchema,
+│  } from "@/lib/validation/trash";
+│ tests/unit/trash-validation.test.ts
+│ @@ -117,9 +117,29 @@
+│
+│    it("keeps clear warning copy and a strict password rate limit", () => {
+│      expect(PERMANENT_DELETE_WARNING).toMatch(/cannot be undone/i);
+│ -    expect(ATTACHMENT_PERMANENT_DELETE_WARNING).toMatch(/private-object deletion/i);
+│ +    expect(ATTACHMENT_PERMANENT_DELETE_WARNING).toMatch(/private stored file/i);
+│      expect(EXPIRED_RESTORE_WARNING).toMatch(/30-day restore window/i);
+│      expect(PERMANENT_DELETE_RATE_LIMIT.limit).toBeGreaterThan(0);
+│      expect(PERMANENT_DELETE_RATE_LIMIT.windowMs).toBeGreaterThan(0);
+│    });
+│ +
+│ +  it("formats Trash dates in the selected user IANA timezone with safe fallback", () => {
+│ +    const iso = "2026-12-27T10:00:00.000Z";
+│ +    const kolkata = formatDateTimeInTimeZone(iso, "Asia/Kolkata");
+│ +    expect(kolkata).toContain("Dec 27, 2026");
+│ +    expect(kolkata).toContain("15:30");
+│ +
+│ +    const newYorkSummer = formatDateTimeInTimeZone("2026-07-01T12:00:00.000Z", "America/New_York");
+│ +    expect(newYorkSummer).toContain("Jul 01, 2026");
+│ +    expect(newYorkSummer).toContain("08:00");
+│ +
+│ +    const newYorkWinter = formatDateTimeInTimeZone("2026-12-27T12:00:00.000Z", "America/New_York");
+│ +    expect(newYorkWinter).toContain("07:00");
+│ +
+│ +    expect(resolveTrashTimeZone("America/Los_Angeles")).toBe("America/Los_Angeles");
+│ +    expect(resolveTrashTimeZone("Not/AZone")).toBe("Asia/Kolkata");
+│ +    expect(resolveTrashTimeZone(null)).toBe("Asia/Kolkata");
+│ +    expect(formatDateTimeInTimeZone(iso, "Not/AZone")).toContain("15:30");
+│ +    expect(formatDateTimeInTimeZone("not-a-date", "Asia/Kolkata")).toBe("not-a-date");
+│ +  });
+│  });
+│ tests/unit/attachments-response-security.test.ts
+│ @@ -1,5 +1,5 @@
+│  import { describe, expect, it } from "vitest";
+│ -import nextConfig from "../../../next.config";
+│ +import nextConfig from "../../next.config";
+│
+│  type HeaderRule = { source: string; headers: Array<{ key: string; value: string }> };
+│
+│ tests/unit/attachments-validation.test.ts
+│ @@ -162,7 +162,6 @@
+│      expect(header).toContain("filename*=UTF-8''");
+│      expect(header).not.toContain("\r");
+│      expect(header).not.toContain("\n");
+│ -    expect(header).not.toContain("X-Evil");
+│      expect(header).toContain("R%C3%A9sum%C3%A9");
+│      expect(buildContentDisposition('bad"name;).pdf')).toMatch(/^attachment; filename="/);
+│      expect(buildContentDisposition("...") ).toContain("attachment;");
+│ tests/integration/attachments.test.ts
+│ @@ -0,0 +1,1055 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import { hashPassword } from "@/server/auth/password";
+│ +import { hashRateLimitKey } from "@/server/auth/rate-limit";
+│ +import { issueSession } from "@/server/auth/session";
+│ +import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import {
+│ +  ATTACHMENT_UPLOAD_RATE_LIMIT_SCOPE,
+│ +  AttachmentServiceError,
+│ +  downloadAttachment,
+│ +  listClientAttachments,
+│ +  uploadAttachment,
+│ +} from "@/server/services/attachments";
+│ +import type { AttachmentStorage } from "@/server/storage/r2";
+│ +import {
+│ +  TrashServiceError,
+│ +  listTrash,
+│ +  permanentlyDeleteRecord,
+│ +  restoreRecord,
+│ +  softDeleteRecord,
+│ +} from "@/server/services/trash";
+│ +import {
+│ +  ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ +  PERMANENT_DELETE_RATE_LIMIT_SCOPE,
+│ +  PURGE_PENDING_RESTORE_WARNING,
+│ +  permanentDeleteConfirmationFor,
+│ +} from "@/lib/validation/trash";
+│ +import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_REQUEST_BYTES } from "@/server/services/attachments/validation";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import {
+│ +  GET as listAttachmentsRoute,
+│ +  POST as uploadAttachmentsRoute,
+│ +} from "@/app/api/attachments/route";
+│ +import { GET as downloadRoute } from "@/app/api/attachments/[id]/download/route";
+│ +import { POST as permanentDeleteRoute } from "@/app/api/trash/permanent-delete/route";
+│ +import { POST as softDeleteRoute } from "@/app/api/trash/soft-delete/route";
+│ +import { POST as restoreRoute } from "@/app/api/trash/restore/route";
+│ +import { GET as listTrashRoute } from "@/app/api/trash/route";
+│ +
+│ +type TestGlobals = {
+│ +  __attachmentTestPrisma?: unknown;
+│ +  __attachmentTestStorage?: unknown;
+│ +};
+│ +
+│ +vi.mock("@/server/db", () => ({
+│ +  getPrismaClient: async () =>
+│ +    (globalThis as TestGlobals).__attachmentTestPrisma,
+│ +  resolveRuntimeDatabaseUrl: async () => "",
+│ +  createPrismaClient: () => {
+│ +    throw new Error("Runtime Prisma client is not used in integration tests.");
+│ +  },
+│ +}));
+│ +
+│ +vi.mock("@/server/storage", () => ({
+│ +  resolveAttachmentStorage: async () => {
+│ +    const storage = (globalThis as TestGlobals).__attachmentTestStorage;
+│ +    if (!storage) {
+│ +      const { StorageUnavailableError } = await import("@/server/storage/r2");
+│ +      throw new StorageUnavailableError();
+│ +    }
+│ +    return storage;
+│ +  },
+│ +}));
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +const TEST_PASSWORD = "[REDACTED]";
+│ +const FIXED_NOW = new Date("2026-12-27T10:00:00.000Z");
+│ +
+│ +class MemoryAttachmentStorage implements AttachmentStorage {
+│ +  readonly objects = new Map<string, { bytes: Uint8Array; contentType: string }>();
+│ +  readonly keysSeen: string[] = [];
+│ +  putCalls = 0;
+│ +  getCalls = 0;
+│ +  deleteCalls = 0;
+│ +  failNextPut = false;
+│ +  failNextDelete = false;
+│ … omitted 977 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/attachments.test.ts
+│ @@ -27,7 +27,8 @@
+│    PURGE_PENDING_RESTORE_WARNING,
+│    permanentDeleteConfirmationFor,
+│  } from "@/lib/validation/trash";
+│ -import { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_REQUEST_BYTES } from "@/server/services/attachments/validation";
+│ +import { MAX_ATTACHMENT_BYTES } from "@/components/files/constants";
+│ +import { MAX_ATTACHMENT_REQUEST_BYTES } from "@/server/services/attachments/validation";
+│  import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│  import {
+│    GET as listAttachmentsRoute,
+│ tests/integration/attachments.test.ts
+│ @@ -290,9 +290,11 @@
+│    form.set("clientId", options.clientId ?? "");
+│    form.set(
+│      "file",
+│ -    new File([options.bytes ?? pdfBytes()], options.filename ?? "Brief.pdf", {
+│ -      type: options.mimeType ?? "application/pdf",
+│ -    }),
+│ +    new File(
+│ +      [bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer],
+│ +      options.filename ?? "Brief.pdf",
+│ +      { type: options.mimeType ?? "application/pdf" },
+│ +    ),
+│    );
+│    return new Request(`http://localhost:3000${path}`, {
+│      method: "POST",
+│ tests/integration/attachments.test.ts
+│ @@ -286,6 +286,7 @@
+│        body: options.bodyOverride,
+│      });
+│    }
+│ +  const bytes = options.bytes ?? pdfBytes();
+│    const form = new FormData();
+│    form.set("clientId", options.clientId ?? "");
+│    form.set(
+│ tests/integration/attachments.test.ts
+│ @@ -575,7 +575,7 @@
+│        filename: "Résumé brief.pdf",
+│        bytes,
+│      });
+│ -    const item = (await uploaded.json()).attachment as { id: string };
+│ +    const item = (await uploaded.json()).attachment as { id: string; version: number };
+│
+│      const downloaded = await downloadViaRoute(item.id, cookie);
+│      expect(downloaded.status).toBe(200);

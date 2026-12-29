@@ -1,0 +1,2972 @@
+FORCE lane identity fresh session (new lane)
+│ prisma/schema.prisma
+│ @@ -33,6 +33,11 @@
+│    PENDING
+│    ACTIVE
+│    INACTIVE
+│ +}
+│ +
+│ +enum AuthTokenPurpose {
+│ +  INVITE
+│ +  RECOVERY
+│  }
+│
+│  enum ClientStage {
+│ prisma/schema.prisma
+│ @@ -94,6 +94,7 @@
+│    role        UserRole  @default(ADMIN)
+│    state       UserState @default(PENDING)
+│    timezone    String    @default("Asia/Kolkata") @db.VarChar(64)
+│ +  passwordHash String?  @db.VarChar(512)
+│    invitedAt   DateTime? @db.DateTime(3)
+│    activatedAt DateTime? @db.DateTime(3)
+│    createdAt   DateTime  @default(now()) @db.DateTime(3)
+│ prisma/schema.prisma
+│ @@ -158,14 +158,25 @@
+│  }
+│
+│  model VerificationToken {
+│ -  id         String    @id @default(cuid())
+│ -  identifier String    @db.VarChar(320)
+│ -  tokenHash  String    @unique @db.VarChar(128)
+│ -  expiresAt  DateTime  @db.DateTime(3)
+│ -  consumedAt DateTime? @db.DateTime(3)
+│ -  createdAt  DateTime  @default(now()) @db.DateTime(3)
+│ -
+│ -  @@index([identifier, expiresAt])
+│ +  id         String           @id @default(cuid())
+│ +  identifier String           @db.VarChar(320)
+│ +  purpose    AuthTokenPurpose @default(INVITE)
+│ +  tokenHash  String           @unique @db.VarChar(128)
+│ +  expiresAt  DateTime         @db.DateTime(3)
+│ +  consumedAt DateTime?        @db.DateTime(3)
+│ +  createdAt  DateTime         @default(now()) @db.DateTime(3)
+│ +
+│ +  @@index([identifier, purpose, expiresAt])
+│ +  @@index([purpose, expiresAt])
+│ +}
+│ +
+│ +// Fixed-window authentication rate limit buckets. Keys are SHA-256 hashes so
+│ +// raw emails/IPs are not stored; rows are intentionally non-authoritative.
+│ +model AuthRateLimit {
+│ +  key         String   @id @db.VarChar(128)
+│ +  count       Int      @default(0)
+│ +  windowStart DateTime @db.DateTime(3)
+│ +  updatedAt   DateTime @updatedAt @db.DateTime(3)
+│  }
+│
+│  model WorkspaceSetting {
+│ prisma/migrations/20261227000003_auth_credentials/migration.sql
+│ @@ -0,0 +1,24 @@
+│ +-- Additive auth migration (Phase 1 invite-only authentication).
+│ +-- Preserves migrations 1 and 2 unchanged. No data is dropped or rewritten.
+│ +
+│ +-- CreateTable
+│ +CREATE TABLE `AuthRateLimit` (
+│ +    `key` VARCHAR(128) NOT NULL,
+│ +    `count` INTEGER NOT NULL DEFAULT 0,
+│ +    `windowStart` DATETIME(3) NOT NULL,
+│ +    `updatedAt` DATETIME(3) NOT NULL,
+│ +
+│ +    PRIMARY KEY (`key`)
+│ +) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+│ +
+│ +-- AlterTable
+│ +ALTER TABLE `User` ADD COLUMN `passwordHash` VARCHAR(512) NULL;
+│ +
+│ +-- AlterTable
+│ +ALTER TABLE `VerificationToken` ADD COLUMN `purpose` ENUM('INVITE', 'RECOVERY') NOT NULL DEFAULT 'INVITE';
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX `VerificationToken_identifier_purpose_expiresAt_idx` ON `VerificationToken`(`identifier`, `purpose`, `expiresAt`);
+│ +
+│ +-- CreateIndex
+│ +CREATE INDEX `VerificationToken_purpose_expiresAt_idx` ON `VerificationToken`(`purpose`, `expiresAt`);
+│ tests/unit/auth-password.test.ts
+│ @@ -0,0 +1,55 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  ALLOWED_ADMIN_IDENTITIES,
+│ +  normalizeEmail,
+│ +} from "@/server/auth/constants";
+│ +import { hashPassword, validatePassword, verifyPassword } from "@/server/auth/password";
+│ +import { generateOpaqueToken, hashAuthToken, sha256Hex } from "@/server/auth/tokens";
+│ +
+│ +describe("auth allowlist and helpers", () => {
+│ +  it("pins exactly the four approved equal-admin identities", () => {
+│ +    expect(ALLOWED_ADMIN_IDENTITIES).toEqual([
+│ +      { name: "Rishit Singh", email: "rishit.singh@studio.xyz" },
+│ +      { name: "Harsheel Chawda", email: "harsheel.chawda@studio.xyz" },
+│ +      { name: "Raunak Singh", email: "raunak.singh@studio.xyz" },
+│ +      { name: "Navleen Malhotra", email: "navleen.malhotra@studio.xyz" },
+│ +    ]);
+│ +  });
+│ +
+│ +  it("normalizes email addresses to trimmed lowercase", () => {
+│ +    expect(normalizeEmail("  Rishit.Singh@Studio.XYZ ")).toBe("rishit.singh@studio.xyz");
+│ +  });
+│ +
+│ +  it("hashes opaque tokens and generates unique high-entropy tokens", () => {
+│ +    const a = generateOpaqueToken();
+│ +    const b = generateOpaqueToken();
+│ +    expect(a).not.toBe(b);
+│ +    expect(a.length).toBeGreaterThanOrEqual(40);
+│ +    expect(hashAuthToken(a)).toBe(sha256Hex(a));
+│ +    expect(hashAuthToken(a)).toHaveLength(64);
+│ +    expect(hashAuthToken(a)).not.toBe(a);
+│ +  });
+│ +});
+│ +
+│ +describe("password hashing and validation", () => {
+│ +  it("uses salted PBKDF2-SHA256 at 600k iterations and verifies constant-time compare", async () => {
+│ +    const password = "[REDACTED]";
+│ +    const first = await hashPassword(password);
+│ +    const second = await hashPassword(password);
+│ +    expect(first).toMatch(/^pbkdf2_sha256\$600000\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$/);
+│ +    expect(first).not.toBe(second);
+│ +    await expect(verifyPassword(password, first)).resolves.toBe(true);
+│ +    await expect(verifyPassword(`${password}x`, first)).resolves.toBe(false);
+│ +    await expect(verifyPassword(password, "not-a-valid-hash")).resolves.toBe(false);
+│ +    await expect(verifyPassword(password, `${first}tampered`)).resolves.toBe(false);
+│ +  });
+│ +
+│ +  it("enforces strong password rules", () => {
+│ +    expect(validatePassword("short")).not.toBeNull();
+│ +    expect(validatePassword("alllowercaseletters")).not.toBeNull();
+│ +    expect(validatePassword("ALLUPPERCASELETTERS1!")).not.toBeNull();
+│ +    expect(validatePassword("No digits or symbols here")).not.toBeNull();
+│ +    expect(validatePassword("Valid-Password-42!")).toBeNull();
+│ +    expect(validatePassword(`${"A".repeat(129)}a1!`)).not.toBeNull();
+│ +  });
+│ +});
+│ tests/unit/auth-origin.test.ts
+│ @@ -0,0 +1,54 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import { isSameOriginRequest } from "@/server/auth/origin";
+│ +
+│ +function makeRequest(url: string, headers: Record<string, string> = {}) {
+│ +  return new Request(url, { method: "POST", headers });
+│ +}
+│ +
+│ +describe("same-origin validation for state-changing auth requests", () => {
+│ +  it("accepts matching Origin and same-origin fetch metadata", () => {
+│ +    expect(
+│ +      isSameOriginRequest(
+│ +        makeRequest("https://crm.example.test/api/auth/sign-in", {
+│ +          origin: "https://crm.example.test",
+│ +          "sec-fetch-site": "same-origin",
+│ +        }),
+│ +      ),
+│ +    ).toBe(true);
+│ +    expect(
+│ +      isSameOriginRequest(
+│ +        makeRequest("https://crm.example.test/api/auth/sign-in", {
+│ +          origin: "https://crm.example.test",
+│ +          "sec-fetch-site": "none",
+│ +        }),
+│ +      ),
+│ +    ).toBe(true);
+│ +  });
+│ +
+│ +  it("rejects missing, mismatched or cross-site requests", () => {
+│ +    expect(isSameOriginRequest(makeRequest("https://crm.example.test/api/auth/sign-in"))).toBe(false);
+│ +    expect(
+│ +      isSameOriginRequest(
+│ +        makeRequest("https://crm.example.test/api/auth/sign-in", {
+│ +          origin: "https://evil.example.test",
+│ +        }),
+│ +      ),
+│ +    ).toBe(false);
+│ +    expect(
+│ +      isSameOriginRequest(
+│ +        makeRequest("https://crm.example.test/api/auth/sign-in", {
+│ +          origin: "https://crm.example.test",
+│ +          "sec-fetch-site": "cross-site",
+│ +        }),
+│ +      ),
+│ +    ).toBe(false);
+│ +    expect(
+│ +      isSameOriginRequest(
+│ +        makeRequest("https://crm.example.test/api/auth/sign-in", {
+│ +          origin: "https://crm.example.test",
+│ +          "sec-fetch-site": "same-site",
+│ +        }),
+│ +      ),
+│ +    ).toBe(false);
+│ +  });
+│ +});
+│ tests/integration/auth.test.ts
+│ @@ -0,0 +1,731 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, beforeAll, describe, expect, it } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import {
+│ +  expandOpaqueTokenExpiresAtForTestOnly,
+│ +  hashAuthToken as _unusedHash,
+│ +} from "./helpers/noop";
+│ +import { hashAuthToken, scopedRateLimitKey } from "@/server/auth/tokens";
+│ +import {
+│ +  RECOVERY_REQUEST_LIMIT,
+│ +  SIGN_IN_EMAIL_LIMIT,
+│ +  hashRateLimitKey,
+│ +} from "@/server/auth/rate-limit";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import {
+│ +  AuthServiceError,
+│ +  activateWithInvite,
+│ +  addMember,
+│ +  bootstrapAdmins,
+│ +  deactivateUser,
+│ +  issueInviteToken,
+│ +  issueRecoveryToken,
+│ +  recoverWithToken,
+│ +  requestRecovery,
+│ +  resetUserAccess,
+│ +  revokeSessionsForUser,
+│ +  signIn,
+│ +  signOut,
+│ +} from "@/server/auth/service";
+│ +import { hashPassword } from "@/server/auth/password";
+│ +import { revokeAllUserSessions, verifySession } from "@/server/auth/session";
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +const TEST_SALT = "authjs.session-token";
+│ +
+│ +let databaseUrl: string;
+│ +let prisma: NodePrismaClient;
+│ +
+│ +type Cleanup = {
+│ +  userIds: Set<string>;
+│ +  emails: Set<string>;
+│ +  rateKeys: Set<string>;
+│ +};
+│ +
+│ +const cleanups: Cleanup[] = [];
+│ +
+│ +function newCleanup(): Cleanup {
+│ +  const c: Cleanup = { userIds: new Set(), emails: new Set(), rateKeys: new Set() };
+│ +  cleanups.push(c);
+│ +  return c;
+│ +}
+│ +
+│ +async function cleanup(c: Cleanup) {
+│ +  const userIds = [...c.userIds];
+│ +  const emails = [...c.emails];
+│ +  const rateKeys = [...c.rateKeys];
+│ +  if (userIds.length) {
+│ +    await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
+│ +    await prisma.activityLog.deleteMany({
+│ +      where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: userIds } }] },
+│ +    });
+│ +  }
+│ +  if (emails.length) {
+│ +    await prisma.verificationToken.deleteMany({ where: { identifier: { in: emails } } });
+│ +    await prisma.activityLog.deleteMany({ where: { entityId: { in: emails } } });
+│ +  }
+│ +  if (rateKeys.length) {
+│ +    await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
+│ +  }
+│ +  if (userIds.length) {
+│ +    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+│ +  }
+│ +}
+│ +
+│ +function track(c: Cleanup, user: { id: string; email: string }) {
+│ +  c.userIds.add(user.id);
+│ +  c.emails.add(user.email);
+│ +  return user;
+│ … omitted 653 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/auth.test.ts
+│ @@ -1,11 +1,7 @@
+│  import { randomUUID } from "node:crypto";
+│  import { afterAll, beforeAll, describe, expect, it } from "vitest";
+│  import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ -import {
+│ -  expandOpaqueTokenExpiresAtForTestOnly,
+│ -  hashAuthToken as _unusedHash,
+│ -} from "./helpers/noop";
+│ -import { hashAuthToken, scopedRateLimitKey } from "@/server/auth/tokens";
+│ +import { hashAuthToken } from "@/server/auth/tokens";
+│  import {
+│    RECOVERY_REQUEST_LIMIT,
+│    SIGN_IN_EMAIL_LIMIT,
+│ src/server/auth/constants.ts
+│ @@ -0,0 +1,40 @@
+│ +/**
+│ + * Approved identity registry and authentication constants.
+│ + *
+│ + * The four listed identities are the only approved initial accounts and all
+│ + * have identical ADMIN privileges. Emails are normalized to trimmed lowercase
+│ + * and access is never inferred from the email domain.
+│ + */
+│ +export const ALLOWED_ADMIN_IDENTITIES = [
+│ +  { name: "Rishit Singh", email: "rishit.singh@studio.xyz" },
+│ +  { name: "Harsheel Chawda", email: "harsheel.chawda@studio.xyz" },
+│ +  { name: "Raunak Singh", email: "raunak.singh@studio.xyz" },
+│ +  { name: "Navleen Malhotra", email: "navleen.malhotra@studio.xyz" },
+│ +] as const;
+│ +
+│ +export type AdminIdentity = { name: string; email: string };
+│ +
+│ +export const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+│ +export const INVITE_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+│ +export const RECOVERY_TOKEN_TTL_MS = 60 * 60 * 1000;
+│ +
+│ +export const PASSWORD_MIN_LENGTH = 12;
+│ +export const PASSWORD_MAX_LENGTH = 128;
+│ +export const PBKDF2_ITERATIONS = 600_000;
+│ +
+│ +export const SESSION_COOKIE_NAME = "authjs.session-token";
+│ +export const SECURE_SESSION_COOKIE_NAME = "__Secure-authjs.session-token";
+│ +export const AUTH_SECRET_MIN_LENGTH = 32;
+│ +
+│ +export function normalizeEmail(email: string): string {
+│ +  return email.trim().toLowerCase();
+│ +}
+│ +
+│ +export function isValidEmail(email: string): boolean {
+│ +  const normalized = normalizeEmail(email);
+│ +  if (!normalized || normalized.length > 320) return false;
+│ +  if (/\s/.test(normalized)) return false;
+│ +  // Conservative shape check; exact allowlist membership is enforced for
+│ +  // bootstrap and account creation remains administrator-only.
+│ +  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized);
+│ +}
+│ src/server/auth/config.ts
+│ @@ -0,0 +1,45 @@
+│ +import {
+│ +  AUTH_SECRET_MIN_LENGTH,
+│ +  SECURE_SESSION_COOKIE_NAME,
+│ +  SESSION_COOKIE_NAME,
+│ +} from "./constants";
+│ +
+│ +/**
+│ + * Read the Auth.js JWT secret from the runtime environment. Secrets are never
+│ + * logged or included in responses.
+│ + */
+│ +export function getAuthSecret(env: NodeJS.ProcessEnv = process.env): string {
+│ +  const secret = [REDACTED]
+│ +  if (!secret || secret.length < AUTH_SECRET_MIN_LENGTH) {
+│ +    throw new Error(
+│ +      `AUTH_SECRET is required and must be at least ${AUTH_SECRET_MIN_LENGTH} characters.`,
+│ +    );
+│ +  }
+│ +  return secret;
+│ +}
+│ +
+│ +export function sessionCookieName(secure: boolean): string {
+│ +  return secure ? SECURE_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
+│ +}
+│ +
+│ +/**
+│ + * Secure cookies are always used in production. Local HTTP development uses
+│ + * the non-prefixed Auth.js cookie name.
+│ + */
+│ +export function useSecureSessionCookie(env: NodeJS.ProcessEnv = process.env): boolean {
+│ +  return env.NODE_ENV === "production";
+│ +}
+│ +
+│ +export function getAppBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+│ +  const raw = (env.APP_BASE_URL || env.NEXTAUTH_URL || "http://localhost:3000").trim();
+│ +  let url: URL;
+│ +  try {
+│ +    url = new URL(raw);
+│ +  } catch {
+│ +    throw new Error("APP_BASE_URL must be a valid absolute URL.");
+│ +  }
+│ +  if (url.protocol !== "https:" && url.protocol !== "http:") {
+│ +    throw new Error("APP_BASE_URL must use http or https.");
+│ +  }
+│ +  return url.origin;
+│ +}
+│ src/server/auth/password.ts
+│ @@ -0,0 +1,109 @@
+│ +import {
+│ +  PBKDF2_ITERATIONS,
+│ +  PASSWORD_MAX_LENGTH,
+│ +  PASSWORD_MIN_LENGTH,
+│ +} from "./constants";
+│ +
+│ +const HASH_PREFIX = "pbkdf2_sha256";
+│ +const SALT_BYTES = 16;
+│ +const KEY_BYTES = 32;
+│ +
+│ +/**
+│ + * Strong-password policy: 12–128 characters with at least three of the four
+│ + * character classes (lowercase, uppercase, digit, symbol) and no leading or
+│ + * trailing whitespace surprises (whitespace is allowed internally but the
+│ + * password is used verbatim).
+│ + */
+│ +export function validatePassword(password: [REDACTED] string | null {
+│ +  if (typeof password !== "string") return "Password is required.";
+│ +  if (password.length < PASSWORD_MIN_LENGTH) {
+│ +    return `Password must be at least ${PASSWORD_MIN_LENGTH} characters.`;
+│ +  }
+│ +  if (password.length > PASSWORD_MAX_LENGTH) {
+│ +    return `Password must be at most ${PASSWORD_MAX_LENGTH} characters.`;
+│ +  }
+│ +  let classes = 0;
+│ +  if (/[a-z]/.test(password)) classes += 1;
+│ +  if (/[A-Z]/.test(password)) classes += 1;
+│ +  if (/[0-9]/.test(password)) classes += 1;
+│ +  if (/[^A-Za-z0-9]/.test(password)) classes += 1;
+│ +  if (classes < 3) {
+│ +    return "Password must include at least three of: lowercase, uppercase, number, symbol.";
+│ +  }
+│ +  return null;
+│ +}
+│ +
+│ +function bytesToBase64Url(bytes: Uint8Array): string {
+│ +  let binary = "";
+│ +  for (const byte of bytes) binary += String.fromCharCode(byte);
+│ +  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+│ +}
+│ +
+│ +function base64UrlToBytes(value: string): Uint8Array | null {
+│ +  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+│ +  try {
+│ +    const padded = value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (value.length % 4)) % 4);
+│ +    const binary = atob(padded);
+│ +    const bytes = new Uint8Array(binary.length);
+│ +    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+│ +    return bytes;
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+│ +  if (a.length !== b.length) return false;
+│ +  let diff = 0;
+│ +  for (let i = 0; i < a.length; i += 1) diff |= a[i]! ^ b[i]!;
+│ +  return diff === 0;
+│ +}
+│ +
+│ +async function deriveKey(password: [REDACTED], salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+│ +  const keyMaterial = await crypto.subtle.importKey(
+│ +    "raw",
+│ +    new TextEncoder().encode(password),
+│ +    "PBKDF2",
+│ +    false,
+│ +    ["deriveBits"],
+│ +  );
+│ +  const bits = await crypto.subtle.deriveBits(
+│ +    {
+│ +      name: "PBKDF2",
+│ +      hash: "SHA-256",
+│ +      salt: salt as unknown as BufferSource,
+│ +      iterations,
+│ +    },
+│ +    keyMaterial,
+│ +    KEY_BYTES * 8,
+│ … omitted 31 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/auth/tokens.ts
+│ @@ -0,0 +1,25 @@
+│ +const encoder = new TextEncoder();
+│ +
+│ +function toBase64Url(bytes: Uint8Array): string {
+│ +  let binary = "";
+│ +  for (const byte of bytes) binary += String.fromCharCode(byte);
+│ +  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+│ +}
+│ +
+│ +export async function sha256Hex(value: string): Promise<string> {
+│ +  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+│ +  const bytes = new Uint8Array(digest);
+│ +  let hex = "";
+│ +  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+│ +  return hex;
+│ +}
+│ +
+│ +/** 256-bit opaque token, URL-safe. */
+│ +export function generateOpaqueToken(): string {
+│ +  const bytes = crypto.getRandomValues(new Uint8Array(32));
+│ +  return toBase64Url(bytes);
+│ +}
+│ +
+│ +export async function hashAuthToken(token: [REDACTED] Promise<string> {
+│ +  return sha256Hex(token);
+│ +}
+│ src/server/auth/origin.ts
+│ @@ -0,0 +1,20 @@
+│ +/**
+│ + * Same-origin validation for state-changing request handlers. Auth endpoints
+│ + * accept JSON only and require an Origin header matching the request origin;
+│ + * cross-site fetch metadata is rejected. Combined with SameSite cookies this
+│ + * prevents CSRF on the invite-only application.
+│ + */
+│ +export function isSameOriginRequest(request: Request): boolean {
+│ +  const origin = request.headers.get("origin");
+│ +  if (!origin) return false;
+│ +  let requestOrigin: string;
+│ +  try {
+│ +    requestOrigin = new URL(request.url).origin;
+│ +  } catch {
+│ +    return false;
+│ +  }
+│ +  if (origin !== requestOrigin) return false;
+│ +  const site = request.headers.get("sec-fetch-site");
+│ +  if (site && site !== "same-origin" && site !== "none") return false;
+│ +  return true;
+│ +}
+│ /Users/rishitsingh/Coding/studiocanelle-crm/src/server/auth/rate-limit.ts
+│ @@ -0,0 +1,69 @@
+│ +import { sha256Hex } from "./tokens";
+│ +
+│ +export type RateLimitPolicy = { limit: number; windowMs: number };
+│ +
+│ +export const SIGN_IN_EMAIL_LIMIT: RateLimitPolicy = { limit: 8, windowMs: 15 * 60 * 1000 };
+│ +export const SIGN_IN_IP_LIMIT: RateLimitPolicy = { limit: 30, windowMs: 15 * 60 * 1000 };
+│ +export const RECOVERY_REQUEST_LIMIT: RateLimitPolicy = { limit: 5, windowMs: 30 * 60 * 1000 };
+│ +
+│ +/** Raw rate-limit keys are never stored; only a SHA-256 hash is persisted. */
+│ +export async function hashRateLimitKey(scope: string, identifier: string): Promise<string> {
+│ +  return sha256Hex(`${scope}:${identifier.trim().toLowerCase()}`);
+│ +}
+│ +
+│ +type RawCapablePrisma = {
+│ +  $executeRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<number>;
+│ +  $queryRaw: <T = unknown>(query: TemplateStringsArray, ...values: unknown[]) => Promise<T>;
+│ +};
+│ +
+│ +/**
+│ + * Atomically increment a fixed-window counter persisted in MySQL
+│ + * (`AuthRateLimit`). Each call writes/read the hashed key; unknown accounts
+│ + * follow the same path so responses do not reveal account existence.
+│ + */
+│ +export async function consumeRateLimit(
+│ +  prisma: unknown,
+│ +  policy: RateLimitPolicy & {
+│ +    scope: string;
+│ +    identifier: string;
+│ +    now?: Date;
+│ +  },
+│ +): Promise<{ allowed: boolean; count: number }> {
+│ +  const db = prisma as RawCapablePrisma;
+│ +  const now = policy.now ?? new Date();
+│ +  const cutoff = new Date(now.getTime() - policy.windowMs);
+│ +  const key = await hashRateLimitKey(policy.scope, policy.identifier);
+│ +
+│ +  await db.$executeRaw`
+│ +    INSERT INTO \`AuthRateLimit\` (\`key\`, \`count\`, \`windowStart\`, \`updatedAt\`)
+│ +    VALUES (${key}, 1, ${now}, ${now})
+│ +    ON DUPLICATE KEY UPDATE
+│ +      \`count\` = IF(\`windowStart\` <= ${cutoff}, 1, \`count\` + 1),
+│ +      \`windowStart\` = IF(\`windowStart\` <= ${cutoff}, ${now}, \`windowStart\`),
+│ +      \`updatedAt\` = ${now}
+│ +  `;
+│ +
+│ +  const rows = await db.$queryRaw<Array<{ count: number | bigint }>>`
+│ +    SELECT \`count\` FROM \`AuthRateLimit\` WHERE \`key\` = ${key}
+│ +  `;
+│ +  const count = Number(rows[0]?.count ?? 0);
+│ +  return { allowed: count <= policy.limit, count };
+│ +}
+│ +
+│ +/** Exposed for tests and cleanup only; returns the hashed storage key. */
+│ +export async function rateLimitStorageKey(scope: string, identifier: string): Promise<string> {
+│ +  return hashRateLimitKey(scope, identifier);
+│ +}
+│ +
+│ +/** Delete a rate-limit bucket (e.g. test cleanup). */
+│ +export async function clearRateLimit(
+│ +  prisma: unknown,
+│ +  scope: string,
+│ +  identifier: string,
+│ +): Promise<void> {
+│ +  const db = prisma as {
+│ +    authRateLimit: { deleteMany: (args: { where: { key: string } }) => Promise<unknown> };
+│ +  };
+│ +  const key = await hashRateLimitKey(scope, identifier);
+│ +  await db.authRateLimit.deleteMany({ where: { key } });
+│ +}
+│ tests/integration/auth.test.ts
+│ @@ -40,6 +40,10 @@
+│
+│  const cleanups: Cleanup[] = [];
+│
+│ +function rateKey(scope: string, identifier: string) {
+│ +  return `${scope}::${identifier.trim().toLowerCase()}`;
+│ +}
+│ +
+│  function newCleanup(): Cleanup {
+│    const c: Cleanup = { userIds: new Set(), emails: new Set(), rateKeys: new Set() };
+│    cleanups.push(c);
+│ @@ -49,7 +53,12 @@
+│  async function cleanup(c: Cleanup) {
+│    const userIds = [...c.userIds];
+│    const emails = [...c.emails];
+│ -  const rateKeys = [...c.rateKeys];
+│ +  const rateKeys = await Promise.all(
+│ +    [...c.rateKeys].map((raw) => {
+│ +      const [scope, identifier] = raw.split("::");
+│ +      return hashRateLimitKey(scope!, identifier!);
+│ +    }),
+│ +  );
+│    if (userIds.length) {
+│      await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
+│      await prisma.activityLog.deleteMany({
+│ src/server/auth/rate-limit.ts
+│ @@ -0,0 +1,52 @@
+│ +import { sha256Hex } from "./tokens";
+│ +
+│ +export type RateLimitPolicy = { limit: number; windowMs: number };
+│ +
+│ +export const SIGN_IN_EMAIL_LIMIT: RateLimitPolicy = { limit: 8, windowMs: 15 * 60 * 1000 };
+│ +export const SIGN_IN_IP_LIMIT: RateLimitPolicy = { limit: 30, windowMs: 15 * 60 * 1000 };
+│ +export const RECOVERY_REQUEST_LIMIT: RateLimitPolicy = { limit: 5, windowMs: 30 * 60 * 1000 };
+│ +export const RECOVERY_REQUEST_IP_LIMIT: RateLimitPolicy = { limit: 20, windowMs: 30 * 60 * 1000 };
+│ +
+│ +/** Raw rate-limit keys are never stored; only a SHA-256 hash is persisted. */
+│ +export async function hashRateLimitKey(scope: string, identifier: string): Promise<string> {
+│ +  return sha256Hex(`${scope}:${identifier.trim().toLowerCase()}`);
+│ +}
+│ +
+│ +type RawCapablePrisma = {
+│ +  $executeRaw: (query: TemplateStringsArray, ...values: unknown[]) => Promise<number>;
+│ +  $queryRaw: <T = unknown>(query: TemplateStringsArray, ...values: unknown[]) => Promise<T>;
+│ +};
+│ +
+│ +/**
+│ + * Atomically increment a fixed-window counter persisted in MySQL
+│ + * (`AuthRateLimit`). Each call writes/reads the hashed key; unknown accounts
+│ + * follow the same path so responses do not reveal account existence.
+│ + */
+│ +export async function consumeRateLimit(
+│ +  prisma: unknown,
+│ +  policy: RateLimitPolicy & {
+│ +    scope: string;
+│ +    identifier: string;
+│ +    now?: Date;
+│ +  },
+│ +): Promise<{ allowed: boolean; count: number }> {
+│ +  const db = prisma as RawCapablePrisma;
+│ +  const now = policy.now ?? new Date();
+│ +  const cutoff = new Date(now.getTime() - policy.windowMs);
+│ +  const key = await hashRateLimitKey(policy.scope, policy.identifier);
+│ +
+│ +  await db.$executeRaw`
+│ +    INSERT INTO \`AuthRateLimit\` (\`key\`, \`count\`, \`windowStart\`, \`updatedAt\`)
+│ +    VALUES (${key}, 1, ${now}, ${now})
+│ +    ON DUPLICATE KEY UPDATE
+│ +      \`count\` = IF(\`windowStart\` <= ${cutoff}, 1, \`count\` + 1),
+│ +      \`windowStart\` = IF(\`windowStart\` <= ${cutoff}, ${now}, \`windowStart\`),
+│ +      \`updatedAt\` = ${now}
+│ +  `;
+│ +
+│ +  const rows = await db.$queryRaw<Array<{ count: number | bigint }>>`
+│ +    SELECT \`count\` FROM \`AuthRateLimit\` WHERE \`key\` = ${key}
+│ +  `;
+│ +  const count = Number(rows[0]?.count ?? 0);
+│ +  return { allowed: count <= policy.limit, count };
+│ +}
+│ tests/integration/auth.test.ts
+│ @@ -285,7 +285,7 @@
+│    it("signs in an active admin, validates the stored hashed session and rejects tampering", async () => {
+│      const c = newCleanup();
+│      const { user, email, password } = await activeUser(c, "signin");
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-email", email));
+│ +    c.rateKeys.add(rateKey("sign-in-email", email));
+│      const ip = `10.0.0.${Math.floor(Math.random() * 200)}-${randomUUID()}`;
+│      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│      try {
+│ @@ -391,7 +391,7 @@
+│      const c = newCleanup();
+│      const { user, email, password } = await activeUser(c, "expiry");
+│      const ip = `ip-${randomUUID()}`;
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-email", email));
+│ +    c.rateKeys.add(rateKey("sign-in-email", email));
+│      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│      try {
+│        const issuedAt = new Date("2026-12-27T10:00:00.000Z");
+│ @@ -455,7 +455,7 @@
+│      try {
+│        const ip1 = `ip-${randomUUID()}`;
+│        const ip2 = `ip-${randomUUID()}`;
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-email", email));
+│ +      c.rateKeys.add(rateKey("sign-in-email", email));
+│        c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip1));
+│        c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip2));
+│        const a = await signIn(prisma, { email, password, ip: ip1, secret: [REDACTED], salt: TEST_SALT });
+│ @@ -481,7 +481,7 @@
+│      const c = newCleanup();
+│      const { user, email, password } = await activeUser(c, "recover");
+│      const ip = `ip-${randomUUID()}`;
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-email", email));
+│ +    c.rateKeys.add(rateKey("sign-in-email", email));
+│      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│      try {
+│        const session = await signIn(prisma, {
+│ @@ -664,7 +664,7 @@
+│      const c = newCleanup();
+│      const { user, email, password } = await activeUser(c, "admin-reset");
+│      const ip = `ip-${randomUUID()}`;
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-email", email));
+│ +    c.rateKeys.add(rateKey("sign-in-email", email));
+│      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│      try {
+│        const session = await signIn(prisma, {
+│ tests/integration/auth.test.ts
+│ @@ -287,7 +287,7 @@
+│      const { user, email, password } = await activeUser(c, "signin");
+│      c.rateKeys.add(rateKey("sign-in-email", email));
+│      const ip = `10.0.0.${Math.floor(Math.random() * 200)}-${randomUUID()}`;
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const result = await signIn(prisma, { email, password, ip, secret: [REDACTED], salt: TEST_SALT });
+│        expect(result.token).toBeTruthy();
+│ @@ -354,7 +354,7 @@
+│        ];
+│        for (const [email, password] of attempts) {
+│          const ip = `ip-${randomUUID()}`;
+│ -        c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +        c.rateKeys.add(rateKey("sign-in-ip", ip));
+│          try {
+│            await signIn(prisma, { email, password, ip, secret: [REDACTED], salt: TEST_SALT });
+│            throw new Error("expected sign-in failure");
+│ @@ -369,7 +369,7 @@
+│
+│        // Manually changing an already-issued session's user to INACTIVE denies verify.
+│        const ip = `ip-${randomUUID()}`;
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +      c.rateKeys.add(rateKey("sign-in-ip", ip));
+│        const ok = await signIn(prisma, {
+│          email: active.email,
+│          password: [REDACTED],
+│ @@ -392,7 +392,7 @@
+│      const { user, email, password } = await activeUser(c, "expiry");
+│      const ip = `ip-${randomUUID()}`;
+│      c.rateKeys.add(rateKey("sign-in-email", email));
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const issuedAt = new Date("2026-12-27T10:00:00.000Z");
+│        const result = await signIn(prisma, {
+│ @@ -482,7 +482,7 @@
+│      const { user, email, password } = await activeUser(c, "recover");
+│      const ip = `ip-${randomUUID()}`;
+│      c.rateKeys.add(rateKey("sign-in-email", email));
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const session = await signIn(prisma, {
+│          email,
+│ @@ -555,7 +555,7 @@
+│      const unknown = syntheticEmail("ratelimit-unknown");
+│      const ip = `ip-${randomUUID()}`;
+│      for (const e of [email, unknown]) c.rateKeys.add(hashRateLimitKey("sign-in-email", e));
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const now = new Date("2026-12-27T12:00:00.000Z");
+│        for (let i = 0; i < SIGN_IN_EMAIL_LIMIT.limit; i += 1) {
+│ @@ -665,7 +665,7 @@
+│      const { user, email, password } = await activeUser(c, "admin-reset");
+│      const ip = `ip-${randomUUID()}`;
+│      c.rateKeys.add(rateKey("sign-in-email", email));
+│ -    c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip));
+│ +    c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const session = await signIn(prisma, {
+│          email,
+│ tests/integration/auth.test.ts
+│ @@ -343,7 +343,7 @@
+│      track(c, inactive);
+│      const unknownEmail = syntheticEmail("denied-unknown");
+│      const emails = [active.email, pending.email, inactiveEmail, unknownEmail];
+│ -    for (const e of emails) c.rateKeys.add(hashRateLimitKey("sign-in-email", e));
+│ +    for (const e of emails) c.rateKeys.add(rateKey("sign-in-email", e));
+│      try {
+│        const messages = new Set<string>();
+│        const attempts: Array<[string, string]> = [
+│ tests/integration/auth.test.ts
+│ @@ -456,8 +456,8 @@
+│        const ip1 = `ip-${randomUUID()}`;
+│        const ip2 = `ip-${randomUUID()}`;
+│        c.rateKeys.add(rateKey("sign-in-email", email));
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip1));
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-ip", ip2));
+│ +      c.rateKeys.add(rateKey("sign-in-ip", ip1));
+│ +      c.rateKeys.add(rateKey("sign-in-ip", ip2));
+│        const a = await signIn(prisma, { email, password, ip: ip1, secret: [REDACTED], salt: TEST_SALT });
+│        const b = await signIn(prisma, { email, password, ip: ip2, secret: [REDACTED], salt: TEST_SALT });
+│        expect(await prisma.session.count({ where: { userId: user.id, revokedAt: null } })).toBe(2);
+│ tests/integration/auth.test.ts
+│ @@ -506,7 +506,7 @@
+│        const updated = await prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+│        expect(updated.state).toBe("ACTIVE");
+│        const newIp = `ip-${randomUUID()}`;
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-ip", newIp));
+│ +      c.rateKeys.add(rateKey("sign-in-ip", newIp));
+│        await expect(
+│          signIn(prisma, { email, password, ip: newIp, secret: [REDACTED], salt: TEST_SALT }),
+│        ).rejects.toMatchObject({ status: 401 });
+│ tests/integration/auth.test.ts
+│ @@ -511,7 +511,7 @@
+│          signIn(prisma, { email, password, ip: newIp, secret: [REDACTED], salt: TEST_SALT }),
+│        ).rejects.toMatchObject({ status: 401 });
+│        const okIp = `ip-${randomUUID()}`;
+│ -      c.rateKeys.add(hashRateLimitKey("sign-in-ip", okIp));
+│ +      c.rateKeys.add(rateKey("sign-in-ip", okIp));
+│        await expect(
+│          signIn(prisma, { email, password: [REDACTED], ip: okIp, secret: [REDACTED], salt: TEST_SALT }),
+│        ).resolves.toMatchObject({ user: { id: user.id } });
+│ tests/integration/auth.test.ts
+│ @@ -554,7 +554,7 @@
+│      const { email, password } = await activeUser(c, "ratelimit");
+│      const unknown = syntheticEmail("ratelimit-unknown");
+│      const ip = `ip-${randomUUID()}`;
+│ -    for (const e of [email, unknown]) c.rateKeys.add(hashRateLimitKey("sign-in-email", e));
+│ +    for (const e of [email, unknown]) c.rateKeys.add(rateKey("sign-in-email", e));
+│      c.rateKeys.add(rateKey("sign-in-ip", ip));
+│      try {
+│        const now = new Date("2026-12-27T12:00:00.000Z");
+│ tests/integration/auth.test.ts
+│ @@ -600,7 +600,7 @@
+│        ).rejects.toMatchObject({ status: 429 });
+│
+│        const stored = await prisma.authRateLimit.findUniqueOrThrow({
+│ -        where: { key: hashRateLimitKey("sign-in-email", email) },
+│ +        where: { key: await hashRateLimitKey("sign-in-email", email) },
+│        });
+│        expect(stored.count).toBeGreaterThanOrEqual(SIGN_IN_EMAIL_LIMIT.limit);
+│        expect(stored.key).not.toContain(email);
+│ tests/integration/auth.test.ts
+│ @@ -620,8 +620,8 @@
+│      const { email } = await activeUser(c, "recovery-request");
+│      const unknown = syntheticEmail("recovery-request-unknown");
+│      const ip = `ip-${randomUUID()}`;
+│ -    for (const e of [email, unknown]) c.rateKeys.add(hashRateLimitKey("recovery-email", e));
+│ -    c.rateKeys.add(hashRateLimitKey("recovery-ip", ip));
+│ +    for (const e of [email, unknown]) c.rateKeys.add(rateKey("recovery-email", e));
+│ +          c.rateKeys.add(rateKey("recovery-ip", ip));
+│      try {
+│        const now = new Date("2026-12-27T12:00:00.000Z");
+│        for (let i = 0; i < RECOVERY_REQUEST_LIMIT.limit; i += 1) {
+│ src/server/auth/session.ts
+│ @@ -0,0 +1,149 @@
+│ +import { decode, encode } from "next-auth/jwt";
+│ +import type { Prisma, PrismaClient } from "@/generated/prisma/client";
+│ +import { SESSION_TTL_MS } from "./constants";
+│ +import { generateOpaqueToken, hashAuthToken } from "./tokens";
+│ +
+│ +export type AuthDb = PrismaClient | Prisma.TransactionClient;
+│ +
+│ +export type AuthSession = {
+│ +  sessionId: string;
+│ +  userId: string;
+│ +  email: string;
+│ +  name: string;
+│ +  role: "ADMIN";
+│ +  expiresAt: Date;
+│ +};
+│ +
+│ +type JwtClaims = { userId: string; sessionId: string; sessionToken: [REDACTED] };
+│ +
+│ +export async function issueSessionJwt(input: {
+│ +  userId: string;
+│ +  sessionId: string;
+│ +  sessionToken: [REDACTED]
+│ +  secret: [REDACTED]
+│ +  salt: string;
+│ +  ttlMs?: number;
+│ +}): Promise<string> {
+│ +  const maxAge = Math.max(1, Math.floor((input.ttlMs ?? SESSION_TTL_MS) / 1000));
+│ +  return encode({
+│ +    token: { sub: input.userId, sid: input.sessionId, st: input.sessionToken },
+│ +    secret: [REDACTED],
+│ +    salt: input.salt,
+│ +    maxAge,
+│ +  });
+│ +}
+│ +
+│ +/**
+│ + * Decode an Auth.js JWT and explicitly enforce its `exp` claim. Auth.js
+│ + * `decode()` alone does not reject expired tokens, so expiry is checked here
+│ + * before any database lookup.
+│ + */
+│ +export async function verifySessionJwt(input: {
+│ +  token: [REDACTED]
+│ +  secret: [REDACTED]
+│ +  salt: string;
+│ +  now?: Date;
+│ +}): Promise<JwtClaims | null> {
+│ +  const now = input.now ?? new Date();
+│ +  try {
+│ +    const decoded = await decode({ token: [REDACTED], secret: [REDACTED], salt: input.salt });
+│ +    if (!decoded) return null;
+│ +    const exp = (decoded as { exp?: unknown }).exp;
+│ +    if (typeof exp !== "number" || !Number.isFinite(exp)) return null;
+│ +    if (exp * 1000 <= now.getTime()) return null;
+│ +    const sub = (decoded as { sub?: unknown }).sub;
+│ +    const sid = (decoded as { sid?: unknown }).sid;
+│ +    const st = (decoded as { st?: unknown }).st;
+│ +    if (typeof sub !== "string" || !sub) return null;
+│ +    if (typeof sid !== "string" || !sid) return null;
+│ +    if (typeof st !== "string" || st.length < 32) return null;
+│ +    return { userId: sub, sessionId: sid, sessionToken: st };
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +export async function issueSession(
+│ +  db: AuthDb,
+│ +  input: {
+│ +    userId: string;
+│ +    secret: [REDACTED]
+│ +    salt: string;
+│ +    now?: Date;
+│ +    ttlMs?: number;
+│ +  },
+│ +): Promise<{ sessionId: string; token: [REDACTED] expiresAt: Date }> {
+│ +  const now = input.now ?? new Date();
+│ +  const ttlMs = input.ttlMs ?? SESSION_TTL_MS;
+│ +  const sessionToken = [REDACTED]
+│ … omitted 71 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/helpers/placeholder.ts
+│ @@ -0,0 +1 @@
+│ +import { prisma } from "./test-placeholder";
+│ src/server/auth/service.ts
+│ @@ -0,0 +1,537 @@
+│ +import type { Prisma } from "@/generated/prisma/client";
+│ +import {
+│ +  ALLOWED_ADMIN_IDENTITIES,
+│ +  INVITE_TOKEN_TTL_MS,
+│ +  RECOVERY_TOKEN_TTL_MS,
+│ +  SESSION_TTL_MS,
+│ +  isValidEmail,
+│ +  normalizeEmail,
+│ +  type AdminIdentity,
+│ +} from "./constants";
+│ +import { DUMMY_PASSWORD_HASH, hashPassword, validatePassword, verifyPassword } from "./password";
+│ +import {
+│ +  RECOVERY_REQUEST_IP_LIMIT,
+│ +  RECOVERY_REQUEST_LIMIT,
+│ +  SIGN_IN_EMAIL_LIMIT,
+│ +  SIGN_IN_IP_LIMIT,
+│ +  consumeRateLimit,
+│ +} from "./rate-limit";
+│ +import {
+│ +  issueSession,
+│ +  revokeAllUserSessions,
+│ +  revokeSession,
+│ +  type AuthDb,
+│ +} from "./session";
+│ +import { generateOpaqueToken, hashAuthToken } from "./tokens";
+│ +
+│ +export class AuthServiceError extends Error {
+│ +  readonly status: number;
+│ +  constructor(status: number, message: string) {
+│ +    super(message);
+│ +    this.name = "AuthServiceError";
+│ +    this.status = status;
+│ +  }
+│ +}
+│ +
+│ +const GENERIC_INVALID_CREDENTIALS = "Invalid email or password.";
+│ +const GENERIC_INVALID_LINK = "This link is invalid or has expired.";
+│ +const GENERIC_TOO_MANY = "Too many attempts. Please try again later.";
+│ +const GENERIC_RECOVERY_REQUEST =
+│ +  "If that address can recover an account, an administrator will follow up.";
+│ +
+│ +type AuditInput = {
+│ +  actorId?: string | null;
+│ +  entityType?: string;
+│ +  entityId: string;
+│ +  action: string;
+│ +  metadata?: Prisma.InputJsonValue;
+│ +};
+│ +
+│ +async function writeAudit(db: AuthDb, input: AuditInput): Promise<void> {
+│ +  await db.activityLog.create({
+│ +    data: {
+│ +      actorId: input.actorId ?? null,
+│ +      entityType: input.entityType ?? "User",
+│ +      entityId: input.entityId,
+│ +      action: input.action,
+│ +      metadata: input.metadata,
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +function requireValidEmail(rawEmail: string): string {
+│ +  if (typeof rawEmail !== "string") throw new AuthServiceError(400, "A valid email is required.");
+│ +  const email = normalizeEmail(rawEmail);
+│ +  if (!isValidEmail(email)) throw new AuthServiceError(400, "A valid email is required.");
+│ +  return email;
+│ +}
+│ +
+│ +function requireValidIdentity(identity: { name?: unknown; email?: unknown }): AdminIdentity {
+│ +  const email = requireValidEmail(typeof identity.email === "string" ? identity.email : "");
+│ +  const name = typeof identity.name === "string" ? identity.name.trim() : "";
+│ +  if (!name || name.length > 200) throw new AuthServiceError(400, "A valid name is required.");
+│ +  return { name, email };
+│ +}
+│ +
+│ +export type SignInInput = {
+│ +  email: string;
+│ +  password: [REDACTED]
+│ … omitted 459 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/auth-password.test.ts
+│ @@ -20,14 +20,14 @@
+│      expect(normalizeEmail("  Rishit.Singh@Studio.XYZ ")).toBe("rishit.singh@studio.xyz");
+│    });
+│
+│ -  it("hashes opaque tokens and generates unique high-entropy tokens", () => {
+│ +  it("hashes opaque tokens and generates unique high-entropy tokens", async () => {
+│      const a = generateOpaqueToken();
+│      const b = generateOpaqueToken();
+│      expect(a).not.toBe(b);
+│      expect(a.length).toBeGreaterThanOrEqual(40);
+│ -    expect(hashAuthToken(a)).toBe(sha256Hex(a));
+│ -    expect(hashAuthToken(a)).toHaveLength(64);
+│ -    expect(hashAuthToken(a)).not.toBe(a);
+│ +    expect(await hashAuthToken(a)).toBe(await sha256Hex(a));
+│ +    expect(await hashAuthToken(a)).toHaveLength(64);
+│ +    expect(await hashAuthToken(a)).not.toBe(a);
+│    });
+│  });
+│
+│ tests/unit/auth-password.test.ts
+│ @@ -47,7 +47,7 @@
+│    it("enforces strong password rules", () => {
+│      expect(validatePassword("short")).not.toBeNull();
+│      expect(validatePassword("alllowercaseletters")).not.toBeNull();
+│ -    expect(validatePassword("ALLUPPERCASELETTERS1!")).not.toBeNull();
+│ +    expect(validatePassword("ALLUPPERCASELETTERS")).not.toBeNull();
+│      expect(validatePassword("No digits or symbols here")).not.toBeNull();
+│      expect(validatePassword("Valid-Password-42!")).toBeNull();
+│      expect(validatePassword(`${"A".repeat(129)}a1!`)).not.toBeNull();
+│ tests/integration/auth.test.ts
+│ @@ -193,7 +193,7 @@
+│        const invite = await issueInviteToken(prisma, { email });
+│        expect(invite.token).toHaveLength(43);
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│ -        where: { tokenHash: hashAuthToken(invite.token) },
+│ +        where: { tokenHash: await hashAuthToken(invite.token) },
+│        });
+│        expect(stored.tokenHash).not.toBe(invite.token);
+│        expect(stored.purpose).toBe("INVITE");
+│ @@ -216,7 +216,7 @@
+│        expect(activated.passwordHash).toMatch(/^pbkdf2_sha256\$600000\$/);
+│
+│        const consumed = await prisma.verificationToken.findUniqueOrThrow({
+│ -        where: { tokenHash: hashAuthToken(invite.token) },
+│ +        where: { tokenHash: await hashAuthToken(invite.token) },
+│        });
+│        expect(consumed.consumedAt).not.toBeNull();
+│
+│ @@ -272,7 +272,7 @@
+│          activateWithInvite(prisma, { token: [REDACTED], password: "weak" }),
+│        ).rejects.toMatchObject({ status: 400 });
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│ -        where: { tokenHash: hashAuthToken(invite.token) },
+│ +        where: { tokenHash: await hashAuthToken(invite.token) },
+│        });
+│        expect(stored.consumedAt).toBeNull();
+│      } finally {
+│ @@ -493,7 +493,7 @@
+│        });
+│        const recovery = await issueRecoveryToken(prisma, { email: email.toUpperCase() });
+│        const stored = await prisma.verificationToken.findUniqueOrThrow({
+│ -        where: { tokenHash: hashAuthToken(recovery.token) },
+│ +        where: { tokenHash: await hashAuthToken(recovery.token) },
+│        });
+│        expect(stored.purpose).toBe("RECOVERY");
+│
+│ @@ -680,7 +680,7 @@
+│          verifySession(prisma, { token: [REDACTED], secret: [REDACTED], salt: TEST_SALT }),
+│        ).resolves.toBeNull();
+│        const token = await prisma.verificationToken.findUniqueOrThrow({
+│ -        where: { tokenHash: hashAuthToken(reset.token) },
+│ +        where: { tokenHash: await hashAuthToken(reset.token) },
+│        });
+│        expect(token.purpose).toBe("RECOVERY");
+│        expect(token.identifier).toBe(user.email);
+│ tests/unit/auth-password.test.ts
+│ @@ -48,7 +48,7 @@
+│      expect(validatePassword("short")).not.toBeNull();
+│      expect(validatePassword("alllowercaseletters")).not.toBeNull();
+│      expect(validatePassword("ALLUPPERCASELETTERS")).not.toBeNull();
+│ -    expect(validatePassword("No digits or symbols here")).not.toBeNull();
+│ +    expect(validatePassword("NoDigitsOrSymbolsHere")).not.toBeNull();
+│      expect(validatePassword("Valid-Password-42!")).toBeNull();
+│      expect(validatePassword(`${"A".repeat(129)}a1!`)).not.toBeNull();
+│    });
+│ tests/integration/auth.test.ts
+│ @@ -255,7 +255,7 @@
+│          activateWithInvite(prisma, { token: "[REDACTED]", password: "[REDACTED]" }),
+│        ).rejects.toMatchObject({ status: 400 });
+│
+│ -      const stillPending = await prisma.user.findUniqueOrThrow({ where: { id: pending.id } });
+│ +      const stillPending = await prisma.user.findUniqueOrThrow({ where: { id: pending.user.id } });
+│        expect(stillPending.state).toBe("PENDING");
+│        expect(stillPending.passwordHash).toBeNull();
+│      } finally {
+│ tests/integration/auth.test.ts
+│ @@ -181,6 +181,7 @@
+│        for (const u of await prisma.user.findMany({ where: { email: { in: emails } } })) {
+│          c.userIds.add(u.id);
+│        }
+│ +      await cleanup(c);
+│      }
+│    });
+│  });
+│ src/server/auth/http.ts
+│ @@ -0,0 +1,108 @@
+│ +import { NextResponse } from "next/server";
+│ +import { getPrismaClient, type PrismaClient } from "@/server/db";
+│ +import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "./config";
+│ +import { SESSION_TTL_MS } from "./constants";
+│ +import { isSameOriginRequest } from "./origin";
+│ +import { verifySession, type AuthSession } from "./session";
+│ +
+│ +export function jsonNoStore(body: unknown, init?: { status?: number }): NextResponse {
+│ +  return NextResponse.json(body, {
+│ +    status: init?.status ?? 200,
+│ +    headers: {
+│ +      "Cache-Control": "no-store, max-age=0",
+│ +      Pragma: "no-cache",
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +/**
+│ + * State-changing auth endpoints require same-origin JSON requests. Combined
+│ + * with SameSite cookies this blocks cross-site request forgery.
+│ + */
+│ +export function rejectUnsafeMutation(request: Request): NextResponse | null {
+│ +  const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+│ +  if (!contentType.startsWith("application/json")) {
+│ +    return jsonNoStore({ error: "Unsupported request." }, { status: 415 });
+│ +  }
+│ +  if (!isSameOriginRequest(request)) {
+│ +    return jsonNoStore({ error: "Request origin not allowed." }, { status: 403 });
+│ +  }
+│ +  return null;
+│ +}
+│ +
+│ +export function getClientIp(request: Request): string {
+│ +  const cf = request.headers.get("cf-connecting-ip")?.trim();
+│ +  if (cf) return cf;
+│ +  const forwarded = request.headers.get("x-forwarded-for");
+│ +  if (forwarded) {
+│ +    const first = forwarded.split(",")[0]?.trim();
+│ +    if (first) return first;
+│ +  }
+│ +  return "unknown";
+│ +}
+│ +
+│ +export function readSessionCookie(request: Request): string | null {
+│ +  const secure = useSecureSessionCookie();
+│ +  const name = sessionCookieName(secure);
+│ +  const header = request.headers.get("cookie");
+│ +  if (!header) return null;
+│ +  for (const part of header.split(";")) {
+│ +    const [rawName, ...rest] = part.trim().split("=");
+│ +    if (rawName !== name) continue;
+│ +    const value = rest.join("=");
+│ +    if (!value) return null;
+│ +    try {
+│ +      return decodeURIComponent(value);
+│ +    } catch {
+│ +      return value;
+│ +    }
+│ +  }
+│ +  return null;
+│ +}
+│ +
+│ +export function setSessionCookie(
+│ +  response: NextResponse,
+│ +  token: [REDACTED],
+│ +  maxAgeSeconds: number = Math.floor(SESSION_TTL_MS / 1000),
+│ +): void {
+│ +  const secure = useSecureSessionCookie();
+│ +  response.cookies.set({
+│ +    name: sessionCookieName(secure),
+│ +    value: token,
+│ +    httpOnly: true,
+│ +    secure,
+│ +    sameSite: "lax",
+│ +    path: "/",
+│ +    maxAge: maxAgeSeconds,
+│ +  });
+│ +}
+│ … omitted 30 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/auth/server.ts
+│ @@ -0,0 +1,23 @@
+│ +import { cookies } from "next/headers";
+│ +import { getPrismaClient } from "@/server/db";
+│ +import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "./config";
+│ +import { verifySession, type AuthSession } from "./session";
+│ +
+│ +/**
+│ + * Server-component session lookup. Every call re-verifies the JWT expiry,
+│ + * hashed MySQL session row, revocation state and active ADMIN membership.
+│ + */
+│ +export async function getServerSession(): Promise<AuthSession | null> {
+│ +  const secure = useSecureSessionCookie();
+│ +  const name = sessionCookieName(secure);
+│ +  const store = await cookies();
+│ +  const token = [REDACTED]
+│ +  if (!token) return null;
+│ +  try {
+│ +    const secret = [REDACTED]
+│ +    const prisma = await getPrismaClient();
+│ +    return await verifySession(prisma, { token, secret, salt: name });
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ src/server/permissions/index.ts
+│ @@ -0,0 +1,33 @@
+│ +import type { AuthSession } from "@/server/auth/session";
+│ +import { getSessionFromRequest } from "@/server/auth/http";
+│ +import type { PrismaClient } from "@/server/db";
+│ +
+│ +export class PermissionError extends Error {
+│ +  readonly status: number;
+│ +  constructor(message = "Authentication required.", status = 401) {
+│ +    super(message);
+│ +    this.name = "PermissionError";
+│ +    this.status = status;
+│ +  }
+│ +}
+│ +
+│ +/**
+│ + * Standardized role guard for services and route handlers. `AuthSession` is
+│ + * produced by a fresh database-backed verification, so callers must always
+│ + * obtain/verify the session per request before granting access.
+│ + */
+│ +export function requireActiveAdmin(session: AuthSession | null | undefined): AuthSession {
+│ +  if (!session) throw new PermissionError("Authentication required.", 401);
+│ +  if (session.role !== "ADMIN") throw new PermissionError("Access denied.", 403);
+│ +  return session;
+│ +}
+│ +
+│ +export async function requireRequestAdmin(
+│ +  request: Request,
+│ +): Promise<{ session: AuthSession; prisma: PrismaClient }> {
+│ +  const { getPrismaClient } = await import("@/server/db");
+│ +  const prisma = await getPrismaClient();
+│ +  const session = await getSessionFromRequest(request, prisma);
+│ +  requireActiveAdmin(session);
+│ +  return { session: session as AuthSession, prisma };
+│ +}
+│ src/app/api/auth/sign-in/route.ts
+│ @@ -0,0 +1,50 @@
+│ +import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "@/server/auth/config";
+│ +import {
+│ +  getClientIp,
+│ +  jsonNoStore,
+│ +  rejectUnsafeMutation,
+│ +  setSessionCookie,
+│ +} from "@/server/auth/http";
+│ +import { SESSION_TTL_MS } from "@/server/auth/constants";
+│ +import { AuthServiceError, signIn } from "@/server/auth/service";
+│ +import { getPrismaClient } from "@/server/db";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +
+│ +  let body: unknown;
+│ +  try {
+│ +    body = await request.json();
+│ +  } catch {
+│ +    return jsonNoStore({ error: "Invalid request." }, { status: 400 });
+│ +  }
+│ +  const record = (body ?? {}) as Record<string, unknown>;
+│ +  const email = typeof record.email === "string" ? record.email : "";
+│ +  const password = [REDACTED] record.password === "string" ? record.password : "";
+│ +
+│ +  try {
+│ +    const prisma = await getPrismaClient();
+│ +    const secure = useSecureSessionCookie();
+│ +    const result = await signIn(prisma, {
+│ +      email,
+│ +      password,
+│ +      ip: getClientIp(request),
+│ +      secret: [REDACTED],
+│ +      salt: sessionCookieName(secure),
+│ +    });
+│ +    const response = jsonNoStore({
+│ +      ok: true,
+│ +      user: { name: result.user.name, email: result.user.email },
+│ +    });
+│ +    setSessionCookie(response, result.token, Math.floor(SESSION_TTL_MS / 1000));
+│ +    return response;
+│ +  } catch (error) {
+│ +    if (error instanceof AuthServiceError) {
+│ +      return jsonNoStore({ error: error.message }, { status: error.status });
+│ +    }
+│ +    return jsonNoStore({ error: "Unable to sign in right now." }, { status: 500 });
+│ +  }
+│ +}
+│ src/app/api/auth/sign-out/route.ts
+│ @@ -0,0 +1,39 @@
+│ +import { sessionCookieName, useSecureSessionCookie, getAuthSecret } from "@/server/auth/config";
+│ +import {
+│ +  clearSessionCookie,
+│ +  jsonNoStore,
+│ +  readSessionCookie,
+│ +  rejectUnsafeMutation,
+│ +} from "@/server/auth/http";
+│ +import { signOut } from "@/server/auth/service";
+│ +import { verifySession } from "@/server/auth/session";
+│ +import { getPrismaClient } from "@/server/db";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +
+│ +  const token = [REDACTED]
+│ +  if (token) {
+│ +    try {
+│ +      const prisma = await getPrismaClient();
+│ +      const secure = useSecureSessionCookie();
+│ +      const session = await verifySession(prisma, {
+│ +        token,
+│ +        secret: [REDACTED],
+│ +        salt: sessionCookieName(secure),
+│ +      });
+│ +      if (session) {
+│ +        await signOut(prisma, { sessionId: session.sessionId, userId: session.userId });
+│ +      }
+│ +    } catch {
+│ +      // Always clear the cookie and return success; never leak details.
+│ +    }
+│ +  }
+│ +
+│ +  const response = jsonNoStore({ ok: true });
+│ +  clearSessionCookie(response);
+│ +  return response;
+│ +}
+│ src/app/api/auth/activate/route.ts
+│ @@ -0,0 +1,31 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { AuthServiceError, activateWithInvite } from "@/server/auth/service";
+│ +import { getPrismaClient } from "@/server/db";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +
+│ +  let body: unknown;
+│ +  try {
+│ +    body = await request.json();
+│ +  } catch {
+│ +    return jsonNoStore({ error: "Invalid request." }, { status: 400 });
+│ +  }
+│ +  const record = (body ?? {}) as Record<string, unknown>;
+│ +  const token = [REDACTED] record.token === "string" ? record.token : "";
+│ +  const password = [REDACTED] record.password === "string" ? record.password : "";
+│ +
+│ +  try {
+│ +    const prisma = await getPrismaClient();
+│ +    await activateWithInvite(prisma, { token, password });
+│ +    return jsonNoStore({ ok: true, message: "Your account is active. You can sign in now." });
+│ +  } catch (error) {
+│ +    if (error instanceof AuthServiceError) {
+│ +      return jsonNoStore({ error: error.message }, { status: error.status });
+│ +    }
+│ +    return jsonNoStore({ error: "Unable to activate this account right now." }, { status: 500 });
+│ +  }
+│ +}
+│ src/app/api/auth/recover/route.ts
+│ @@ -0,0 +1,34 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { AuthServiceError, recoverWithToken } from "@/server/auth/service";
+│ +import { getPrismaClient } from "@/server/db";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +
+│ +  let body: unknown;
+│ +  try {
+│ +    body = await request.json();
+│ +  } catch {
+│ +    return jsonNoStore({ error: "Invalid request." }, { status: 400 });
+│ +  }
+│ +  const record = (body ?? {}) as Record<string, unknown>;
+│ +  const token = [REDACTED] record.token === "string" ? record.token : "";
+│ +  const password = [REDACTED] record.password === "string" ? record.password : "";
+│ +
+│ +  try {
+│ +    const prisma = await getPrismaClient();
+│ +    await recoverWithToken(prisma, { token, password });
+│ +    return jsonNoStore({
+│ +      ok: true,
+│ +      message: "Your password was reset and existing sessions were signed out.",
+│ +    });
+│ +  } catch (error) {
+│ +    if (error instanceof AuthServiceError) {
+│ +      return jsonNoStore({ error: error.message }, { status: error.status });
+│ +    }
+│ +    return jsonNoStore({ error: "Unable to reset your password right now." }, { status: 500 });
+│ +  }
+│ +}
+│ src/app/api/auth/recovery-request/route.ts
+│ @@ -0,0 +1,38 @@
+│ +import { getClientIp, jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { AuthServiceError, requestRecovery } from "@/server/auth/service";
+│ +import { getPrismaClient } from "@/server/db";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +/**
+│ + * Generic recovery-request acknowledgement. This endpoint never mints or
+│ + * returns a recovery link and never sends email; links are issued offline by
+│ + * a controlled administrator command after identity verification.
+│ + */
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +
+│ +  let body: unknown;
+│ +  try {
+│ +    body = await request.json();
+│ +  } catch {
+│ +    return jsonNoStore({ error: "Invalid request." }, { status: 400 });
+│ +  }
+│ +  const record = (body ?? {}) as Record<string, unknown>;
+│ +  const email = typeof record.email === "string" ? record.email : "";
+│ +
+│ +  try {
+│ +    const prisma = await getPrismaClient();
+│ +    const result = await requestRecovery(prisma, { email, ip: getClientIp(request) });
+│ +    return jsonNoStore({ ok: true, message: result.message });
+│ +  } catch (error) {
+│ +    if (error instanceof AuthServiceError) {
+│ +      return jsonNoStore({ error: error.message }, { status: error.status });
+│ +    }
+│ +    return jsonNoStore(
+│ +      { error: "If that address can recover an account, an administrator will follow up." },
+│ +      { status: 200 },
+│ +    );
+│ +  }
+│ +}
+│ src/server/auth/http.ts
+│ @@ -1,5 +1,6 @@
+│ +import type { PrismaClient } from "@/generated/prisma/client";
+│  import { NextResponse } from "next/server";
+│ -import { getPrismaClient, type PrismaClient } from "@/server/db";
+│ +import { getPrismaClient } from "@/server/db";
+│  import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "./config";
+│  import { SESSION_TTL_MS } from "./constants";
+│  import { isSameOriginRequest } from "./origin";
+│ src/server/permissions/index.ts
+│ @@ -1,6 +1,6 @@
+│ +import type { PrismaClient } from "@/generated/prisma/client";
+│  import type { AuthSession } from "@/server/auth/session";
+│  import { getSessionFromRequest } from "@/server/auth/http";
+│ -import type { PrismaClient } from "@/server/db";
+│
+│  export class PermissionError extends Error {
+│    readonly status: number;
+│ src/app/(auth)/layout.tsx
+│ @@ -0,0 +1,9 @@
+│ +import type { ReactNode } from "react";
+│ +
+│ +export default function AuthLayout({ children }: { children: ReactNode }) {
+│ +  return (
+│ +    <main className="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-6 px-6 py-16">
+│ +      {children}
+│ +    </main>
+│ +  );
+│ +}
+│ src/app/(auth)/sign-in/sign-in-form.tsx
+│ @@ -0,0 +1,81 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +
+│ +export function SignInForm() {
+│ +  const [email, setEmail] = useState("");
+│ +  const [password, setPassword] = useState("");
+│ +  const [error, setError] = useState("");
+│ +  const [pending, setPending] = useState(false);
+│ +
+│ +  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    setError("");
+│ +    setPending(true);
+│ +    try {
+│ +      const response = await fetch("/api/auth/sign-in", {
+│ +        method: "POST",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        credentials: "same-origin",
+│ +        body: JSON.stringify({ email, password }),
+│ +      });
+│ +      const data = (await response.json().catch(() => ({}))) as { error?: unknown };
+│ +      if (!response.ok) {
+│ +        setError(typeof data.error === "string" ? data.error : "Unable to sign in.");
+│ +        return;
+│ +      }
+│ +      window.location.assign("/");
+│ +    } catch {
+│ +      setError("Unable to sign in right now.");
+│ +    } finally {
+│ +      setPending(false);
+│ +    }
+│ +  }
+│ +
+│ +  return (
+│ +    <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+│ +      <div className="space-y-1">
+│ +        <label htmlFor="email" className="text-sm font-medium">
+│ +          Email
+│ +        </label>
+│ +        <input
+│ +          id="email"
+│ +          name="email"
+│ +          type="email"
+│ +          autoComplete="username"
+│ +          required
+│ +          value={email}
+│ +          onChange={(event) => setEmail(event.target.value)}
+│ +          className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        />
+│ +      </div>
+│ +      <div className="space-y-1">
+│ +        <label htmlFor="password" className="text-sm font-medium">
+│ +          Password
+│ +        </label>
+│ +        <input
+│ +          id="password"
+│ +          name="password"
+│ +          type="password"
+│ +          autoComplete="current-password"
+│ +          required
+│ +          value={password}
+│ +          onChange={(event) => setPassword(event.target.value)}
+│ +          className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        />
+│ +      </div>
+│ +      {error ? (
+│ +        <p role="alert" className="text-sm text-destructive">
+│ +          {error}
+│ +        </p>
+│ +      ) : null}
+│ +      <button
+│ +        type="submit"
+│ +        disabled={pending}
+│ +        className="w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-60"
+│ +      >
+│ +        {pending ? "Signing in…" : "Sign in"}
+│ +      </button>
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(auth)/sign-in/page.tsx
+│ @@ -0,0 +1,28 @@
+│ +import type { Metadata } from "next";
+│ +import Link from "next/link";
+│ +import { SignInForm } from "./sign-in-form";
+│ +
+│ +export const metadata: Metadata = { title: "Sign in — Studio CRM" };
+│ +
+│ +export default function SignInPage() {
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <div className="space-y-2">
+│ +        <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ +          Studio CRM
+│ +        </p>
+│ +        <h1 className="text-2xl font-semibold tracking-tight">Sign in</h1>
+│ +        <p className="text-sm text-muted-foreground">
+│ +          Private workspace access for invited studio members only.
+│ +        </p>
+│ +      </div>
+│ +      <SignInForm />
+│ +      <p className="text-sm text-muted-foreground">
+│ +        Need help signing in?{" "}
+│ +        <Link className="underline underline-offset-4" href="/recover">
+│ +          Account recovery
+│ +        </Link>
+│ +      </p>
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(auth)/password-setup-form.tsx
+│ @@ -0,0 +1,112 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +
+│ +export function PasswordSetupForm({
+│ +  endpoint,
+│ +  token,
+│ +  submitLabel,
+│ +  successMessage,
+│ +}: {
+│ +  endpoint: "/api/auth/activate" | "/api/auth/recover";
+│ +  token: [REDACTED]
+│ +  submitLabel: string;
+│ +  successMessage: string;
+│ +}) {
+│ +  const [password, setPassword] = useState("");
+│ +  const [confirmPassword, setConfirmPassword] = useState("");
+│ +  const [error, setError] = useState("");
+│ +  const [done, setDone] = useState(false);
+│ +  const [pending, setPending] = useState(false);
+│ +
+│ +  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    setError("");
+│ +    if (password !== confirmPassword) {
+│ +      setError("Passwords do not match.");
+│ +      return;
+│ +    }
+│ +    setPending(true);
+│ +    try {
+│ +      const response = await fetch(endpoint, {
+│ +        method: "POST",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        credentials: "same-origin",
+│ +        body: JSON.stringify({ token, password }),
+│ +      });
+│ +      const data = (await response.json().catch(() => ({}))) as { error?: unknown };
+│ +      if (!response.ok) {
+│ +        setError(typeof data.error === "string" ? data.error : "Unable to continue.");
+│ +        return;
+│ +      }
+│ +      setDone(true);
+│ +    } catch {
+│ +      setError("Unable to continue right now.");
+│ +    } finally {
+│ +      setPending(false);
+│ +    }
+│ +  }
+│ +
+│ +  if (done) {
+│ +    return (
+│ +      <div className="space-y-3" role="status">
+│ +        <p className="text-sm">{successMessage}</p>
+│ +        <a className="text-sm underline underline-offset-4" href="/sign-in">
+│ +          Continue to sign in
+│ +        </a>
+│ +      </div>
+│ +    );
+│ +  }
+│ +
+│ +  return (
+│ +    <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+│ +      <div className="space-y-1">
+│ +        <label htmlFor="new-password" className="text-sm font-medium">
+│ +          New password
+│ +        </label>
+│ +        <input
+│ +          id="new-password"
+│ +          name="new-password"
+│ +          type="password"
+│ +          autoComplete="new-password"
+│ +          required
+│ +          minLength={12}
+│ +          value={password}
+│ +          onChange={(event) => setPassword(event.target.value)}
+│ +          className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        />
+│ +        <p className="text-xs text-muted-foreground">
+│ … omitted 34 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(auth)/activate/page.tsx
+│ @@ -0,0 +1,45 @@
+│ +import type { Metadata } from "next";
+│ +import Link from "next/link";
+│ +import { PasswordSetupForm } from "../password-setup-form";
+│ +
+│ +export const metadata: Metadata = { title: "Activate account — Studio CRM" };
+│ +
+│ +export default async function ActivatePage({
+│ +  searchParams,
+│ +}: {
+│ +  searchParams: Promise<Record<string, string | string[] | undefined>>;
+│ +}) {
+│ +  const params = await searchParams;
+│ +  const token = [REDACTED] params.token === "string" ? params.token : "";
+│ +
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <div className="space-y-2">
+│ +        <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ +          Studio CRM
+│ +        </p>
+│ +        <h1 className="text-2xl font-semibold tracking-tight">Activate account</h1>
+│ +        <p className="text-sm text-muted-foreground">
+│ +          Set a password to activate your invited studio account.
+│ +        </p>
+│ +      </div>
+│ +      {token ? (
+│ +        <PasswordSetupForm
+│ +          endpoint="/api/auth/activate"
+│ +          token=[REDACTED]
+│ +          submitLabel="Activate account"
+│ +          successMessage="Your account is active. You can sign in now."
+│ +        />
+│ +      ) : (
+│ +        <p role="alert" className="text-sm text-destructive">
+│ +          This link is invalid or has expired.
+│ +        </p>
+│ +      )}
+│ +      <p className="text-sm text-muted-foreground">
+│ +        <Link className="underline underline-offset-4" href="/sign-in">
+│ +          Back to sign in
+│ +        </Link>
+│ +      </p>
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(auth)/recover/recovery-request-form.tsx
+│ @@ -0,0 +1,67 @@
+│ +"use client";
+│ +
+│ +import { useState, type FormEvent } from "react";
+│ +
+│ +export function RecoveryRequestForm() {
+│ +  const [email, setEmail] = useState("");
+│ +  const [message, setMessage] = useState("");
+│ +  const [pending, setPending] = useState(false);
+│ +
+│ +  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    setPending(true);
+│ +    setMessage("");
+│ +    try {
+│ +      const response = await fetch("/api/auth/recovery-request", {
+│ +        method: "POST",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        credentials: "same-origin",
+│ +        body: JSON.stringify({ email }),
+│ +      });
+│ +      const data = (await response.json().catch(() => ({}))) as { message?: unknown; error?: unknown };
+│ +      const text =
+│ +        typeof data.message === "string"
+│ +          ? data.message
+│ +          : typeof data.error === "string"
+│ +            ? data.error
+│ +            : "If that address can recover an account, an administrator will follow up.";
+│ +      setMessage(text);
+│ +    } catch {
+│ +      setMessage("Unable to submit a request right now.");
+│ +    } finally {
+│ +      setPending(false);
+│ +    }
+│ +  }
+│ +
+│ +  return (
+│ +    <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+│ +      <div className="space-y-1">
+│ +        <label htmlFor="recovery-email" className="text-sm font-medium">
+│ +          Email
+│ +        </label>
+│ +        <input
+│ +          id="recovery-email"
+│ +          name="email"
+│ +          type="email"
+│ +          autoComplete="username"
+│ +          required
+│ +          value={email}
+│ +          onChange={(event) => setEmail(event.target.value)}
+│ +          className="w-full rounded-md border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        />
+│ +      </div>
+│ +      {message ? (
+│ +        <p role="status" className="text-sm text-muted-foreground">
+│ +          {message}
+│ +        </p>
+│ +      ) : null}
+│ +      <button
+│ +        type="submit"
+│ +        disabled={pending}
+│ +        className="w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground disabled:opacity-60"
+│ +      >
+│ +        {pending ? "Submitting…" : "Request recovery"}
+│ +      </button>
+│ +    </form>
+│ +  );
+│ +}
+│ src/app/(auth)/recover/page.tsx
+│ @@ -0,0 +1,45 @@
+│ +import type { Metadata } from "next";
+│ +import Link from "next/link";
+│ +import { PasswordSetupForm } from "../password-setup-form";
+│ +import { RecoveryRequestForm } from "./recovery-request-form";
+│ +
+│ +export const metadata: Metadata = { title: "Account recovery — Studio CRM" };
+│ +
+│ +export default async function RecoverPage({
+│ +  searchParams,
+│ +}: {
+│ +  searchParams: Promise<Record<string, string | string[] | undefined>>;
+│ +}) {
+│ +  const params = await searchParams;
+│ +  const token = [REDACTED] params.token === "string" ? params.token : "";
+│ +
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <div className="space-y-2">
+│ +        <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ +          Studio CRM
+│ +        </p>
+│ +        <h1 className="text-2xl font-semibold tracking-tight">Account recovery</h1>
+│ +        <p className="text-sm text-muted-foreground">
+│ +          Recovery links are issued by an administrator after verifying your identity. Email
+│ +          delivery is not enabled.
+│ +        </p>
+│ +      </div>
+│ +      {token ? (
+│ +        <PasswordSetupForm
+│ +          endpoint="/api/auth/recover"
+│ +          token=[REDACTED]
+│ +          submitLabel="Reset password"
+│ +          successMessage="Your password was reset and existing sessions were signed out."
+│ +        />
+│ +      ) : (
+│ +        <RecoveryRequestForm />
+│ +      )}
+│ +      <p className="text-sm text-muted-foreground">
+│ +        <Link className="underline underline-offset-4" href="/sign-in">
+│ +          Back to sign in
+│ +        </Link>
+│ +      </p>
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -0,0 +1,32 @@
+│ +"use client";
+│ +
+│ +import { useState } from "react";
+│ +
+│ +export function SignOutButton() {
+│ +  const [pending, setPending] = useState(false);
+│ +
+│ +  async function handleSignOut() {
+│ +    setPending(true);
+│ +    try {
+│ +      await fetch("/api/auth/sign-out", {
+│ +        method: "POST",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        credentials: "same-origin",
+│ +        body: JSON.stringify({}),
+│ +      });
+│ +    } finally {
+│ +      window.location.assign("/sign-in");
+│ +    }
+│ +  }
+│ +
+│ +  return (
+│ +    <button
+│ +      type="button"
+│ +      onClick={handleSignOut}
+│ +      disabled={pending}
+│ +      className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-60"
+│ +    >
+│ +      {pending ? "Signing out…" : "Sign out"}
+│ +    </button>
+│ +  );
+│ +}
+│ src/app/(workspace)/layout.tsx
+│ @@ -0,0 +1,30 @@
+│ +import { redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { SignOutButton } from "./sign-out-button";
+│ +import type { ReactNode } from "react";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default async function WorkspaceLayout({ children }: { children: ReactNode }) {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +
+│ +  return (
+│ +    <div className="min-h-screen">
+│ +      <header className="border-b">
+│ +        <div className="mx-auto flex max-w-3xl items-center justify-between gap-4 px-6 py-4">
+│ +          <div>
+│ +            <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ +              Studio CRM
+│ +            </p>
+│ +            <p className="text-sm">
+│ +              {session.name} · {session.email}
+│ +            </p>
+│ +          </div>
+│ +          <SignOutButton />
+│ +        </div>
+│ +      </header>
+│ +      <main className="mx-auto max-w-3xl px-6 py-10">{children}</main>
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(workspace)/page.tsx
+│ @@ -0,0 +1,37 @@
+│ +import { redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { requireActiveAdmin } from "@/server/permissions";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default async function WorkspaceEntryPage() {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +  const admin = requireActiveAdmin(session);
+│ +
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <div className="space-y-2">
+│ +        <h1 className="text-3xl font-semibold tracking-tight">Workspace ready</h1>
+│ +        <p className="text-muted-foreground">
+│ +          Signed in as {admin.name} with equal administrator access. CRM workflows are added in
+│ +          later Phase 1 slices.
+│ +        </p>
+│ +      </div>
+│ +      <dl className="grid gap-3 rounded-lg border p-4 text-sm sm:grid-cols-2">
+│ +        <div>
+│ +          <dt className="text-muted-foreground">Health check</dt>
+│ +          <dd className="font-mono">
+│ +            <a className="underline underline-offset-4" href="/api/health">
+│ +              /api/health
+│ +            </a>
+│ +          </dd>
+│ +        </div>
+│ +        <div>
+│ +          <dt className="text-muted-foreground">Session</dt>
+│ +          <dd>Server-verified each request · expires after 8 hours</dd>
+│ +        </div>
+│ +      </dl>
+│ +    </div>
+│ +  );
+│ +}
+│ scripts/bootstrap-admins.ts
+│ @@ -0,0 +1,46 @@
+│ +import "dotenv/config";
+│ +import { ALLOWED_ADMIN_IDENTITIES } from "@/server/auth/constants";
+│ +import { bootstrapAdmins } from "@/server/auth/service";
+│ +import { createNodePrismaClient } from "@/server/db/node-client";
+│ +
+│ +/**
+│ + * Controlled production provisioning command for the four approved admin
+│ + * identities. Requires the explicit --confirm-bootstrap flag and a direct
+│ + * Node-runner database URL (DIRECT_DATABASE_URL). Idempotent: existing rows
+│ + * (including ACTIVE accounts, passwords and state) are never modified.
+│ + */
+│ +async function main() {
+│ +  if (!process.argv.includes("--confirm-bootstrap")) {
+│ +    console.error(
+│ +      "Refusing to run without explicit intent. Usage: pnpm auth:bootstrap --confirm-bootstrap",
+│ +    );
+│ +    process.exitCode = 1;
+│ +    return;
+│ +  }
+│ +  const url = process.env.DIRECT_DATABASE_URL?.trim();
+│ +  if (!url) {
+│ +    console.error("DIRECT_DATABASE_URL is required for the controlled bootstrap runner.");
+│ +    process.exitCode = 1;
+│ +    return;
+│ +  }
+│ +  const prisma = createNodePrismaClient(url);
+│ +  try {
+│ +    const result = await bootstrapAdmins(prisma, ALLOWED_ADMIN_IDENTITIES);
+│ +    console.log(
+│ +      JSON.stringify({
+│ +        created: result.created,
+│ +        existing: result.existing,
+│ +        identities: result.emails,
+│ +      }),
+│ +    );
+│ +  } finally {
+│ +    await prisma.$disconnect();
+│ +  }
+│ +}
+│ +
+│ +main().catch((error: unknown) => {
+│ +  console.error(
+│ +    `Bootstrap failed: ${error instanceof Error ? error.message : "unknown error"}`,
+│ +  );
+│ +  process.exitCode = 1;
+│ +});
+│ scripts/auth-admin.ts
+│ @@ -0,0 +1,151 @@
+│ +import "dotenv/config";
+│ +import { getAppBaseUrl } from "@/server/auth/config";
+│ +import { normalizeEmail } from "@/server/auth/constants";
+│ +import {
+│ +  addMember,
+│ +  deactivateUser,
+│ +  issueInviteToken,
+│ +  issueRecoveryToken,
+│ +  resetUserAccess,
+│ +  revokeSessionsForUser,
+│ +} from "@/server/auth/service";
+│ +import { createNodePrismaClient } from "@/server/db/node-client";
+│ +
+│ +/**
+│ + * Controlled offline administrator command. Every mutating command requires
+│ + * a matching --confirm-* flag, representing deliberate administrator
+│ + * confirmation after verifying the member's identity out of band.
+│ + *
+│ + * Token-bearing links are printed to stdout once for hand delivery only and
+│ + * are never stored in audit metadata or application logs.
+│ + */
+│ +const USAGE = `Usage: pnpm auth:admin <command> [options]
+│ +
+│ +Commands:
+│ +  list                                      List members (no secrets)
+│ +  add --email <email> --name <name> --confirm-add
+│ +  invite --email <email> --confirm-issue-invite
+│ +  recovery --email <email> --confirm-issue-recovery
+│ +  reset --email <email> --confirm-reset
+│ +  deactivate --email <email> --confirm-deactivate
+│ +  revoke-sessions --email <email> --confirm-revoke-sessions
+│ +`;
+│ +
+│ +function getOption(args: string[], name: string): string | null {
+│ +  const index = args.indexOf(name);
+│ +  if (index === -1) return null;
+│ +  const value = args[index + 1];
+│ +  if (!value || value.startsWith("--")) return null;
+│ +  return value;
+│ +}
+│ +
+│ +function requireEmail(args: string[]): string {
+│ +  const email = getOption(args, "--email");
+│ +  if (!email) throw new Error("--email is required.");
+│ +  const normalized = normalizeEmail(email);
+│ +  if (!normalized) throw new Error("--email must not be empty.");
+│ +  return normalized;
+│ +}
+│ +
+│ +function requireConfirm(args: string[], flag: string): void {
+│ +  if (!args.includes(flag)) throw new Error(`Refusing without explicit ${flag} confirmation.`);
+│ +}
+│ +
+│ +function printLink(kind: "activate" | "recover", token: [REDACTED] void {
+│ +  const base = getAppBaseUrl();
+│ +  console.log("\nSingle-use link (hand deliver securely; it is not logged):");
+│ +  console.log(`${base}/${kind}?token=[REDACTED]
+│ +}
+│ +
+│ +async function main() {
+│ +  const [command, ...args] = process.argv.slice(2);
+│ +  if (!command || command === "--help" || command === "-h") {
+│ +    console.log(USAGE);
+│ +    return;
+│ +  }
+│ +  const url = process.env.DIRECT_DATABASE_URL?.trim();
+│ +  if (!url) throw new Error("DIRECT_DATABASE_URL is required for the controlled admin runner.");
+│ +  const prisma = createNodePrismaClient(url);
+│ +
+│ +  try {
+│ +    switch (command) {
+│ +      case "list": {
+│ +        const users = await prisma.user.findMany({
+│ +          select: { id: true, email: true, name: true, role: true, state: true, activatedAt: true },
+│ +          orderBy: { email: "asc" },
+│ +        });
+│ +        for (const user of users) {
+│ +          console.log(
+│ … omitted 73 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/auth-setup.md
+│ @@ -0,0 +1,144 @@
+│ +# Authentication setup and administration runbook (Phase 1)
+│ +
+│ +Invite-only authentication for the four approved equal-admin identities.
+│ +No public registration, no anonymous access, no email dispatch and no
+│ +pre-set or shared passwords.
+│ +
+│ +## Environment keys
+│ +
+│ +Copy `.env.example` to `.env` and set local-only values:
+│ +
+│ +- `AUTH_SECRET` — Auth.js v5 JWT encryption secret, at least 32 characters.
+│ +  Generate a unique random value per environment; never commit or log it.
+│ +- `APP_BASE_URL` — public application origin used to build offline links
+│ +  (defaults to `http://localhost:3000` when unset).
+│ +- `DIRECT_DATABASE_URL` — direct connection used only by migrations and the
+│ +  controlled Node bootstrap/admin commands.
+│ +- `DATABASE_URL` / `HYPERDRIVE` — runtime connection (unchanged).
+│ +- `TEST_DATABASE_URL` — isolated loopback test database ending in `_test`.
+│ +
+│ +In production (`NODE_ENV=production`) the session cookie is always
+│ +`__Secure-authjs.session-token` with `HttpOnly`, `Secure`, `SameSite=Lax`,
+│ +`Path=/` and an 8-hour lifetime. Local HTTP development uses the non-prefixed
+│ +`authjs.session-token` name with the same flags except `Secure`.
+│ +
+│ +## Migration
+│ +
+│ +Migration 3 (`20261227000003_auth_credentials`) is additive:
+│ +
+│ +- `User.passwordHash` (nullable, PBKDF2-SHA256 hash only).
+│ +- `VerificationToken.purpose` (`INVITE` / `RECOVERY`, default `INVITE`) and
+│ +  supporting indexes.
+│ +- `AuthRateLimit` table for persistent hashed rate-limit buckets.
+│ +
+│ +Migrations 1 and 2 are unchanged. Apply from a controlled runner only:
+│ +`DIRECT_DATABASE_URL=... pnpm db:migrate`.
+│ +
+│ +## Seed/provision the four approved admins
+│ +
+│ +The exact allowlist is pinned in `src/server/auth/constants.ts` and is never
+│ +inferred from the email domain. All four have identical ADMIN privileges.
+│ +
+│ +```bash
+│ +DIRECT_DATABASE_URL=... pnpm auth:bootstrap --confirm-bootstrap
+│ +```
+│ +
+│ +The command requires the explicit `--confirm-bootstrap` flag and is
+│ +idempotent: it creates missing identities as `PENDING` with no password and
+│ +never modifies an existing row (an ACTIVE account, password or state is never
+│ +reset). Do not run it against a real database from tests or fixtures; tests
+│ +use synthetic identities in an isolated `_test` database. Never commit or log
+│ +database URLs.
+│ +
+│ +## Invitation, activation and recovery (offline, administrator-issued)
+│ +
+│ +Email delivery is deliberately disabled until the owner approves a mail
+│ +provider and domain ownership. Links are issued offline by an administrator
+│ +using the controlled Node command, which requires an explicit confirmation
+│ +flag for each action. Before issuing any link, verify the member's identity
+│ +out of band (known studio member, expected email address, in-person or
+│ +approved channel). Token-bearing links are printed to stdout once for hand
+│ +delivery; they are never written to audit metadata or application logs.
+│ +
+│ +```bash
+│ +# Add a pending member (deliberate confirmation)
+│ +DIRECT_DATABASE_URL=... pnpm auth:admin add \
+│ +  --email member@studio.xyz --name "Full Name" --confirm-add
+│ +
+│ +# Issue a single-use 24-hour activation link
+│ +DIRECT_DATABASE_URL=... pnpm auth:admin invite \
+│ +  --email member@studio.xyz --confirm-issue-invite
+│ +
+│ +# Issue a single-use 1-hour recovery link (active account only)
+│ +DIRECT_DATABASE_URL=... pnpm auth:admin recovery \
+│ +  --email member@studio.xyz --confirm-issue-recovery
+│ +
+│ +# Reset an active account: revoke all sessions and issue a recovery link
+│ +DIRECT_DATABASE_URL=... pnpm auth:admin reset \
+│ +  --email member@studio.xyz --confirm-reset
+│ … omitted 66 diff line(s) across 1 additional file(s)/section(s)
+│ package.json
+│ @@ -22,6 +22,8 @@
+│      "test:integration": "vitest run --config vitest.integration.config.ts",
+│      "test:e2e": "playwright test",
+│      "test:db:setup": "bash scripts/test-db/setup.sh",
+│ +    "auth:bootstrap": "tsx scripts/bootstrap-admins.ts",
+│ +    "auth:admin": "tsx scripts/auth-admin.ts",
+│      "postinstall": "prisma generate"
+│    },
+│    "dependencies": {
+│ .env.example
+│ @@ -1,15 +1,19 @@
+│  # Environment configuration keys only — never commit real values.
+│ -# Copy to .env for local development / controlled migration runners.
+│ +# Copy to .env for local development / controlled runners.
+│
+│  # Runtime database connection (Worker runtime; in Cloudflare this comes from the
+│  # HYPERDRIVE binding's connection string instead of a Worker secret).
+│  DATABASE_URL=
+│ -# Direct TLS connection used only by Prisma Migrate (never by request runtime).
+│ +# Direct connection used only by Prisma Migrate and controlled Node admin runners
+│ +# (never by request runtime).
+│  DIRECT_DATABASE_URL=
+│  # Isolated test database. Guarded: database name must end in `_test`.
+│  TEST_DATABASE_URL=
+│  # Local wrangler dev Hyperdrive connection string override (mysql:// scheme is
+│  # normalized to mariadb:// by src/server/db/url.ts).
+│  CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE=
+│ -# Auth.js session secret placeholder (auth implementation lands in a later brief).
+│ +# Auth.js v5 JWT encryption secret (at least 32 characters; generate a unique
+│ +# random value per environment and never commit or log it).
+│  AUTH_SECRET=
+│ +# Public application origin used to build offline administrator-issued links.
+│ +APP_BASE_URL=
+│ tests/e2e/smoke.spec.ts
+│ @@ -1,9 +1,48 @@
+│  import { test, expect } from "@playwright/test";
+│
+│ -test("entry page renders the foundation shell", async ({ page }) => {
+│ +test("root entry redirects unauthenticated visitors to sign-in", async ({ page }) => {
+│    await page.goto("/");
+│ -  await expect(page.getByRole("heading", { name: "Foundation ready" })).toBeVisible();
+│ -  await expect(page.getByRole("link", { name: "/api/health" })).toBeVisible();
+│ +  await expect(page).toHaveURL(/\/sign-in$/);
+│ +  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+│ +  await expect(page.getByLabel("Email")).toBeVisible();
+│ +  await expect(page.getByLabel("Password")).toBeVisible();
+│ +});
+│ +
+│ +test("sign-in page exposes recovery link and recovery explains offline links", async ({ page }) => {
+│ +  await page.goto("/sign-in");
+│ +  await page.getByRole("link", { name: "Account recovery" }).click();
+│ +  await expect(page).toHaveURL(/\/recover$/);
+│ +  await expect(page.getByRole("heading", { name: "Account recovery" })).toBeVisible();
+│ +  await expect(page.getByRole("button", { name: "Request recovery" })).toBeVisible();
+│ +});
+│ +
+│ +test("activation without a token shows invalid link", async ({ page }) => {
+│ +  await page.goto("/activate");
+│ +  await expect(page.getByRole("heading", { name: "Activate account" })).toBeVisible();
+│ +  await expect(page.getByRole("alert")).toContainText("invalid or has expired");
+│ +});
+│ +
+│ +test("cross-origin auth mutations are rejected", async ({ request }) => {
+│ +  const response = await request.post("/api/auth/sign-out", {
+│ +    headers: { "Content-Type": "application/json", Origin: "https://evil.example.test" },
+│ +    data: {},
+│ +  });
+│ +  expect(response.status()).toBe(403);
+│ +  expect(await response.json()).toEqual({ error: "Request origin not allowed." });
+│ +
+│ +  const recovery = await request.post("/api/auth/recovery-request", {
+│ +    headers: { "Content-Type": "application/json", Origin: "https://evil.example.test" },
+│ +    data: { email: "nobody@example.test" },
+│ +  });
+│ +  expect(recovery.status()).toBe(403);
+│ +});
+│ +
+│ +test("non-JSON auth mutations are rejected", async ({ request }) => {
+│ +  const response = await request.post("/api/auth/sign-in", {
+│ +    headers: { "Content-Type": "text/plain" },
+│ +    data: "email=x",
+│ +  });
+│ +  expect(response.status()).toBe(415);
+│  });
+│
+│  test("health endpoint returns ok", async ({ request }) => {
+│ src/server/auth/session.ts
+│ @@ -1,9 +1,14 @@
+│  import { decode, encode } from "next-auth/jwt";
+│ -import type { Prisma, PrismaClient } from "@/generated/prisma/client";
+│ +import type { Prisma as RuntimePrisma, PrismaClient as RuntimePrismaClient } from "@/generated/prisma/client";
+│ +import type { Prisma as NodePrisma, PrismaClient as NodePrismaClient } from "@/generated/prisma-node/client";
+│  import { SESSION_TTL_MS } from "./constants";
+│  import { generateOpaqueToken, hashAuthToken } from "./tokens";
+│
+│ -export type AuthDb = PrismaClient | Prisma.TransactionClient;
+│ +export type AuthDb =
+│ +  | RuntimePrismaClient
+│ +  | NodePrismaClient
+│ +  | RuntimePrisma.TransactionClient
+│ +  | NodePrisma.TransactionClient;
+│
+│  export type AuthSession = {
+│    sessionId: string;
+│ src/server/auth/service.ts
+│ @@ -1,4 +1,4 @@
+│ -import type { Prisma } from "@/generated/prisma/client";
+│ +import type { Prisma as RuntimePrisma } from "@/generated/prisma/client";
+│  import {
+│    ALLOWED_ADMIN_IDENTITIES,
+│    INVITE_TOKEN_TTL_MS,
+│ src/server/auth/service.ts
+│ @@ -44,7 +44,7 @@
+│    entityType?: string;
+│    entityId: string;
+│    action: string;
+│ -  metadata?: Prisma.InputJsonValue;
+│ +  metadata?: RuntimePrisma.InputJsonValue;
+│  };
+│
+│  async function writeAudit(db: AuthDb, input: AuditInput): Promise<void> {
+│ src/server/auth/session.ts
+│ @@ -1,14 +1,13 @@
+│  import { decode, encode } from "next-auth/jwt";
+│ -import type { Prisma as RuntimePrisma, PrismaClient as RuntimePrismaClient } from "@/generated/prisma/client";
+│ -import type { Prisma as NodePrisma, PrismaClient as NodePrismaClient } from "@/generated/prisma-node/client";
+│  import { SESSION_TTL_MS } from "./constants";
+│  import { generateOpaqueToken, hashAuthToken } from "./tokens";
+│
+│ -export type AuthDb =
+│ -  | RuntimePrismaClient
+│ -  | NodePrismaClient
+│ -  | RuntimePrisma.TransactionClient
+│ -  | NodePrisma.TransactionClient;
+│ +// Runtime (Cloudflare generator) and Node runner (nodejs generator) Prisma
+│ +// clients share the same schema but have nominally incompatible generated
+│ +// types. Services are exercised by both, so the shared structural parameter
+│ +// is intentionally loose at this boundary.
+│ +// eslint-disable-next-line @typescript-eslint/no-explicit-any
+│ +export type AuthDb = any;
+│
+│  export type AuthSession = {
+│    sessionId: string;
+│ src/server/auth/service.ts
+│ @@ -265,7 +265,7 @@
+│    const passwordHash = await hashPassword(input.password);
+│    const tokenHash = await hashAuthToken(token);
+│
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      const record = await tx.verificationToken.findUnique({ where: { tokenHash } });
+│      if (
+│        !record ||
+│ @@ -315,7 +315,7 @@
+│    const passwordHash = await hashPassword(input.password);
+│    const tokenHash = await hashAuthToken(token);
+│
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      const record = await tx.verificationToken.findUnique({ where: { tokenHash } });
+│      if (
+│        !record ||
+│ @@ -400,7 +400,7 @@
+│      seen.add(identity.email);
+│    }
+│
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      let created = 0;
+│      let existing = 0;
+│      for (const identity of normalized) {
+│ @@ -434,7 +434,7 @@
+│    input: { name: string; email: string; actorId?: string | null },
+│  ) {
+│    const identity = requireValidIdentity(input);
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      const existing = await tx.user.findUnique({ where: { email: identity.email } });
+│      if (existing) throw new AuthServiceError(409, "A member with this email already exists.");
+│      const user = await tx.user.create({
+│ @@ -470,7 +470,7 @@
+│  ): Promise<{ token: [REDACTED] expiresAt: Date; email: string }> {
+│    const now = input.now ?? new Date();
+│    const email = requireValidEmail(input.email);
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      const user = await tx.user.findUnique({ where: { email } });
+│      if (!user) throw new AuthServiceError(404, "Member not found.");
+│      if (user.state !== "ACTIVE") {
+│ @@ -507,7 +507,7 @@
+│    input: { userId: string; actorId?: string | null; now?: Date },
+│  ) {
+│    const now = input.now ?? new Date();
+│ -  return db.$transaction(async (tx) => {
+│ +  return db.$transaction(async (tx: AuthDb) => {
+│      const locked = await tx.$queryRaw<Array<{ id: string }>>`
+│        SELECT \`id\` FROM \`User\`
+│        WHERE \`role\` = 'ADMIN' AND \`state\` = 'ACTIVE'
+│ src/server/auth/config.ts
+│ @@ -26,7 +26,7 @@
+│   * Secure cookies are always used in production. Local HTTP development uses
+│   * the non-prefixed Auth.js cookie name.
+│   */
+│ -export function useSecureSessionCookie(env: NodeJS.ProcessEnv = process.env): boolean {
+│ +export function shouldUseSecureCookie(env: NodeJS.ProcessEnv = process.env): boolean {
+│    return env.NODE_ENV === "production";
+│  }
+│
+│ src/server/auth/http.ts
+│ @@ -1,7 +1,7 @@
+│  import type { PrismaClient } from "@/generated/prisma/client";
+│  import { NextResponse } from "next/server";
+│  import { getPrismaClient } from "@/server/db";
+│ -import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "./config";
+│ +import { getAuthSecret, sessionCookieName, shouldUseSecureCookie } from "./config";
+│  import { SESSION_TTL_MS } from "./constants";
+│  import { isSameOriginRequest } from "./origin";
+│  import { verifySession, type AuthSession } from "./session";
+│ @@ -43,7 +43,7 @@
+│  }
+│
+│  export function readSessionCookie(request: Request): string | null {
+│ -  const secure = useSecureSessionCookie();
+│ +  const secure = shouldUseSecureCookie();
+│    const name = sessionCookieName(secure);
+│    const header = request.headers.get("cookie");
+│    if (!header) return null;
+│ @@ -66,7 +66,7 @@
+│    token: [REDACTED],
+│    maxAgeSeconds: number = Math.floor(SESSION_TTL_MS / 1000),
+│  ): void {
+│ -  const secure = useSecureSessionCookie();
+│ +  const secure = shouldUseSecureCookie();
+│    response.cookies.set({
+│      name: sessionCookieName(secure),
+│      value: token,
+│ @@ -79,7 +79,7 @@
+│  }
+│
+│  export function clearSessionCookie(response: NextResponse): void {
+│ -  const secure = useSecureSessionCookie();
+│ +  const secure = shouldUseSecureCookie();
+│    response.cookies.set({
+│      name: sessionCookieName(secure),
+│      value: "",
+│ @@ -101,7 +101,7 @@
+│    try {
+│      const prisma = db ?? (await getPrismaClient());
+│      const secret = [REDACTED]
+│ -    const salt = sessionCookieName(useSecureSessionCookie());
+│ +    const salt = sessionCookieName(shouldUseSecureCookie());
+│      return await verifySession(prisma, { token, secret, salt });
+│    } catch {
+│      return null;
+│ src/server/auth/server.ts
+│ @@ -1,6 +1,6 @@
+│  import { cookies } from "next/headers";
+│  import { getPrismaClient } from "@/server/db";
+│ -import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "./config";
+│ +import { getAuthSecret, sessionCookieName, shouldUseSecureCookie } from "./config";
+│  import { verifySession, type AuthSession } from "./session";
+│
+│  /**
+│ @@ -8,7 +8,7 @@
+│   * hashed MySQL session row, revocation state and active ADMIN membership.
+│   */
+│  export async function getServerSession(): Promise<AuthSession | null> {
+│ -  const secure = useSecureSessionCookie();
+│ +  const secure = shouldUseSecureCookie();
+│    const name = sessionCookieName(secure);
+│    const store = await cookies();
+│    const token = [REDACTED]
+│ src/app/api/auth/sign-in/route.ts
+│ @@ -1,4 +1,4 @@
+│ -import { getAuthSecret, sessionCookieName, useSecureSessionCookie } from "@/server/auth/config";
+│ +import { getAuthSecret, sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│  import {
+│    getClientIp,
+│    jsonNoStore,
+│ @@ -27,7 +27,7 @@
+│
+│    try {
+│      const prisma = await getPrismaClient();
+│ -    const secure = useSecureSessionCookie();
+│ +    const secure = shouldUseSecureCookie();
+│      const result = await signIn(prisma, {
+│        email,
+│        password,
+│ src/app/api/auth/sign-out/route.ts
+│ @@ -1,4 +1,4 @@
+│ -import { sessionCookieName, useSecureSessionCookie, getAuthSecret } from "@/server/auth/config";
+│ +import { sessionCookieName, shouldUseSecureCookie, getAuthSecret } from "@/server/auth/config";
+│  import {
+│    clearSessionCookie,
+│    jsonNoStore,
+│ @@ -19,7 +19,7 @@
+│    if (token) {
+│      try {
+│        const prisma = await getPrismaClient();
+│ -      const secure = useSecureSessionCookie();
+│ +      const secure = shouldUseSecureCookie();
+│        const session = await verifySession(prisma, {
+│          token,
+│          secret: [REDACTED],
+│ src/app/(auth)/sign-in/sign-in-form.tsx
+│ @@ -1,8 +1,10 @@
+│  "use client";
+│
+│  import { useState, type FormEvent } from "react";
+│ +import { useRouter } from "next/navigation";
+│
+│  export function SignInForm() {
+│ +  const router = useRouter();
+│    const [email, setEmail] = useState("");
+│    const [password, setPassword] = useState("");
+│    const [error, setError] = useState("");
+│ src/app/(auth)/sign-in/sign-in-form.tsx
+│ @@ -26,7 +26,8 @@
+│          setError(typeof data.error === "string" ? data.error : "Unable to sign in.");
+│          return;
+│        }
+│ -      window.location.assign("/");
+│ +      router.push("/");
+│ +      router.refresh();
+│      } catch {
+│        setError("Unable to sign in right now.");
+│      } finally {
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -1,8 +1,10 @@
+│  "use client";
+│
+│  import { useState } from "react";
+│ +import { useRouter } from "next/navigation";
+│
+│  export function SignOutButton() {
+│ +  const router = useRouter();
+│    const [pending, setPending] = useState(false);
+│
+│    async function handleSignOut() {
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -17,7 +17,8 @@
+│          body: JSON.stringify({}),
+│        });
+│      } finally {
+│ -      window.location.assign("/sign-in");
+│ +      router.push("/sign-in");
+│ +      router.refresh();
+│      }
+│    }
+│
+│ tests/e2e/smoke.spec.ts
+│ @@ -19,7 +19,7 @@
+│  test("activation without a token shows invalid link", async ({ page }) => {
+│    await page.goto("/activate");
+│    await expect(page.getByRole("heading", { name: "Activate account" })).toBeVisible();
+│ -  await expect(page.getByRole("alert")).toContainText("invalid or has expired");
+│ +  await expect(page.getByText("This link is invalid or has expired.")).toBeVisible();
+│  });
+│
+│  test("cross-origin auth mutations are rejected", async ({ request }) => {
+│ /Users/rishitsingh/.hermes/cache/scratch/auth-browser-smoke.ts
+│ @@ -0,0 +1,71 @@
+│ +import { createHash, randomUUID } from "node:crypto";
+│ +import { config as loadEnv } from "dotenv";
+│ +import { chromium } from "/Users/rishitsingh/Coding /studiocanelle-crm/node_modules/@playwright/test/index.mjs";
+│ +import { createNodePrismaClient } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/db/node-client";
+│ +import { hashPassword } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/auth/password";
+│ +
+│ +const repo = "/Users/rishitsingh/Coding /studiocanelle-crm";
+│ +loadEnv({ path: `${repo}/.env.test`, quiet: true });
+│ +const databaseUrl = process.env.TEST_DATABASE_URL;
+│ +if (!databaseUrl) throw new Error("TEST_DATABASE_URL missing");
+│ +
+│ +const email = `it-auth-browser-${randomUUID()}@example.test`;
+│ +const password = "[REDACTED]";
+│ +const prisma = createNodePrismaClient(databaseUrl);
+│ +let userId: string | undefined;
+│ +const browser = await chromium.launch();
+│ +try {
+│ +  const user = await prisma.user.create({
+│ +    data: {
+│ +      email,
+│ +      name: "Synthetic Browser Smoke",
+│ +      role: "ADMIN",
+│ +      state: "ACTIVE",
+│ +      passwordHash: await hashPassword(password),
+│ +      activatedAt: new Date(),
+│ +    },
+│ +  });
+│ +  userId = user.id;
+│ +
+│ +  const context = await browser.newContext();
+│ +  const page = await context.newPage();
+│ +  const base = "http://127.0.0.1:3001";
+│ +
+│ +  await page.goto(`${base}/`);
+│ +  await page.waitForURL(/\/sign-in$/);
+│ +  console.log("step1 unauthenticated redirect ok");
+│ +
+│ +  await page.getByLabel("Email").fill(email);
+│ +  await page.getByLabel("Password").fill(password);
+│ +  await page.getByRole("button", { name: "Sign in" }).click();
+│ +  await page.waitForURL(`${base}/`, { timeout: 15000 });
+│ +  await page.getByRole("heading", { name: "Workspace ready" }).waitFor();
+│ +  console.log("step2 sign-in reached protected entry ok");
+│ +
+│ +  const cookies = await context.cookies();
+│ +  const session = cookies.find((c) => c.name.includes("authjs.session-token"));
+│ +  if (!session || !session.httpOnly || session.sameSite !== "Lax") {
+│ +    throw new Error("session cookie flags unexpected");
+│ +  }
+│ +  console.log("step3 cookie HttpOnly/SameSite ok, secure=" + session.secure);
+│ +
+│ +  await page.getByRole("button", { name: "Sign out" }).click();
+│ +  await page.waitForURL(/\/sign-in$/, { timeout: 15000 });
+│ +  await page.goto(`${base}/`);
+│ +  await page.waitForURL(/\/sign-in$/);
+│ +  console.log("step4 sign-out and protected denial ok");
+│ +  await context.close();
+│ +} finally {
+│ +  await browser.close();
+│ +  if (userId) {
+│ +    const keys = ["sign-in-email", "sign-in-ip"].map((scope) => {
+│ +      const id = scope === "sign-in-email" ? email : "unknown";
+│ +      return createHash("sha256").update(`${scope}:${id}`).digest("hex");
+│ +    });
+│ +    await prisma.session.deleteMany({ where: { userId } });
+│ +    await prisma.activityLog.deleteMany({ where: { actorId: userId } });
+│ +    await prisma.authRateLimit.deleteMany({ where: { key: { in: keys } } });
+│ +    await prisma.user.deleteMany({ where: { id: userId } });
+│ +  }
+│ +  await prisma.$disconnect();
+│ +}
+│ /Users/rishitsingh/.hermes/cache/scratch/auth-browser-smoke.ts
+│ @@ -1,11 +1,8 @@
+│  import { createHash, randomUUID } from "node:crypto";
+│ -import { config as loadEnv } from "dotenv";
+│  import { chromium } from "/Users/rishitsingh/Coding /studiocanelle-crm/node_modules/@playwright/test/index.mjs";
+│  import { createNodePrismaClient } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/db/node-client";
+│  import { hashPassword } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/auth/password";
+│
+│ -const repo = "/Users/rishitsingh/Coding /studiocanelle-crm";
+│ -loadEnv({ path: `${repo}/.env.test`, quiet: true });
+│  const databaseUrl = process.env.TEST_DATABASE_URL;
+│  if (!databaseUrl) throw new Error("TEST_DATABASE_URL missing");
+│
+│ /Users/rishitsingh/.hermes/cache/scratch/auth-browser-smoke.ts
+│ @@ -3,66 +3,73 @@
+│  import { createNodePrismaClient } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/db/node-client";
+│  import { hashPassword } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/auth/password";
+│
+│ -const databaseUrl = process.env.TEST_DATABASE_URL;
+│ -if (!databaseUrl) throw new Error("TEST_DATABASE_URL missing");
+│ +async function main() {
+│ +  const databaseUrl = process.env.TEST_DATABASE_URL;
+│ +  if (!databaseUrl) throw new Error("TEST_DATABASE_URL missing");
+│
+│ -const email = `it-auth-browser-${randomUUID()}@example.test`;
+│ -const password = "[REDACTED]";
+│ -const prisma = createNodePrismaClient(databaseUrl);
+│ -let userId: string | undefined;
+│ -const browser = await chromium.launch();
+│ -try {
+│ -  const user = await prisma.user.create({
+│ -    data: {
+│ -      email,
+│ -      name: "Synthetic Browser Smoke",
+│ -      role: "ADMIN",
+│ -      state: "ACTIVE",
+│ -      passwordHash: await hashPassword(password),
+│ -      activatedAt: new Date(),
+│ -    },
+│ -  });
+│ -  userId = user.id;
+│ +  const email = `it-auth-browser-${randomUUID()}@example.test`;
+│ +  const password = "[REDACTED]";
+│ +  const prisma = createNodePrismaClient(databaseUrl);
+│ +  let userId: string | undefined;
+│ +  const browser = await chromium.launch();
+│ +  try {
+│ +    const user = await prisma.user.create({
+│ +      data: {
+│ +        email,
+│ +        name: "Synthetic Browser Smoke",
+│ +        role: "ADMIN",
+│ +        state: "ACTIVE",
+│ +        passwordHash: await hashPassword(password),
+│ +        activatedAt: new Date(),
+│ +      },
+│ +    });
+│ +    userId = user.id;
+│
+│ -  const context = await browser.newContext();
+│ -  const page = await context.newPage();
+│ -  const base = "http://127.0.0.1:3001";
+│ +    const context = await browser.newContext();
+│ +    const page = await context.newPage();
+│ +    const base = "http://127.0.0.1:3001";
+│
+│ -  await page.goto(`${base}/`);
+│ -  await page.waitForURL(/\/sign-in$/);
+│ -  console.log("step1 unauthenticated redirect ok");
+│ +    await page.goto(`${base}/`);
+│ +    await page.waitForURL(/\/sign-in$/);
+│ +    console.log("step1 unauthenticated redirect ok");
+│
+│ -  await page.getByLabel("Email").fill(email);
+│ -  await page.getByLabel("Password").fill(password);
+│ -  await page.getByRole("button", { name: "Sign in" }).click();
+│ -  await page.waitForURL(`${base}/`, { timeout: 15000 });
+│ -  await page.getByRole("heading", { name: "Workspace ready" }).waitFor();
+│ -  console.log("step2 sign-in reached protected entry ok");
+│ +    await page.getByLabel("Email").fill(email);
+│ +    await page.getByLabel("Password").fill(password);
+│ +    await page.getByRole("button", { name: "Sign in" }).click();
+│ +    await page.waitForURL(`${base}/`, { timeout: 15000 });
+│ +    await page.getByRole("heading", { name: "Workspace ready" }).waitFor();
+│ +    console.log("step2 sign-in reached protected entry ok");
+│
+│ -  const cookies = await context.cookies();
+│ -  const session = cookies.find((c) => c.name.includes("authjs.session-token"));
+│ -  if (!session || !session.httpOnly || session.sameSite !== "Lax") {
+│ -    throw new Error("session cookie flags unexpected");
+│ +    const cookies = await context.cookies();
+│ +    const session = cookies.find((c) => c.name.includes("authjs.session-token"));
+│ +    if (!session || !session.httpOnly || session.sameSite !== "Lax") {
+│ … omitted 51 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/auth/origin.ts
+│ @@ -1,19 +1,38 @@
+│  /**
+│   * Same-origin validation for state-changing request handlers. Auth endpoints
+│ - * accept JSON only and require an Origin header matching the request origin;
+│ - * cross-site fetch metadata is rejected. Combined with SameSite cookies this
+│ - * prevents CSRF on the invite-only application.
+│ + * accept JSON only and require an Origin header matching the request's public
+│ + * host/protocol (direct or via trusted proxy headers); cross-site fetch
+│ + * metadata is rejected. Combined with SameSite cookies this prevents CSRF on
+│ + * the invite-only application.
+│   */
+│  export function isSameOriginRequest(request: Request): boolean {
+│    const origin = request.headers.get("origin");
+│    if (!origin) return false;
+│ -  let requestOrigin: string;
+│ +  let parsed: URL;
+│    try {
+│ -    requestOrigin = new URL(request.url).origin;
+│ +    parsed = new URL(origin);
+│    } catch {
+│      return false;
+│    }
+│ -  if (origin !== requestOrigin) return false;
+│ +  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+│ +
+│ +  let requestUrl: URL;
+│ +  try {
+│ +    requestUrl = new URL(request.url);
+│ +  } catch {
+│ +    return false;
+│ +  }
+│ +  const forwardedHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+│ +  const hostHeader = request.headers.get("host")?.trim();
+│ +  const expectedHost = (forwardedHost || hostHeader || requestUrl.host).toLowerCase();
+│ +  const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+│ +  const expectedProto = (
+│ +    forwardedProto || requestUrl.protocol.replace(":", "")
+│ +  ).toLowerCase();
+│ +
+│ +  if (parsed.host.toLowerCase() !== expectedHost) return false;
+│ +  if (parsed.protocol.replace(":", "").toLowerCase() !== expectedProto) return false;
+│ +
+│    const site = request.headers.get("sec-fetch-site");
+│    if (site && site !== "same-origin" && site !== "none") return false;
+│    return true;
+│ tests/unit/auth-config.test.ts
+│ @@ -0,0 +1,60 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  getAppBaseUrl,
+│ +  getAuthSecret,
+│ +  sessionCookieName,
+│ +  shouldUseSecureCookie,
+│ +} from "@/server/auth/config";
+│ +import { isSameOriginRequest } from "@/server/auth/origin";
+│ +
+│ +describe("auth runtime config", () => {
+│ +  it("requires a strong secret and never returns an empty value", () => {
+│ +    expect(() => getAuthSecret({} as NodeJS.ProcessEnv)).toThrow();
+│ +    expect(() => getAuthSecret({ AUTH_SECRET: "short" } as NodeJS.ProcessEnv)).toThrow();
+│ +    const secret = "[REDACTED]";
+│ +    expect(getAuthSecret({ AUTH_SECRET: [REDACTED] } as NodeJS.ProcessEnv)).toBe(secret);
+│ +  });
+│ +
+│ +  it("uses secure __Secure- cookie naming in production only", () => {
+│ +    expect(shouldUseSecureCookie({ NODE_ENV: "production" } as NodeJS.ProcessEnv)).toBe(true);
+│ +    expect(shouldUseSecureCookie({ NODE_ENV: "development" } as NodeJS.ProcessEnv)).toBe(false);
+│ +    expect(sessionCookieName(true)).toBe("__Secure-authjs.session-token");
+│ +    expect(sessionCookieName(false)).toBe("authjs.session-token");
+│ +  });
+│ +
+│ +  it("derives a validated app base URL", () => {
+│ +    expect(getAppBaseUrl({ APP_BASE_URL: "https://crm.example.test/path" } as NodeJS.ProcessEnv)).toBe(
+│ +      "https://crm.example.test",
+│ +    );
+│ +    expect(getAppBaseUrl({} as NodeJS.ProcessEnv)).toBe("http://localhost:3000");
+│ +    expect(() => getAppBaseUrl({ APP_BASE_URL: "javascript:alert(1)" } as NodeJS.ProcessEnv)).toThrow();
+│ +  });
+│ +});
+│ +
+│ +describe("same-origin validation via proxy host headers", () => {
+│ +  it("compares Origin against Host/X-Forwarded-Host used by the runtime", () => {
+│ +    const request = new Request("http://localhost:3001/api/auth/sign-in", {
+│ +      method: "POST",
+│ +      headers: {
+│ +        origin: "https://crm.example.test",
+│ +        host: "localhost:3001",
+│ +        "x-forwarded-host": "crm.example.test",
+│ +        "x-forwarded-proto": "https",
+│ +        "sec-fetch-site": "same-origin",
+│ +      },
+│ +    });
+│ +    expect(isSameOriginRequest(request)).toBe(true);
+│ +  });
+│ +
+│ +  it("rejects protocol downgrade/upgrade mismatches", () => {
+│ +    const request = new Request("http://localhost:3001/api/auth/sign-in", {
+│ +      method: "POST",
+│ +      headers: {
+│ +        origin: "https://crm.example.test",
+│ +        "x-forwarded-host": "crm.example.test",
+│ +        "x-forwarded-proto": "http",
+│ +      },
+│ +    });
+│ +    expect(isSameOriginRequest(request)).toBe(false);
+│ +  });
+│ +});
+│ tests/unit/auth-config.test.ts
+│ @@ -7,27 +7,31 @@
+│  } from "@/server/auth/config";
+│  import { isSameOriginRequest } from "@/server/auth/origin";
+│
+│ +function env(values: Record<string, string | undefined>): NodeJS.ProcessEnv {
+│ +  return values as unknown as NodeJS.ProcessEnv;
+│ +}
+│ +
+│  describe("auth runtime config", () => {
+│    it("requires a strong secret and never returns an empty value", () => {
+│ -    expect(() => getAuthSecret({} as NodeJS.ProcessEnv)).toThrow();
+│ -    expect(() => getAuthSecret({ AUTH_SECRET: "short" } as NodeJS.ProcessEnv)).toThrow();
+│ +    expect(() => getAuthSecret(env({}))).toThrow();
+│ +    expect(() => getAuthSecret(env({ AUTH_SECRET: "short" }))).toThrow();
+│      const secret = "[REDACTED]";
+│ -    expect(getAuthSecret({ AUTH_SECRET: [REDACTED] } as NodeJS.ProcessEnv)).toBe(secret);
+│ +    expect(getAuthSecret(env({ AUTH_SECRET: [REDACTED] }))).toBe(secret);
+│    });
+│
+│    it("uses secure __Secure- cookie naming in production only", () => {
+│ -    expect(shouldUseSecureCookie({ NODE_ENV: "production" } as NodeJS.ProcessEnv)).toBe(true);
+│ -    expect(shouldUseSecureCookie({ NODE_ENV: "development" } as NodeJS.ProcessEnv)).toBe(false);
+│ +    expect(shouldUseSecureCookie(env({ NODE_ENV: "production" }))).toBe(true);
+│ +    expect(shouldUseSecureCookie(env({ NODE_ENV: "development" }))).toBe(false);
+│      expect(sessionCookieName(true)).toBe("__Secure-authjs.session-token");
+│      expect(sessionCookieName(false)).toBe("authjs.session-token");
+│    });
+│
+│    it("derives a validated app base URL", () => {
+│ -    expect(getAppBaseUrl({ APP_BASE_URL: "https://crm.example.test/path" } as NodeJS.ProcessEnv)).toBe(
+│ +    expect(getAppBaseUrl(env({ APP_BASE_URL: "https://crm.example.test/path" }))).toBe(
+│        "https://crm.example.test",
+│      );
+│ -    expect(getAppBaseUrl({} as NodeJS.ProcessEnv)).toBe("http://localhost:3000");
+│ -    expect(() => getAppBaseUrl({ APP_BASE_URL: "javascript:alert(1)" } as NodeJS.ProcessEnv)).toThrow();
+│ +    expect(getAppBaseUrl(env({}))).toBe("http://localhost:3000");
+│ +    expect(() => getAppBaseUrl(env({ APP_BASE_URL: "javascript:alert(1)" }))).toThrow();
+│    });
+│  });
+│
+│ /Users/rishitsingh/.hermes/cache/scratch/clean-test-ratelimits.ts
+│ @@ -0,0 +1,18 @@
+│ +import { createNodePrismaClient } from "/Users/rishitsingh/Coding /studiocanelle-crm/src/server/db/node-client";
+│ +
+│ +async function main() {
+│ +  const url = process.env.TEST_DATABASE_URL;
+│ +  if (!url) throw new Error("TEST_DATABASE_URL missing");
+│ +  const prisma = createNodePrismaClient(url);
+│ +  try {
+│ +    const removed = await prisma.authRateLimit.deleteMany({});
+│ +    console.log(`removed ${removed.count} leftover synthetic rate-limit rows`);
+│ +  } finally {
+│ +    await prisma.$disconnect();
+│ +  }
+│ +}
+│ +
+│ +main().catch((error: unknown) => {
+│ +  console.error(error);
+│ +  process.exitCode = 1;
+│ +});
+│ tests/integration/auth.test.ts
+│ @@ -426,10 +426,12 @@
+│
+│        // Isolate the explicit JWT expiry check: database row still valid later,
+│        // token exp is already in the past.
+│ +      const freshIp = `ip-${randomUUID()}`;
+│ +      c.rateKeys.push(["sign-in-ip", freshIp]);
+│        const fresh = await signIn(prisma, {
+│          email,
+│          password,
+│ -        ip: `ip-${randomUUID()}`,
+│ +        ip: freshIp,
+│          secret: [REDACTED],
+│          salt: TEST_SALT,
+│        });
+│ tests/integration/auth.test.ts
+│ @@ -580,22 +580,26 @@
+│
+│        // Unknown accounts share the same persisted buckets and generic 429.
+│        for (let i = 0; i < SIGN_IN_EMAIL_LIMIT.limit; i += 1) {
+│ +        const unknownIp = `ip-${randomUUID()}`;
+│ +        c.rateKeys.push(["sign-in-ip", unknownIp]);
+│          await expect(
+│            signIn(prisma, {
+│              email: unknown,
+│              password: "[REDACTED]",
+│ -            ip: `ip-${randomUUID()}`,
+│ +            ip: unknownIp,
+│              now,
+│              secret: [REDACTED],
+│              salt: TEST_SALT,
+│            }),
+│          ).rejects.toMatchObject({ status: 401 });
+│        }
+│ +      const blockedUnknownIp = `ip-${randomUUID()}`;
+│ +      c.rateKeys.push(["sign-in-ip", blockedUnknownIp]);
+│        await expect(
+│          signIn(prisma, {
+│            email: unknown,
+│            password: "[REDACTED]",
+│ -          ip: `ip-${randomUUID()}`,
+│ +          ip: blockedUnknownIp,
+│            now,
+│            secret: [REDACTED],
+│            salt: TEST_SALT,
+│ tests/integration/auth.test.ts
+│ @@ -427,7 +427,7 @@
+│        // Isolate the explicit JWT expiry check: database row still valid later,
+│        // token exp is already in the past.
+│        const freshIp = `ip-${randomUUID()}`;
+│ -      c.rateKeys.push(["sign-in-ip", freshIp]);
+│ +      c.rateKeys.add(rateKey("sign-in-ip", freshIp));
+│        const fresh = await signIn(prisma, {
+│          email,
+│          password,
+│ tests/integration/auth.test.ts
+│ @@ -581,7 +581,7 @@
+│        // Unknown accounts share the same persisted buckets and generic 429.
+│        for (let i = 0; i < SIGN_IN_EMAIL_LIMIT.limit; i += 1) {
+│          const unknownIp = `ip-${randomUUID()}`;
+│ -        c.rateKeys.push(["sign-in-ip", unknownIp]);
+│ +        c.rateKeys.add(rateKey("sign-in-ip", unknownIp));
+│          await expect(
+│            signIn(prisma, {
+│              email: unknown,
+│ tests/integration/auth.test.ts
+│ @@ -594,7 +594,7 @@
+│          ).rejects.toMatchObject({ status: 401 });
+│        }
+│        const blockedUnknownIp = `ip-${randomUUID()}`;
+│ -      c.rateKeys.push(["sign-in-ip", blockedUnknownIp]);
+│ +      c.rateKeys.add(rateKey("sign-in-ip", blockedUnknownIp));
+│        await expect(
+│          signIn(prisma, {
+│            email: unknown,
+Implemented invite-only authentication on the foundation without committing, pushing, deploying, sending email, or creating accounts in any real database. `dream_build.md` remains byte-identical (sha256 verified: 2886963b…c51).
+
+Changed/added files
+- Schema/migration: `prisma/schema.prisma`, new `prisma/migrations/20261227000003_auth_credentials/migration.sql` (additive: `User.passwordHash`, `VerificationToken.purpose` INVITE/RECOVERY + indexes, `AuthRateLimit`). Migrations 1–2 untouched.
+- Auth services: `src/server/auth/{constants,config,password,tokens,rate-limit,origin,session,service,http,server}.ts`, `src/server/permissions/index.ts`.
+- API: `src/app/api/auth/{sign-in,sign-out,activate,recover,recovery-request}/route.ts`.
+- UI: `src/app/(auth)/{layout.tsx,sign-in,activate,recover,password-setup-form.tsx}`; protected entry moved to `src/app/(workspace)/{layout.tsx,page.tsx,sign-out-button.tsx}`; removed `src/app/page.tsx`.
+- Commands: `scripts/bootstrap-admins.ts` (`--confirm-bootstrap`), `scripts/auth-admin.ts` (explicit per-action `--confirm-*` flags for add/invite/recovery/reset/deactivate/revoke-sessions/list).
+- Config/docs: `.env.example` (keys only, added `APP_BASE_URL`), `package.json` + `pnpm-lock.yaml` (pinned `next-auth@5.0.0-beta.32`, `auth:bootstrap`/`auth:admin` scripts), `docs/runbooks/auth-setup.md`.
+- Tests: `tests/unit/{auth-password,auth-origin,auth-config}.test.ts`, `tests/integration/auth.test.ts`, updated `tests/e2e/smoke.spec.ts`.
+
+Verification actually run
+- `pnpm prisma validate`: pass.
+- `pnpm lint`: pass, 0 errors/warnings.
+- `pnpm typecheck`: pass.
+- `pnpm test:unit`: 6 files, 23 tests passed (red-first new tests failed before implementation).
+- `pnpm test:integration`: 2 files, 20 tests passed against isolated `_test` MySQL; exact cleanup verified (User/Session/ActivityLog/VerificationToken/AuthRateLimit counts all 0 after run).
+- `pnpm test:e2e`: 6 Chromium tests passed (log with warnings; all pass).
+- `pnpm build`: pass.
+- `pnpm cf:build`: pass (OpenNext worker generated).
+- Browser sign-in smoke: ran an external scratch Playwright script against `next dev` on 127.0.0.1:3001 with an isolated synthetic active admin in the test DB; verified unauthenticated redirect, real form sign-in to protected entry, HttpOnly/SameSite cookie, sign-out revocation/redirect, and exact cleanup. Synthetic test DB returned to 0 rows.
+- `pnpm auth:bootstrap` without confirmation refused (exit 1); `pnpm auth:admin --help` prints usage. Neither was run against a real database.
+
+Security/behaviour notes (assumptions)
+- Auth.js v5 beta.32 `next-auth/jwt` encode/decode; explicit `exp` check plus MySQL session hash/revocation/expiry/ACTIVE ADMIN re-check on every protected request. Secure `__Secure-authjs.session-token` cookie when `NODE_ENV=production`; dev uses non-prefixed cookie over HTTP.
+- PBKDF2-SHA256 600k Web Crypto hashing with random 16-byte salt, constant-time compare, 12+ char / 3-class password policy, dummy-hash timing equalization for unknown accounts.
+- Invitation/recovery tokens are random 256-bit, stored only as SHA-256 hashes, purpose-scoped, expiring, transactionally single-use; new issuance consumes prior unconsumed same-purpose links.
+- Rate limits persisted in MySQL with hashed keys (email + IP for sign-in, email + IP for recovery requests); generic errors across unknown/wrong/pending/inactive accounts; recovery request never mints/returns links or sends email.
+- State-changing endpoints require same-origin Origin/Host/proxy-header match, JSON content type and return no-store responses. Rejection tests cover missing/mismatched/cross-site origins.
+- Last-active-ADMIN deactivation uses `SELECT … FOR UPDATE` over active admins; concurrent deactivation test leaves exactly one active admin.
+- Offline administrator-issued links are printed once to stdout by `auth:admin` for hand delivery; never stored in audit metadata or app logs. Audit entries contain action/entity/minimal metadata only.
+- `AuthDb` is intentionally typed loose (`any` at the service boundary) because Cloudflare and Node Prisma generators produce nominally incompatible client types; both are exercised by build and Node integration tests respectively.
+
+LANE NOTES
+- New auth migration is 20261227000003_auth_credentials; apply via controlled `DIRECT_DATABASE_URL` before bootstrap.
+- Bootstrap/admin commands require explicit confirmation flags and `DIRECT_DATABASE_URL`; tests use direct service calls with synthetic identities only.
+- Future protected services/API routes should use `getServerSession()`/`requireRequestAdmin()` or `requireActiveAdmin(session)` from `src/server/permissions/index.ts`; never trust client state.
+- `AUTH_SECRET` and `APP_BASE_URL` must be configured per environment; no values committed.
+- Pre-existing untracked `docs/review/` left untouched.
+
+session_id: local-f56a17c6e8836481ad48c50a8fbe60889915cd29963532013bcb6d23ba1ec7b4
+EXIT=0

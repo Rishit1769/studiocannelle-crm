@@ -1,0 +1,1833 @@
+FORCE lane clients fresh session (context limit)
+│ src/lib/validation/clients/constants.ts
+│ @@ -61,3 +61,31 @@
+│
+│  export const DEFAULT_PAGE_SIZE = 20;
+│  export const MAX_PAGE_SIZE = 100;
+│ +
+│ +export const CLIENT_TABLE_COLUMNS = [
+│ +  "clientCode",
+│ +  "brandName",
+│ +  "primaryContact",
+│ +  "services",
+│ +  "stage",
+│ +  "priority",
+│ +  "owner",
+│ +  "nextAction",
+│ +  "nextActionAt",
+│ +  "lastContactedAt",
+│ +  "estimatedValue",
+│ +  "expectedCloseMonth",
+│ +  "doNotContact",
+│ +] as const;
+│ +export type ClientTableColumn = (typeof CLIENT_TABLE_COLUMNS)[number];
+│ +
+│ +export const MAX_SAVED_VIEW_NAME_LENGTH = 120;
+│ +export const MAX_SAVED_VIEW_COLUMNS = 50;
+│ +
+│ +export const CSV_LIMITS = {
+│ +  maxBytes: 512 * 1024,
+│ +  maxRows: 500,
+│ +} as const;
+│ +
+│ +export const MAX_EXPORT_ROWS = 10_000;
+│ +export const MAX_EXPORT_SELECTED_IDS = 500;
+│ src/lib/validation/clients/schemas.ts
+│ @@ -2,10 +2,14 @@
+│  import {
+│    CLIENT_SORTS,
+│    CLIENT_STAGES,
+│ +  CLIENT_TABLE_COLUMNS,
+│    CLIENT_VIEWS,
+│    DEFAULT_PAGE_SIZE,
+│    LOST_REASONS,
+│    MAX_PAGE_SIZE,
+│ +  MAX_EXPORT_SELECTED_IDS,
+│ +  MAX_SAVED_VIEW_COLUMNS,
+│ +  MAX_SAVED_VIEW_NAME_LENGTH,
+│    PRIORITIES,
+│    SERVICE_KEYS,
+│  } from "./constants";
+│ src/lib/validation/clients/schemas.ts
+│ @@ -54,30 +54,96 @@
+│      "Estimated value must be a non-negative decimal string with up to 4 decimal places.",
+│    );
+│
+│ +const ISO_DATE_RE =
+│ +  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):(\d{2}))$/;
+│ +
+│ +function isLeapYear(year: number): boolean {
+│ +  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+│ +}
+│ +
+│ +function daysInMonth(year: number, month: number): number {
+│ +  if (month === 2) return isLeapYear(year) ? 29 : 28;
+│ +  if ([4, 6, 9, 11].includes(month)) return 30;
+│ +  return 31;
+│ +}
+│ +
+│  function parseIsoDateString(value: string): Date | null {
+│ -  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)) {
+│ -    return null;
+│ +  const match = ISO_DATE_RE.exec(value);
+│ +  if (!match) return null;
+│ +  const year = Number(match[1]);
+│ +  const month = Number(match[2]);
+│ +  const day = Number(match[3]);
+│ +  const hour = Number(match[4]);
+│ +  const minute = Number(match[5]);
+│ +  const second = match[6] === undefined ? 0 : Number(match[6]);
+│ +  const millisecond = match[7] === undefined ? 0 : Number(match[7].padEnd(3, "0"));
+│ +  if (month < 1 || month > 12) return null;
+│ +  if (day < 1 || day > daysInMonth(year, month)) return null;
+│ +  if (hour < 0 || hour > 23) return null;
+│ +  if (minute < 0 || minute > 59) return null;
+│ +  if (second < 0 || second > 59) return null;
+│ +  if (match[9] !== undefined) {
+│ +    const offsetHour = Number(match[10]);
+│ +    const offsetMinute = Number(match[11]);
+│ +    if (offsetHour > 23 || offsetMinute > 59) return null;
+│    }
+│ -  const parsed = new Date(value);
+│ +  const parsed = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millisecond));
+│ +  if (match[8] && match[8] !== "Z") {
+│ +    const sign = match[9] === "-" ? -1 : 1;
+│ +    const offsetMs = (Number(match[10]) * 60 + Number(match[11])) * 60_000 * sign;
+│ +    return new Date(parsed.getTime() - offsetMs);
+│ +  }
+│    if (Number.isNaN(parsed.getTime())) return null;
+│    return parsed;
+│  }
+│
+│ -const isoDateStringSchema = z
+│ +export function isValidIsoDateString(value: string): boolean {
+│ +  return parseIsoDateString(value) !== null;
+│ +}
+│ +
+│ +export const isoDateStringSchema = z
+│    .string()
+│    .trim()
+│    .refine((value) => parseIsoDateString(value) !== null, "Enter a valid ISO-8601 UTC date-time.")
+│    .transform((value) => parseIsoDateString(value) as Date);
+│
+│ +const isoDateStringForStorageSchema = z
+│ +  .string()
+│ +  .trim()
+│ +  .refine((value) => parseIsoDateString(value) !== null, "Enter a valid ISO-8601 UTC date-time.")
+│ +  .transform((value) => (parseIsoDateString(value) as Date).toISOString());
+│ +
+│ +export function isHttpUrl(value: string): boolean {
+│ +  if (!value || /\s/.test(value)) return false;
+│ +  try {
+│ +    const url = new URL(value);
+│ +    return (url.protocol === "http:" || url.protocol === "https:") && url.hostname.length > 0;
+│ +  } catch {
+│ +    return false;
+│ +  }
+│ +}
+│ +
+│ +const websiteSchema = nullableTrimmed(500).refine(
+│ +  (value) => value === null || isHttpUrl(value),
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ src/lib/validation/clients/schemas.ts
+│ @@ -208,7 +208,7 @@
+│  export const createClientSchema = z
+│    .object({
+│      brandName: z.string().trim().min(1).max(200),
+│ -    website: nullableTrimmed(500).optional(),
+│ +    website: websiteSchema.optional(),
+│      socialLinks: socialLinksSchema.optional(),
+│      industry: nullableTrimmed(120).optional(),
+│      city: nullableTrimmed(120).optional(),
+│ @@ -278,7 +278,7 @@
+│    .object({
+│      expectedVersion: z.number().int().min(0),
+│      brandName: z.string().trim().min(1).max(200).optional(),
+│ -    website: nullableTrimmed(500).optional(),
+│ +    website: websiteSchema.optional(),
+│      socialLinks: socialLinksSchema.optional(),
+│      industry: nullableTrimmed(120).optional(),
+│      city: nullableTrimmed(120).optional(),
+│ src/lib/validation/clients/schemas.ts
+│ @@ -349,3 +349,133 @@
+│    })
+│    .strict();
+│  export type ListClientsQuery = z.infer<typeof listClientsQuerySchema>;
+│ +
+│ +const savedViewFiltersSchema = z
+│ +  .object({
+│ +    search: z.string().trim().max(100).optional(),
+│ +    stage: z.enum(CLIENT_STAGES).optional(),
+│ +    ownerId: z.string().trim().min(1).max(191).optional(),
+│ +    priority: z.enum(PRIORITIES).optional(),
+│ +    view: z.enum(CLIENT_VIEWS).optional(),
+│ +    nextActionFrom: isoDateStringForStorageSchema.optional(),
+│ +    nextActionTo: isoDateStringForStorageSchema.optional(),
+│ +    createdFrom: isoDateStringForStorageSchema.optional(),
+│ +    createdTo: isoDateStringForStorageSchema.optional(),
+│ +  })
+│ +  .strict();
+│ +
+│ +const savedViewColumnsSchema = z
+│ +  .array(
+│ +    z
+│ +      .object({
+│ +        key: z.enum(CLIENT_TABLE_COLUMNS),
+│ +        visible: z.boolean(),
+│ +      })
+│ +      .strict(),
+│ +  )
+│ +  .min(1)
+│ +  .max(MAX_SAVED_VIEW_COLUMNS)
+│ +  .superRefine((columns, ctx) => {
+│ +    const seen = new Set<string>();
+│ +    for (const column of columns) {
+│ +      if (seen.has(column.key)) {
+│ +        ctx.addIssue({ code: "custom", message: "Each column may appear only once." });
+│ +        return;
+│ +      }
+│ +      seen.add(column.key);
+│ +    }
+│ +  });
+│ +
+│ +const savedViewSortSchema = z
+│ +  .object({
+│ +    by: z.enum(CLIENT_SORTS),
+│ +    order: z.enum(["asc", "desc"]),
+│ +  })
+│ +  .strict();
+│ +
+│ +const savedViewNameSchema = z
+│ +  .string()
+│ +  .trim()
+│ +  .min(1)
+│ +  .max(MAX_SAVED_VIEW_NAME_LENGTH);
+│ +
+│ +export const createSavedViewSchema = z
+│ +  .object({
+│ +    name: savedViewNameSchema,
+│ +    filters: savedViewFiltersSchema,
+│ +    columns: savedViewColumnsSchema,
+│ +    sort: savedViewSortSchema,
+│ +  })
+│ +  .strict();
+│ +export type CreateSavedViewInput = z.infer<typeof createSavedViewSchema>;
+│ +
+│ +const editableSavedViewKeys = ["name", "filters", "columns", "sort"] as const;
+│ +
+│ +export const updateSavedViewSchema = z
+│ +  .object({
+│ +    name: savedViewNameSchema.optional(),
+│ +    filters: savedViewFiltersSchema.optional(),
+│ +    columns: savedViewColumnsSchema.optional(),
+│ +    sort: savedViewSortSchema.optional(),
+│ +  })
+│ +  .strict()
+│ +  .superRefine((value, ctx) => {
+│ +    if (!editableSavedViewKeys.some((key) => value[key] !== undefined)) {
+│ +      ctx.addIssue({ code: "custom", message: "Provide at least one saved view field to update." });
+│ +    }
+│ +  });
+│ … omitted 55 diff line(s) across 1 additional file(s)/section(s)
+│ src/lib/csv/index.ts
+│ @@ -0,0 +1,360 @@
+│ +import { CSV_LIMITS } from "@/lib/validation/clients/constants";
+│ +
+│ +export class CsvParseError extends Error {
+│ +  readonly code: string;
+│ +  constructor(code: string, message: string) {
+│ +    super(message);
+│ +    this.name = "CsvParseError";
+│ +    this.code = code;
+│ +  }
+│ +}
+│ +
+│ +export type CsvParseOptions = {
+│ +  maxBytes?: number;
+│ +  maxRows?: number;
+│ +};
+│ +
+│ +export type ParsedCsv = {
+│ +  records: string[][];
+│ +  rowCount: number;
+│ +};
+│ +
+│ +/**
+│ + * RFC 4180 parser: quoted fields, doubled quotes, commas, embedded newlines,
+│ + * CRLF/LF record separators and a leading UTF-8 BOM. Size and row count are
+│ + * bounded and reported with clear errors.
+│ + */
+│ +export function parseCsv(input: string, options: CsvParseOptions = {}): ParsedCsv {
+│ +  const maxBytes = options.maxBytes ?? CSV_LIMITS.maxBytes;
+│ +  const maxRows = options.maxRows ?? CSV_LIMITS.maxRows;
+│ +  const byteLength = new TextEncoder().encode(input).length;
+│ +  if (byteLength > maxBytes) {
+│ +    throw new CsvParseError(
+│ +      "CSV_TOO_LARGE",
+│ +      `CSV is too large (${byteLength} bytes). Maximum allowed is ${maxBytes} bytes.`,
+│ +    );
+│ +  }
+│ +
+│ +  const text = input.charCodeAt(0) === 0xfeff ? input.slice(1) : input;
+│ +  if (text.trim().length === 0) {
+│ +    throw new CsvParseError("CSV_EMPTY", "CSV file is empty.");
+│ +  }
+│ +
+│ +  const records: string[][] = [];
+│ +  let row: string[] = [];
+│ +  let field = "";
+│ +  let inQuotes = false;
+│ +  let closedQuote = false;
+│ +  let index = 0;
+│ +
+│ +  const finishRecord = () => {
+│ +    row.push(field);
+│ +    field = "";
+│ +    closedQuote = false;
+│ +    records.push(row);
+│ +    row = [];
+│ +    if (records.length > maxRows + 1) {
+│ +      throw new CsvParseError(
+│ +        "CSV_TOO_MANY_ROWS",
+│ +        `CSV has too many rows. Maximum allowed is ${maxRows} data rows.`,
+│ +      );
+│ +    }
+│ +  };
+│ +
+│ +  while (index < text.length) {
+│ +    const char = text[index]!;
+│ +
+│ +    if (inQuotes) {
+│ +      if (char === '"') {
+│ +        if (text[index + 1] === '"') {
+│ +          field += '"';
+│ +          index += 2;
+│ +          continue;
+│ +        }
+│ +        inQuotes = false;
+│ +        closedQuote = true;
+│ +        index += 1;
+│ +        continue;
+│ +      }
+│ … omitted 282 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/errors.ts
+│ @@ -0,0 +1,17 @@
+│ +export class ClientServiceError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly details?: Record<string, unknown>;
+│ +  constructor(
+│ +    status: number,
+│ +    code: string,
+│ +    message: string,
+│ +    details?: Record<string, unknown>,
+│ +  ) {
+│ +    super(message);
+│ +    this.name = "ClientServiceError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.details = details;
+│ +  }
+│ +}
+│ src/server/services/clients/index.ts
+│ @@ -23,30 +23,15 @@
+│    type UpdateClientInput,
+│  } from "@/lib/validation/clients";
+│
+│ +import { ClientServiceError } from "./errors";
+│ +export { ClientServiceError } from "./errors";
+│ +
+│  // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
+│  // have nominally different generated types. Services accept both, just like
+│  // the auth service boundary.
+│  export type ClientsDb = AuthDb;
+│
+│  export type ClientActor = { userId: string };
+│ -
+│ -export class ClientServiceError extends Error {
+│ -  readonly status: number;
+│ -  readonly code: string;
+│ -  readonly details?: Record<string, unknown>;
+│ -  constructor(
+│ -    status: number,
+│ -    code: string,
+│ -    message: string,
+│ -    details?: Record<string, unknown>,
+│ -  ) {
+│ -    super(message);
+│ -    this.name = "ClientServiceError";
+│ -    this.status = status;
+│ -    this.code = code;
+│ -    this.details = details;
+│ -  }
+│ -}
+│
+│  export type DuplicateWarning = {
+│    type: "brand" | "phone" | "email";
+│ @@ -54,9 +39,17 @@
+│    clientId: string;
+│    clientCode: string;
+│    brandName: string;
+│ +  sourceRowNumber?: number;
+│  };
+│
+│  export type OwnerSummary = { id: string; name: string; email: string };
+│ +
+│ +export type ClientServiceSummary = {
+│ +  serviceId: string;
+│ +  key: string;
+│ +  name: string;
+│ +  otherDetail: string | null;
+│ +};
+│
+│  export type ContactResponse = {
+│    id: string;
+│ src/server/services/clients/index.ts
+│ @@ -72,6 +72,7 @@
+│    priority: string;
+│    owner: OwnerSummary;
+│    primaryContact: { id: string; name: string; phone: string | null; email: string | null } | null;
+│ +  services: ClientServiceSummary[];
+│    nextAction: string | null;
+│    nextActionAt: string | null;
+│    lastContactedAt: string | null;
+│ src/server/services/clients/index.ts
+│ @@ -100,12 +100,7 @@
+│    createdById: string | null;
+│    updatedById: string | null;
+│    contacts: ContactResponse[];
+│ -  services: Array<{
+│ -    serviceId: string;
+│ -    key: string;
+│ -    name: string;
+│ -    otherDetail: string | null;
+│ -  }>;
+│ +  services: ClientServiceSummary[];
+│    stageHistory: Array<{
+│      id: string;
+│      fromStage: string | null;
+│ src/server/services/clients/index.ts
+│ @@ -349,7 +349,7 @@
+│    return client as ClientRow;
+│  }
+│
+│ -async function findDuplicateWarnings(
+│ +export async function findDuplicateWarnings(
+│    db: ClientsDb,
+│    input: {
+│      brandNormalized?: string;
+│ src/server/services/clients/index.ts
+│ @@ -511,20 +511,36 @@
+│    return resolveTimeZone(user?.timezone as string | null | undefined);
+│  }
+│
+│ -export async function createClient(
+│ -  db: ClientsDb,
+│ -  actor: ClientActor,
+│ +export type ValidatedCreateClient = {
+│ +  brandName: string;
+│ +  normalizedBrandName: string;
+│ +  stage: ClientStageValue;
+│ +  priority: "HOT" | "WARM" | "COLD";
+│ +  nextAction: string | null;
+│ +  nextActionAt: Date | null;
+│ +  lostReason: LostReasonValue | null;
+│ +  lostReasonDetail: string | null;
+│ +  doNotContact: boolean;
+│ +  dncReason: string | null;
+│ +  contacts: NonNullable<CreateClientInput["contacts"]>;
+│ +  explicitPrimaryCount: number;
+│ +};
+│ +
+│ +/**
+│ + * Pure request-rule validation shared by createClient and CSV preview so
+│ + * preview surfaces the same codes/messages without writing anything.
+│ + */
+│ +export function validateCreateClientRules(
+│    input: CreateClientInput,
+│ -  options: { now?: Date } = {},
+│ -): Promise<ClientDetailResponse> {
+│ -  const now = options.now ?? new Date();
+│ +  now: Date = new Date(),
+│ +): ValidatedCreateClient {
+│    const brandName = input.brandName.trim();
+│    const normalizedBrandName = normalizeBrandName(brandName);
+│ -  const stage = input.stage ?? "NEW";
+│ -  const priority = input.priority ?? "WARM";
+│ +  const stage = (input.stage ?? "NEW") as ClientStageValue;
+│ +  const priority = (input.priority ?? "WARM") as "HOT" | "WARM" | "COLD";
+│    const nextAction = input.nextAction ?? null;
+│    const nextActionAt = input.nextActionAt ?? null;
+│ -  const lostReason = input.lostReason ?? null;
+│ +  const lostReason = (input.lostReason ?? null) as LostReasonValue | null;
+│    const lostReasonDetail = input.lostReasonDetail ?? null;
+│    const issues = getStageInvariantIssues(
+│      { stage, nextAction, nextActionAt, lostReason, lostReasonDetail },
+│ @@ -571,6 +587,44 @@
+│      );
+│    }
+│
+│ +  return {
+│ +    brandName,
+│ +    normalizedBrandName,
+│ +    stage,
+│ +    priority,
+│ +    nextAction,
+│ +    nextActionAt,
+│ +    lostReason,
+│ +    lostReasonDetail,
+│ +    doNotContact,
+│ +    dncReason,
+│ +    contacts,
+│ +    explicitPrimaryCount,
+│ +  };
+│ +}
+│ +
+│ +export async function createClientWithinTransaction(
+│ +  tx: ClientsDb,
+│ +  actor: ClientActor,
+│ +  input: CreateClientInput,
+│ +  options: { now?: Date } = {},
+│ +): Promise<string> {
+│ +  const now = options.now ?? new Date();
+│ +  const {
+│ +    brandName,
+│ +    normalizedBrandName,
+│ +    stage,
+│ +    priority,
+│ +    nextAction,
+│ … omitted 21 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/index.ts
+│ @@ -767,8 +767,20 @@
+│          },
+│        });
+│      }
+│ +  }
+│ +  return createdId;
+│ +}
+│ +
+│ +export async function createClient(
+│ +  db: ClientsDb,
+│ +  actor: ClientActor,
+│ +  input: CreateClientInput,
+│ +  options: { now?: Date } = {},
+│ +): Promise<ClientDetailResponse> {
+│ +  let createdId = "";
+│ +  await db.$transaction(async (tx: ClientsDb) => {
+│ +    createdId = await createClientWithinTransaction(tx, actor, input, options);
+│    });
+│ -
+│    return getClientDetail(db, createdId);
+│  }
+│
+│ src/server/services/clients/index.ts
+│ @@ -991,6 +991,11 @@
+│      if (result.count !== 1) throw staleError();
+│
+│      if (stage !== current.stage) {
+│ +      const stageReason = input.stageReason?.trim() || null;
+│ +      const historyReason =
+│ +        stage === "LOST"
+│ +          ? formatLostHistoryReason(lostReason, lostReasonDetail, stageReason)
+│ +          : stageReason;
+│        await tx.stageHistory.create({
+│          data: {
+│            clientId,
+│ @@ -998,7 +1003,7 @@
+│            toStage: stage,
+│            changedById: actor.userId,
+│            changedAt: now,
+│ -          reason: input.stageReason?.trim() || null,
+│ +          reason: historyReason,
+│          },
+│        });
+│      }
+│ src/server/services/clients/index.ts
+│ @@ -203,6 +203,25 @@
+│
+│  function ruleError(issue: { code: string; field: string; message: string }): ClientServiceError {
+│    return new ClientServiceError(400, issue.code, issue.message, { field: issue.field });
+│ +}
+│ +
+│ +/**
+│ + * Historic stage history keeps the categorical Lost reason (plus Other detail)
+│ + * even after the client later moves to another stage and lostReason is cleared.
+│ + */
+│ +export function formatLostHistoryReason(
+│ +  lostReason: LostReasonValue | null,
+│ +  lostReasonDetail: string | null,
+│ +  stageReason: string | null,
+│ +): string | null {
+│ +  const parts: string[] = [];
+│ +  if (lostReason) {
+│ +    const detail = lostReasonDetail?.trim();
+│ +    parts.push(lostReason === "OTHER" && detail ? `${lostReason}: ${detail}` : lostReason);
+│ +  }
+│ +  const note = stageReason?.trim();
+│ +  if (note) parts.push(note);
+│ +  return parts.length > 0 ? parts.join(" — ") : null;
+│  }
+│
+│  function decimalToString(value: unknown): string | null {
+│ src/server/services/clients/index.ts
+│ @@ -303,6 +303,32 @@
+│      active: Boolean(row.active),
+│      position: Number(row.position ?? 0),
+│    }));
+│ +}
+│ +
+│ +export async function listActiveMembers(db: ClientsDb): Promise<{
+│ +  members: Array<{ id: string; name: string; email: string }>;
+│ +  defaultOwnerId: string | null;
+│ +}> {
+│ +  const [rows, defaultOwner] = await Promise.all([
+│ +    db.user.findMany({
+│ +      where: { state: "ACTIVE", role: "ADMIN" },
+│ +      select: { id: true, name: true, email: true },
+│ +      orderBy: [{ name: "asc" }, { id: "asc" }],
+│ +      take: 200,
+│ +    }),
+│ +    db.user.findFirst({
+│ +      where: { email: DEFAULT_OWNER_EMAIL, state: "ACTIVE", role: "ADMIN" },
+│ +      select: { id: true },
+│ +    }),
+│ +  ]);
+│ +  return {
+│ +    members: (rows as Array<{ id: string; name: string; email: string }>).map((row) => ({
+│ +      id: row.id,
+│ +      name: row.name,
+│ +      email: row.email,
+│ +    })),
+│ +    defaultOwnerId: (defaultOwner as { id: string } | null)?.id ?? null,
+│ +  };
+│  }
+│
+│  async function resolveExplicitOwner(db: ClientsDb, ownerId: string): Promise<string> {
+│ src/server/services/clients/index.ts
+│ @@ -237,6 +237,49 @@
+│    const date = value instanceof Date ? value : new Date(value);
+│    if (Number.isNaN(date.getTime())) return null;
+│    return date.toISOString();
+│ +}
+│ +
+│ +const SENSITIVE_METADATA_KEYS = new Set([
+│ +  "body",
+│ +  "comment",
+│ +  "comments",
+│ +  "discussion",
+│ +  "businessinfo",
+│ +  "needs",
+│ +  "budgettimeline",
+│ +  "objections",
+│ +  "note",
+│ +  "notes",
+│ +  "password",
+│ +  "passwordhash",
+│ +  "token",
+│ +  "secret",
+│ +]);
+│ +
+│ +/**
+│ + * Activity metadata is displayed on client detail. Audit rows should already be
+│ + * redacted; defensively strip note/comment bodies and credential-like keys and
+│ + * bound size so accidental sensitive content is not echoed back.
+│ + */
+│ +export function sanitizeActivityMetadata(value: unknown, depth = 0): unknown {
+│ +  if (value === null || value === undefined) return value ?? null;
+│ +  if (typeof value === "string") {
+│ +    return value.length > 500 ? `${value.slice(0, 500)}…` : value;
+│ +  }
+│ +  if (typeof value === "number" || typeof value === "boolean") return value;
+│ +  if (depth >= 4) return null;
+│ +  if (Array.isArray(value)) {
+│ +    return value.slice(0, 50).map((entry) => sanitizeActivityMetadata(entry, depth + 1));
+│ +  }
+│ +  if (typeof value === "object") {
+│ +    const result: Record<string, unknown> = {};
+│ +    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+│ +      if (SENSITIVE_METADATA_KEYS.has(key.toLowerCase())) continue;
+│ +      result[key] = sanitizeActivityMetadata(entry, depth + 1);
+│ +    }
+│ +    return result;
+│ +  }
+│ +  return null;
+│  }
+│
+│  function mapOwner(owner: { id: string; name: string; email: string }): OwnerSummary {
+│ src/server/services/clients/index.ts
+│ @@ -1195,37 +1195,57 @@
+│      client.primaryContactId && client.contacts.some((contact) => contact.id === client.primaryContactId)
+│        ? client.primaryContactId
+│        : null;
+│ -  const contactIds = client.contacts.map((contact) => contact.id);
+│ -  const activityWhere =
+│ -    contactIds.length > 0
+│ -      ? {
+│ -          OR: [
+│ -            { entityType: "Client", entityId: clientId },
+│ -            { entityType: "Contact", entityId: { in: contactIds } },
+│ -          ],
+│ -        }
+│ -      : { entityType: "Client", entityId: clientId };
+│ -
+│ -  const [activityRows, teamInputCall] = await Promise.all([
+│ -    db.activityLog.findMany({
+│ -      where: activityWhere,
+│ -      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+│ -      take: 50,
+│ -      select: {
+│ -        id: true,
+│ -        entityType: true,
+│ -        entityId: true,
+│ -        action: true,
+│ -        metadata: true,
+│ -        createdAt: true,
+│ -        actor: { select: { id: true, name: true } },
+│ -      },
+│ -    }),
+│ +  const activityContactIds = client.contacts.map((contact) => contact.id);
+│ +  const [allContacts, callLogs, teamInputCall] = await Promise.all([
+│ +    db.contact.findMany({ where: { clientId }, select: { id: true } }),
+│ +    db.callLog.findMany({ where: { clientId }, select: { id: true } }),
+│      db.callLog.findFirst({
+│        where: { clientId, deletedAt: null, needsTeamInput: true },
+│        select: { id: true },
+│      }),
+│    ]);
+│ +  const contactIds = [
+│ +    ...new Set([
+│ +      ...activityContactIds,
+│ +      ...(allContacts as Array<{ id: string }>).map((contact) => contact.id),
+│ +    ]),
+│ +  ];
+│ +  const callLogIds = (callLogs as Array<{ id: string }>).map((row) => row.id);
+│ +  const commentIds =
+│ +    callLogIds.length > 0
+│ +      ? ((await db.comment.findMany({
+│ +          where: { callLogId: { in: callLogIds } },
+│ +          select: { id: true },
+│ +        })) as Array<{ id: string }>).map((row) => row.id)
+│ +      : [];
+│ +
+│ +  const activityOr: Record<string, unknown>[] = [
+│ +    { entityType: "Client", entityId: clientId },
+│ +  ];
+│ +  if (contactIds.length > 0) {
+│ +    activityOr.push({ entityType: "Contact", entityId: { in: contactIds } });
+│ +  }
+│ +  if (callLogIds.length > 0) {
+│ +    activityOr.push({ entityType: "CallLog", entityId: { in: callLogIds } });
+│ +  }
+│ +  if (commentIds.length > 0) {
+│ +    activityOr.push({ entityType: "Comment", entityId: { in: commentIds } });
+│ +  }
+│ +
+│ +  const activityRows = await db.activityLog.findMany({
+│ +    where: { OR: activityOr },
+│ +    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+│ +    take: 50,
+│ +    select: {
+│ +      id: true,
+│ +      entityType: true,
+│ +      entityId: true,
+│ +      action: true,
+│ +      metadata: true,
+│ +      createdAt: true,
+│ +      actor: { select: { id: true, name: true } },
+│ … omitted 5 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/index.ts
+│ @@ -1322,7 +1322,7 @@
+│        entityId: row.entityId,
+│        action: row.action,
+│        actor: row.actor ? { id: row.actor.id, name: row.actor.name } : null,
+│ -      metadata: row.metadata ?? null,
+│ +      metadata: sanitizeActivityMetadata(row.metadata ?? null),
+│        createdAt: toIso(row.createdAt) as string,
+│      })),
+│    };
+│ src/server/services/clients/index.ts
+│ @@ -1330,18 +1330,32 @@
+│    return { client: detail };
+│  }
+│
+│ -export async function listClients(
+│ +export type ClientListFilterInput = {
+│ +  search?: string;
+│ +  stage?: string;
+│ +  ownerId?: string;
+│ +  priority?: string;
+│ +  view?: string;
+│ +  sort?: string;
+│ +  order?: "asc" | "desc";
+│ +  nextActionFrom?: Date;
+│ +  nextActionTo?: Date;
+│ +  createdFrom?: Date;
+│ +  createdTo?: Date;
+│ +};
+│ +
+│ +export async function buildClientListWhere(
+│    db: ClientsDb,
+│    actor: ClientActor,
+│ -  query: ListClientsQuery,
+│ -  options: { now?: Date } = {},
+│ -): Promise<ClientListResponse> {
+│ -  const now = options.now ?? new Date();
+│ -  if (!CLIENT_SORTS.includes(query.sort)) {
+│ +  query: ClientListFilterInput,
+│ +  now: Date,
+│ +): Promise<{ where: Record<string, unknown>; orderBy: Array<Record<string, string>> }> {
+│ +  const sort = query.sort ?? "createdAt";
+│ +  if (!CLIENT_SORTS.includes(sort as (typeof CLIENT_SORTS)[number])) {
+│      throw new ClientServiceError(400, "INVALID_SORT", "Unsupported sort field.");
+│    }
+│ -  const page = Math.max(1, query.page);
+│ -  const pageSize = Math.min(Math.max(1, query.pageSize), MAX_PAGE_SIZE);
+│ +  const order = query.order ?? "desc";
+│ +  const view = query.view ?? "all";
+│    const timeZone = await resolveActorTimeZone(db, actor);
+│    const { start: todayStart, end: todayEnd } = getCalendarDayBounds(now, timeZone);
+│
+│ @@ -1350,19 +1364,19 @@
+│    if (query.ownerId) and.push({ ownerId: query.ownerId });
+│    if (query.priority) and.push({ priority: query.priority });
+│
+│ -  if (query.view === "today") {
+│ +  if (view === "today") {
+│      and.push({
+│        stage: { notIn: ["WON", "LOST"] },
+│        nextActionAt: { gte: todayStart, lt: todayEnd },
+│      });
+│ -  } else if (query.view === "overdue") {
+│ +  } else if (view === "overdue") {
+│      and.push({
+│        stage: { notIn: ["WON", "LOST"] },
+│        nextActionAt: { lt: todayStart },
+│      });
+│ -  } else if (query.view === "hot") {
+│ +  } else if (view === "hot") {
+│      and.push({ priority: "HOT" });
+│ -  } else if (query.view === "team-input") {
+│ +  } else if (view === "team-input") {
+│      and.push({ callLogs: { some: { deletedAt: null, needsTeamInput: true } } });
+│    }
+│
+│ @@ -1400,8 +1414,23 @@
+│
+│    const where: Record<string, unknown> = { deletedAt: null };
+│    if (and.length > 0) where.AND = and;
+│ -
+│ -  const orderBy = [{ [query.sort]: query.order }, { id: "asc" }];
+│ +  const orderBy = [{ [sort]: order }, { id: "asc" }];
+│ +  return { where, orderBy };
+│ +}
+│ +
+│ +export async function listClients(
+│ +  db: ClientsDb,
+│ +  actor: ClientActor,
+│ +  query: ListClientsQuery,
+│ … omitted 12 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/index.ts
+│ @@ -1450,13 +1450,42 @@
+│    const clientRows = rows as ClientRow[];
+│    const ids = clientRows.map((row) => row.id);
+│    let teamInputIds = new Set<string>();
+│ +  const servicesByClient = new Map<string, ClientServiceSummary[]>();
+│    if (ids.length > 0) {
+│ -    const teamRows = (await db.callLog.findMany({
+│ -      where: { clientId: { in: ids }, deletedAt: null, needsTeamInput: true },
+│ -      select: { clientId: true },
+│ -      distinct: ["clientId"],
+│ -    })) as Array<{ clientId: string }>;
+│ +    const [teamRows, serviceRows] = await Promise.all([
+│ +      db.callLog.findMany({
+│ +        where: { clientId: { in: ids }, deletedAt: null, needsTeamInput: true },
+│ +        select: { clientId: true },
+│ +        distinct: ["clientId"],
+│ +      }) as Promise<Array<{ clientId: string }>>,
+│ +      db.clientService.findMany({
+│ +        where: { clientId: { in: ids } },
+│ +        include: {
+│ +          service: { select: { id: true, key: true, name: true, position: true } },
+│ +        },
+│ +      }) as Promise<
+│ +        Array<{
+│ +          clientId: string;
+│ +          serviceId: string;
+│ +          otherDetail: string | null;
+│ +          service: { id: string; key: string; name: string; position: number };
+│ +        }>
+│ +      >,
+│ +    ]);
+│      teamInputIds = new Set(teamRows.map((row) => row.clientId));
+│ +    for (const row of serviceRows) {
+│ +      const list = servicesByClient.get(row.clientId) ?? [];
+│ +      list.push({
+│ +        serviceId: row.serviceId,
+│ +        key: row.service.key,
+│ +        name: row.service.name,
+│ +        otherDetail: row.otherDetail,
+│ +      });
+│ +      servicesByClient.set(row.clientId, list);
+│ +    }
+│ +    for (const list of servicesByClient.values()) {
+│ +      list.sort((a, b) => a.key.localeCompare(b.key));
+│ +    }
+│    }
+│
+│    const items: ClientSummary[] = clientRows.map((row) => {
+│ src/server/services/clients/index.ts
+│ @@ -1506,6 +1506,7 @@
+│        priority: row.priority,
+│        owner: mapOwner(row.owner),
+│        primaryContact: primary,
+│ +      services: servicesByClient.get(row.id) ?? [],
+│        nextAction: row.nextAction,
+│        nextActionAt: toIso(row.nextActionAt),
+│        lastContactedAt: toIso(row.lastContactedAt),
+│ src/server/services/clients/saved-views.ts
+│ @@ -0,0 +1,151 @@
+│ +import type {
+│ +  CreateSavedViewInput,
+│ +  UpdateSavedViewInput,
+│ +} from "@/lib/validation/clients";
+│ +import { ClientServiceError } from "./errors";
+│ +import type { ClientActor, ClientsDb } from "./index";
+│ +
+│ +export type SavedViewResponse = {
+│ +  id: string;
+│ +  name: string;
+│ +  filters: unknown;
+│ +  columns: unknown;
+│ +  sort: unknown;
+│ +  createdAt: string;
+│ +  updatedAt: string;
+│ +};
+│ +
+│ +type SavedViewRow = {
+│ +  id: string;
+│ +  userId: string;
+│ +  name: string;
+│ +  filters: unknown;
+│ +  columns: unknown;
+│ +  order: unknown;
+│ +  createdAt: Date;
+│ +  updatedAt: Date;
+│ +};
+│ +
+│ +function toIso(value: Date | string): string {
+│ +  const date = value instanceof Date ? value : new Date(value);
+│ +  return date.toISOString();
+│ +}
+│ +
+│ +function mapSavedView(row: SavedViewRow): SavedViewResponse {
+│ +  return {
+│ +    id: row.id,
+│ +    name: row.name,
+│ +    filters: row.filters ?? {},
+│ +    columns: row.columns ?? [],
+│ +    sort: row.order ?? { by: "createdAt", order: "desc" },
+│ +    createdAt: toIso(row.createdAt),
+│ +    updatedAt: toIso(row.updatedAt),
+│ +  };
+│ +}
+│ +
+│ +function isUniqueConflict(error: unknown): boolean {
+│ +  return (
+│ +    typeof error === "object" &&
+│ +    error !== null &&
+│ +    "code" in error &&
+│ +    (error as { code?: string }).code === "P2002"
+│ +  );
+│ +}
+│ +
+│ +function nameTaken(): ClientServiceError {
+│ +  return new ClientServiceError(
+│ +    409,
+│ +    "SAVED_VIEW_NAME_TAKEN",
+│ +    "A saved view with this name already exists.",
+│ +    { field: "name" },
+│ +  );
+│ +}
+│ +
+│ +export async function listSavedViews(
+│ +  db: ClientsDb,
+│ +  actor: ClientActor,
+│ +): Promise<{ views: SavedViewResponse[] }> {
+│ +  const rows = (await db.savedView.findMany({
+│ +    where: { userId: actor.userId },
+│ +    orderBy: [{ name: "asc" }, { id: "asc" }],
+│ +    take: 200,
+│ +  })) as SavedViewRow[];
+│ +  return { views: rows.map(mapSavedView) };
+│ +}
+│ +
+│ +export async function createSavedView(
+│ +  db: ClientsDb,
+│ +  actor: ClientActor,
+│ … omitted 73 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/import.ts
+│ @@ -0,0 +1,743 @@
+│ +import {
+│ +  applyCsvMapping,
+│ +  isBlankCsvRecord,
+│ +  mapCsvHeaders,
+│ +  parseCsv,
+│ +  CsvParseError,
+│ +  type CsvHeaderMapping,
+│ +  type CsvImportField,
+│ +} from "@/lib/csv";
+│ +import {
+│ +  DEFAULT_OWNER_EMAIL,
+│ +  SERVICE_KEYS,
+│ +  createClientSchema,
+│ +  normalizeBrandName,
+│ +  normalizeEmail,
+│ +  normalizePhone,
+│ +  type CreateClientInput,
+│ +  type ServiceKey,
+│ +} from "@/lib/validation/clients";
+│ +import { ClientServiceError } from "./errors";
+│ +import {
+│ +  createClientWithinTransaction,
+│ +  ensureServiceCatalog,
+│ +  findDuplicateWarnings,
+│ +  validateCreateClientRules,
+│ +  type ClientActor,
+│ +  type ClientsDb,
+│ +  type DuplicateWarning,
+│ +} from "./index";
+│ +
+│ +export type ImportRowError = {
+│ +  rowNumber: number;
+│ +  field: string;
+│ +  code: string;
+│ +  message: string;
+│ +};
+│ +
+│ +export type ImportPreviewRow = {
+│ +  rowNumber: number;
+│ +  values: Partial<Record<CsvImportField, string>>;
+│ +  errors: ImportRowError[];
+│ +  duplicateWarnings: DuplicateWarning[];
+│ +  valid: boolean;
+│ +};
+│ +
+│ +export type ImportPreviewResponse = {
+│ +  batchId: string;
+│ +  sourceName: string | null;
+│ +  headers: string[];
+│ +  mapping: CsvHeaderMapping;
+│ +  rowCount: number;
+│ +  skippedBlankRows: number;
+│ +  validRowCount: number;
+│ +  errorRowCount: number;
+│ +  duplicateRowCount: number;
+│ +  rows: ImportPreviewRow[];
+│ +};
+│ +
+│ +export type ImportCommitResponse = {
+│ +  batchId: string;
+│ +  state: "COMPLETED" | "FAILED";
+│ +  totalRows: number;
+│ +  processedRows: number;
+│ +  failedRows: number;
+│ +  importedClientIds: string[];
+│ +  errors: ImportRowError[];
+│ +  duplicateWarnings: DuplicateWarning[];
+│ +  retried: boolean;
+│ +};
+│ +
+│ +type ImportBatchStoredMetadata = {
+│ +  checksum?: string;
+│ +  headers?: string[];
+│ +  mapping?: CsvHeaderMapping;
+│ +  rowCount?: number;
+│ +  importResult?: {
+│ +    state?: "COMPLETED" | "FAILED";
+│ +    processedRows?: number;
+│ … omitted 665 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/import.ts
+│ @@ -629,6 +629,7 @@
+│      const errors: ImportRowError[] = [];
+│      const validRows: Array<{ rowNumber: number; input: CreateClientInput }> = [];
+│      const unconfirmedDuplicates: DuplicateWarning[] = [];
+│ +    const admins = await loadActiveAdmins(tx);
+│
+│      // Two-pass inside the transaction: first revalidate and collect warnings so
+│      // an unconfirmed duplicate aborts the whole batch before any writes.
+│ @@ -642,7 +643,6 @@
+│          continue;
+│        }
+│        const values = row.values;
+│ -      const admins = await loadActiveAdmins(tx);
+│        const rebuilt = buildClientPayloadFromFields(values, row.rowNumber, admins, now, tx);
+│        if (!rebuilt.input) {
+│          errors.push(...rebuilt.errors);
+│ src/server/services/clients/export.ts
+│ @@ -0,0 +1,223 @@
+│ +import { serializeCsv } from "@/lib/csv";
+│ +import {
+│ +  MAX_EXPORT_ROWS,
+│ +  type ExportClientsQuery,
+│ +} from "@/lib/validation/clients";
+│ +import { ClientServiceError } from "./errors";
+│ +import {
+│ +  buildClientListWhere,
+│ +  type ClientActor,
+│ +  type ClientsDb,
+│ +} from "./index";
+│ +
+│ +type ExportRow = {
+│ +  id: string;
+│ +  clientCode: string;
+│ +  brandName: string;
+│ +  website: string | null;
+│ +  socialLinks: unknown;
+│ +  industry: string | null;
+│ +  city: string | null;
+│ +  source: string | null;
+│ +  stage: string;
+│ +  priority: string;
+│ +  estimatedValue: unknown;
+│ +  currency: string;
+│ +  expectedCloseMonth: string | null;
+│ +  nextAction: string | null;
+│ +  nextActionAt: Date | null;
+│ +  lastContactedAt: Date | null;
+│ +  lostReason: string | null;
+│ +  lostReasonDetail: string | null;
+│ +  doNotContact: boolean;
+│ +  doNotContactReason: string | null;
+│ +  primaryContactId: string | null;
+│ +  createdAt: Date;
+│ +  updatedAt: Date;
+│ +  owner: { id: string; name: string; email: string };
+│ +  contacts: Array<{
+│ +    id: string;
+│ +    name: string;
+│ +    phone: string | null;
+│ +    email: string | null;
+│ +  }>;
+│ +  clientServices: Array<{
+│ +    service: { key: string; name: string };
+│ +  }>;
+│ +};
+│ +
+│ +const EXPORT_HEADERS = [
+│ +  "Client ID",
+│ +  "Brand Name",
+│ +  "Website",
+│ +  "Social Links",
+│ +  "Industry",
+│ +  "City",
+│ +  "Source",
+│ +  "Stage",
+│ +  "Priority",
+│ +  "Owner",
+│ +  "Owner Email",
+│ +  "Primary Contact",
+│ +  "Primary Contact Email",
+│ +  "Primary Contact Phone",
+│ +  "Services",
+│ +  "Estimated Value",
+│ +  "Currency",
+│ +  "Expected Close Month",
+│ +  "Next Action",
+│ +  "Next Action At",
+│ +  "Last Contacted At",
+│ +  "Lost Reason",
+│ +  "Lost Reason Detail",
+│ +  "Do Not Contact",
+│ +  "Do Not Contact Reason",
+│ +  "Created At",
+│ +  "Updated At",
+│ +];
+│ +
+│ … omitted 145 diff line(s) across 1 additional file(s)/section(s)
+│ src/lib/validation/clients/schemas.ts
+│ @@ -479,3 +479,26 @@
+│      }
+│    });
+│  export type ExportClientsQuery = z.infer<typeof exportClientsQuerySchema>;
+│ +
+│ +const MAX_IMPORT_CSV_CHARS = 1_000_000;
+│ +
+│ +export const importPreviewSchema = z
+│ +  .object({
+│ +    csv: z.string().min(1).max(MAX_IMPORT_CSV_CHARS),
+│ +    sourceName: z.string().trim().min(1).max(200).optional(),
+│ +    mapping: z
+│ +      .record(z.string().trim().min(1).max(200), z.string().trim().max(64).nullable())
+│ +      .optional(),
+│ +  })
+│ +  .strict();
+│ +export type ImportPreviewInput = z.infer<typeof importPreviewSchema>;
+│ +
+│ +export const importCommitSchema = z
+│ +  .object({
+│ +    batchId: z.string().trim().min(1).max(191),
+│ +    csv: z.string().min(1).max(MAX_IMPORT_CSV_CHARS),
+│ +    confirm: z.literal(true),
+│ +    confirmDuplicates: z.boolean().optional(),
+│ +  })
+│ +  .strict();
+│ +export type ImportCommitInput = z.infer<typeof importCommitSchema>;
+│ src/server/services/clients/index.ts
+│ @@ -1541,7 +1541,7 @@
+│    const normalizedPhone = phone ? normalizePhone(phone) : null;
+│    const normalizedEmail = email ? normalizeEmail(email) : null;
+│
+│ -  const result = await db.$transaction(async (tx: ClientsDb) => {
+│ +  return db.$transaction(async (tx: ClientsDb) => {
+│      const client = await lockActiveClient(tx, clientId);
+│      const duplicateWarnings = await findDuplicateWarnings(tx, {
+│        phones: normalizedPhone ? [normalizedPhone] : [],
+│ src/server/services/clients/index.ts
+│ @@ -1541,7 +1541,7 @@
+│    const normalizedPhone = phone ? normalizePhone(phone) : null;
+│    const normalizedEmail = email ? normalizeEmail(email) : null;
+│
+│ -  return db.$transaction(async (tx: ClientsDb) => {
+│ +  const result = await db.$transaction(async (tx: ClientsDb) => {
+│      const client = await lockActiveClient(tx, clientId);
+│      const duplicateWarnings = await findDuplicateWarnings(tx, {
+│        phones: normalizedPhone ? [normalizedPhone] : [],
+│ src/server/services/clients/index.ts
+│ @@ -1793,3 +1793,5 @@
+│      return { ok: true as const, primaryContactId, clientVersion };
+│    });
+│  }
+│ +
+│ +export * from "./saved-views";
+│ src/app/api/clients/members/route.ts
+│ @@ -0,0 +1,16 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { listActiveMembers } from "@/server/services/clients";
+│ +import { handleClientsError } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { prisma } = await requireRequestAdmin(request);
+│ +    const result = await listActiveMembers(prisma);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/services/route.ts
+│ @@ -0,0 +1,16 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { listServices } from "@/server/services/clients";
+│ +import { handleClientsError } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { prisma } = await requireRequestAdmin(request);
+│ +    const services = await listServices(prisma);
+│ +    return jsonNoStore({ services });
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/saved-views/route.ts
+│ @@ -0,0 +1,34 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { createSavedViewSchema } from "@/lib/validation/clients";
+│ +import {
+│ +  createSavedView,
+│ +  listSavedViews,
+│ +} from "@/server/services/clients/saved-views";
+│ +import { handleClientsError, readJsonBody } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const result = await listSavedViews(prisma, { userId: session.userId });
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = createSavedViewSchema.parse(body);
+│ +    const result = await createSavedView(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result, { status: 201 });
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/saved-views/[id]/route.ts
+│ @@ -0,0 +1,47 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { updateSavedViewSchema } from "@/lib/validation/clients";
+│ +import {
+│ +  deleteSavedView,
+│ +  updateSavedView,
+│ +} from "@/server/services/clients/saved-views";
+│ +import { handleClientsError, parseRouteId, readJsonBody } from "../../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type RouteContext = { params: Promise<{ id: string }> };
+│ +
+│ +export async function PATCH(request: Request, context: RouteContext) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const { id } = await context.params;
+│ +    const viewId = parseRouteId(id);
+│ +    const body = await readJsonBody(request);
+│ +    const input = updateSavedViewSchema.parse(body);
+│ +    const result = await updateSavedView(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      viewId,
+│ +      input,
+│ +    );
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ +
+│ +export async function DELETE(request: Request, context: RouteContext) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const { id } = await context.params;
+│ +    const viewId = parseRouteId(id);
+│ +    const result = await deleteSavedView(prisma, { userId: session.userId }, viewId);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/import/preview/route.ts
+│ @@ -0,0 +1,21 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { importPreviewSchema } from "@/lib/validation/clients";
+│ +import { previewClientImport } from "@/server/services/clients/import";
+│ +import { handleClientsError, readJsonBody } from "../../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = importPreviewSchema.parse(body);
+│ +    const result = await previewClientImport(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/import/commit/route.ts
+│ @@ -0,0 +1,21 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { importCommitSchema } from "@/lib/validation/clients";
+│ +import { commitClientImport } from "@/server/services/clients/import";
+│ +import { handleClientsError, readJsonBody } from "../../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = importCommitSchema.parse(body);
+│ +    const result = await commitClientImport(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ src/app/api/clients/export/route.ts
+│ @@ -0,0 +1,30 @@
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { exportClientsQuerySchema } from "@/lib/validation/clients";
+│ +import { exportClientsCsv } from "@/server/services/clients/export";
+│ +import { handleClientsError } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const url = new URL(request.url);
+│ +    const queryParams: Record<string, string> = {};
+│ +    for (const [key, value] of url.searchParams.entries()) {
+│ +      queryParams[key] = value;
+│ +    }
+│ +    const query = exportClientsQuerySchema.parse(queryParams);
+│ +    const result = await exportClientsCsv(prisma, { userId: session.userId }, query);
+│ +    return new Response(result.csv, {
+│ +      status: 200,
+│ +      headers: {
+│ +        "Content-Type": "text/csv; charset=utf-8",
+│ +        "Content-Disposition": `attachment; filename="${result.filename}"`,
+│ +        "Cache-Control": "no-store, max-age=0",
+│ +        Pragma: "no-cache",
+│ +      },
+│ +    });
+│ +  } catch (error) {
+│ +    return handleClientsError(error);
+│ +  }
+│ +}
+│ tests/integration/clients.test.ts
+│ @@ -454,7 +454,7 @@
+│      expect(lost.client.stageHistory[0]).toMatchObject({
+│        fromStage: "NURTURE",
+│        toStage: "LOST",
+│ -      reason: "Budget decision",
+│ +      reason: "OTHER: In-house team — Budget decision",
+│        changedBy: { id: actor.id },
+│      });
+│
+│ tests/integration/clients.test.ts
+│ @@ -480,6 +480,8 @@
+│      expect(closed.client.stage).toBe("WON");
+│      expect(closed.client.lostReason).toBeNull();
+│      expect(closed.client.nextAction).toBeNull();
+│ +    const historicalLost = closed.client.stageHistory.find((entry) => entry.toStage === "LOST");
+│ +    expect(historicalLost?.reason).toBe("OTHER: In-house team — Budget decision");
+│    });
+│
+│    it("requires explicit DNC reason/confirmation, audits changes and never silently removes", async () => {
+│ tests/unit/csv.test.ts
+│ @@ -0,0 +1,113 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  CsvParseError,
+│ +  applyCsvMapping,
+│ +  mapCsvHeaders,
+│ +  neutralizeFormula,
+│ +  parseCsv,
+│ +  serializeCsv,
+│ +} from "@/lib/csv";
+│ +
+│ +describe("RFC 4180 CSV parser", () => {
+│ +  it("handles BOM, CRLF, quoted commas, doubled quotes and embedded newlines", () => {
+│ +    const csv =
+│ +      '\ufeffBrand Name,Contact Email,Notes\r\n' +
+│ +      '"Acme, Inc.",asha@example.test,"Line one\nLine ""two"""\r\n' +
+│ +      "Beta Studio,beta@example.test,plain\r\n";
+│ +    const parsed = parseCsv(csv);
+│ +    expect(parsed.rowCount).toBe(2);
+│ +    expect(parsed.records[0]).toEqual(["Brand Name", "Contact Email", "Notes"]);
+│ +    expect(parsed.records[1]).toEqual([
+│ +      "Acme, Inc.",
+│ +      "asha@example.test",
+│ +      'Line one\nLine "two"',
+│ +    ]);
+│ +    expect(parsed.records[2]).toEqual(["Beta Studio", "beta@example.test", "plain"]);
+│ +  });
+│ +
+│ +  it("accepts LF and a final field without trailing newline", () => {
+│ +    const parsed = parseCsv("Brand Name,City\nAcme,Pune");
+│ +    expect(parsed.records).toEqual([
+│ +      ["Brand Name", "City"],
+│ +      ["Acme", "Pune"],
+│ +    ]);
+│ +  });
+│ +
+│ +  it("reports malformed quoting clearly", () => {
+│ +    expect(() => parseCsv('Brand Name\n"Unclosed')).toThrow(CsvParseError);
+│ +    expect(() => parseCsv('Brand Name\nBad "quote"')).toThrow(/unexpected quote/);
+│ +    expect(() => parseCsv('Brand Name\n"Acme"x')).toThrow(/closing quote/);
+│ +    expect(() => parseCsv("   ")).toThrow(/empty/i);
+│ +  });
+│ +
+│ +  it("bounds size and row count", () => {
+│ +    expect(() => parseCsv("Brand Name\nAcme", { maxBytes: 5 })).toThrow(/too large/i);
+│ +    expect(() => parseCsv("Brand Name\nA\nB\nC", { maxRows: 2 })).toThrow(/too many rows/i);
+│ +  });
+│ +});
+│ +
+│ +describe("CSV header mapping", () => {
+│ +  it("auto-maps supported headers and ignores unknown columns", () => {
+│ +    const { mapping } = mapCsvHeaders([
+│ +      "Brand Name",
+│ +      "Contact Email",
+│ +      "Contact Phone",
+│ +      "Services",
+│ +      "Mystery Column",
+│ +    ]);
+│ +    expect(mapping).toEqual({
+│ +      "Brand Name": "brandName",
+│ +      "Contact Email": "contactEmail",
+│ +      "Contact Phone": "contactPhone",
+│ +      Services: "services",
+│ +    });
+│ +  });
+│ +
+│ +  it("validates explicit mappings, duplicates and required brand field", () => {
+│ +    expect(() => mapCsvHeaders(["Name", "Email"])).toThrow(/brandName/);
+│ +    expect(() =>
+│ +      mapCsvHeaders(["Brand", "Other"], { Brand: "brandName", Other: "brandName" }),
+│ +    ).toThrow(/more than once/);
+│ +    expect(() =>
+│ +      mapCsvHeaders(["Brand"], { Brand: "passwordHash" }),
+│ +    ).toThrow(/Unsupported import field/);
+│ +    expect(() =>
+│ +      mapCsvHeaders(["Brand"], { Missing: "brandName" }),
+│ +    ).toThrow(/not found/);
+│ +    expect(() => mapCsvHeaders(["Brand", "Brand"])).toThrow(/Duplicate header/);
+│ +    const mapped = mapCsvHeaders(["Col A", "Col B"], {
+│ … omitted 35 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/clients-completion.test.ts
+│ @@ -0,0 +1,169 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  createClientSchema,
+│ +  createSavedViewSchema,
+│ +  exportClientsQuerySchema,
+│ +  importCommitSchema,
+│ +  importPreviewSchema,
+│ +  isHttpUrl,
+│ +  isValidIsoDateString,
+│ +  updateClientSchema,
+│ +  updateSavedViewSchema,
+│ +} from "@/lib/validation/clients";
+│ +
+│ +const FUTURE = "2030-01-01T10:00:00.000Z";
+│ +
+│ +describe("ISO date parsing", () => {
+│ +  it("accepts real calendar dates and rejects rollover dates", () => {
+│ +    expect(isValidIsoDateString(FUTURE)).toBe(true);
+│ +    expect(isValidIsoDateString("2028-02-29T10:00:00Z")).toBe(true);
+│ +    expect(isValidIsoDateString("2027-02-29T10:00:00Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-02-30T10:00:00.000Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-13-01T10:00:00Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-04-31T10:00:00Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-01-01T24:00:00Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-01-01T10:60:00Z")).toBe(false);
+│ +    expect(isValidIsoDateString("2026-01-01T10:00:00+99:00")).toBe(false);
+│ +    expect(
+│ +      createClientSchema.safeParse({
+│ +        brandName: "Acme",
+│ +        nextAction: "Call",
+│ +        nextActionAt: "2026-02-30T10:00:00.000Z",
+│ +      }).success,
+│ +    ).toBe(false);
+│ +  });
+│ +});
+│ +
+│ +describe("website and social link validation", () => {
+│ +  it("allows http(s) URLs and rejects javascript/data and other schemes", () => {
+│ +    expect(isHttpUrl("https://studio.example/work")).toBe(true);
+│ +    expect(isHttpUrl("http://studio.example")).toBe(true);
+│ +    expect(isHttpUrl("javascript:alert(1)")).toBe(false);
+│ +    expect(isHttpUrl("data:text/html,hello")).toBe(false);
+│ +    expect(isHttpUrl("ftp://studio.example")).toBe(false);
+│ +    expect(isHttpUrl("not a url")).toBe(false);
+│ +
+│ +    expect(
+│ +      createClientSchema.safeParse({
+│ +        brandName: "Acme",
+│ +        nextAction: "Call",
+│ +        nextActionAt: FUTURE,
+│ +        website: "https://acme.example",
+│ +        socialLinks: [{ label: "Instagram", url: "https://instagram.com/acme" }],
+│ +      }).success,
+│ +    ).toBe(true);
+│ +
+│ +    expect(
+│ +      createClientSchema.safeParse({
+│ +        brandName: "Acme",
+│ +        nextAction: "Call",
+│ +        nextActionAt: FUTURE,
+│ +        website: "javascript:alert(1)",
+│ +      }).success,
+│ +    ).toBe(false);
+│ +
+│ +    expect(
+│ +      createClientSchema.safeParse({
+│ +        brandName: "Acme",
+│ +        nextAction: "Call",
+│ +        nextActionAt: FUTURE,
+│ +        socialLinks: { instagram: "data:text/html,evil" },
+│ +      }).success,
+│ +    ).toBe(false);
+│ +
+│ +    expect(
+│ +      updateClientSchema.safeParse({
+│ +        expectedVersion: 0,
+│ +        socialLinks: [{ label: "Site", url: "javascript:void(0)" }],
+│ +      }).success,
+│ … omitted 91 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/clients-completion.test.ts
+│ @@ -0,0 +1,696 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import {
+│ +  DEFAULT_OWNER_EMAIL,
+│ +  createClientSchema,
+│ +  listClientsQuerySchema,
+│ +} from "@/lib/validation/clients";
+│ +import {
+│ +  createClient,
+│ +  getClientDetail,
+│ +  listClients,
+│ +} from "@/server/services/clients";
+│ +import { issueSession } from "@/server/auth/session";
+│ +import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import { GET as membersRoute } from "@/app/api/clients/members/route";
+│ +import { GET as servicesRoute } from "@/app/api/clients/services/route";
+│ +import {
+│ +  GET as savedViewsRoute,
+│ +  POST as savedViewCreateRoute,
+│ +} from "@/app/api/clients/saved-views/route";
+│ +import {
+│ +  DELETE as savedViewDeleteRoute,
+│ +  PATCH as savedViewUpdateRoute,
+│ +} from "@/app/api/clients/saved-views/[id]/route";
+│ +import { POST as importPreviewRoute } from "@/app/api/clients/import/preview/route";
+│ +import { POST as importCommitRoute } from "@/app/api/clients/import/commit/route";
+│ +import { GET as exportRoute } from "@/app/api/clients/export/route";
+│ +
+│ +vi.mock("@/server/db", () => ({
+│ +  getPrismaClient: async () =>
+│ +    (globalThis as { __clientsCompletionPrisma?: unknown }).__clientsCompletionPrisma,
+│ +  resolveRuntimeDatabaseUrl: async () => "",
+│ +  createPrismaClient: () => {
+│ +    throw new Error("Runtime Prisma client is not used in integration tests.");
+│ +  },
+│ +}));
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +const FIXED_NOW = new Date("2026-12-27T10:00:00.000Z");
+│ +const FUTURE_ISO = "2027-01-05T10:00:00.000Z";
+│ +const IMPORT_FUTURE_ISO = "2030-01-01T10:00:00.000Z";
+│ +
+│ +let databaseUrl: string;
+│ +let prisma: NodePrismaClient;
+│ +const createdUserIds = new Set<string>();
+│ +const createdClientIds = new Set<string>();
+│ +
+│ +async function makeUser(
+│ +  label: string,
+│ +  overrides: { email?: string; state?: "ACTIVE" | "PENDING" | "INACTIVE"; name?: string } = {},
+│ +) {
+│ +  const user = await prisma.user.create({
+│ +    data: {
+│ +      email: overrides.email ?? `it-clients-completion-${label}-${randomUUID()}@example.test`,
+│ +      name: overrides.name ?? `Synthetic ${label}`,
+│ +      role: "ADMIN",
+│ +      state: overrides.state ?? "ACTIVE",
+│ +      timezone: "Asia/Kolkata",
+│ +    },
+│ +  });
+│ +  createdUserIds.add(user.id);
+│ +  return user;
+│ +}
+│ +
+│ +async function makeClient(
+│ +  actorId: string,
+│ +  brandName: string,
+│ +  overrides: Record<string, unknown> = {},
+│ +) {
+│ +  const input = createClientSchema.parse({
+│ +    brandName,
+│ +    ownerId: actorId,
+│ +    nextAction: "Follow up",
+│ +    nextActionAt: FUTURE_ISO,
+│ +    ...overrides,
+│ +  });
+│ … omitted 618 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/clients-completion.test.ts
+│ @@ -196,6 +196,7 @@
+│            timezone: "Asia/Kolkata",
+│          },
+│        });
+│ +      createdUserIds.add(navleen.id);
+│      }
+│      const cookie = await cookieFor(actor.id);
+│      const tag = randomUUID();
+│ tests/integration/clients-completion.test.ts
+│ @@ -558,9 +558,7 @@
+│      const alpha = await prisma.client.findFirstOrThrow({
+│        where: { brandName: alphaBrand, deletedAt: null },
+│      });
+│ -    expectedAlphaCheck: {
+│ -      expect(alpha.clientCode).toMatch(/^CL-\d{4,}$/);
+│ -    }
+│ +    expect(alpha.clientCode).toMatch(/^CL-\d{4,}$/);
+│      const alphaDetail = await getClientDetail(prisma, alpha.id);
+│      expect(alphaDetail.client.services.map((service) => service.key).sort()).toEqual([
+│        "brand_identity",
+│ tests/integration/clients-completion.test.ts
+│ @@ -93,10 +93,8 @@
+│      contactIds = contacts.map((contact) => contact.id);
+│    }
+│    const activityOr: Array<Record<string, unknown>> = [];
+│ -  if (userIds.length > 0) activityOr.push({ actorId: { in: userIds } });
+│    if (clientIds.length > 0 || contactIds.length > 0) {
+│      activityOr.push({ entityId: { in: [...clientIds, ...contactIds] } });
+│ -    activityOr.push({ entityType: "ImportBatch", entityId: { in: [] } });
+│    }
+│    if (userIds.length > 0) {
+│      // ImportBatch ids are not tracked separately; delete by actor before users.
+│ tests/unit/csv.test.ts
+│ @@ -64,7 +64,7 @@
+│    });
+│
+│    it("validates explicit mappings, duplicates and required brand field", () => {
+│ -    expect(() => mapCsvHeaders(["Name", "Email"])).toThrow(/brandName/);
+│ +    expect(() => mapCsvHeaders(["Col A", "Email"])).toThrow(/brandName/);
+│      expect(() =>
+│        mapCsvHeaders(["Brand", "Other"], { Brand: "brandName", Other: "brandName" }),
+│      ).toThrow(/more than once/);
+│ tests/integration/clients-completion.test.ts
+│ @@ -485,6 +485,7 @@
+│      expect(previewRes.status).toBe(200);
+│      const preview = await previewRes.json();
+│      expect(preview.rowCount).toBe(4);
+│ +    console.log(JSON.stringify(preview.rows, null, 2));
+│      expect(preview.validRowCount).toBe(2);
+│      expect(preview.errorRowCount).toBe(2);
+│      expect(preview.duplicateRowCount).toBe(1);
+│ tests/integration/clients-completion.test.ts
+│ @@ -260,7 +260,14 @@
+│          outcome: "INTERESTED",
+│        },
+│      });
+│ -    const commentId = randomUUID();
+│ +    const comment = await prisma.comment.create({
+│ +      data: {
+│ +        authorId: actor.id,
+│ +        callLogId: callLog.id,
+│ +        body: "SECRET COMMENT BODY",
+│ +      },
+│ +    });
+│ +    const commentId = comment.id;
+│      await prisma.activityLog.createMany({
+│        data: [
+│          {
+│ src/server/services/clients/import.ts
+│ @@ -273,18 +273,10 @@
+│            selections.push({ key: "other", otherDetail });
+│          }
+│        } else {
+│ -        if (otherDetail) {
+│ -          errors.push({
+│ -            rowNumber,
+│ -            field: "serviceOtherDetail",
+│ -            code: "SERVICE_OTHER_DETAIL_NOT_ALLOWED",
+│ -            message: "Other detail is only valid for the Other service.",
+│ -          });
+│ -        }
+│          selections.push({ key: key as ServiceKey, otherDetail: null });
+│        }
+│      }
+│ -    if (rawKeys.length === 0 && otherDetail) {
+│ +    if (otherDetail && !seen.has("other")) {
+│        errors.push({
+│          rowNumber,
+│          field: "serviceOtherDetail",
+│ tests/integration/clients-completion.test.ts
+│ @@ -492,7 +492,6 @@
+│      expect(previewRes.status).toBe(200);
+│      const preview = await previewRes.json();
+│      expect(preview.rowCount).toBe(4);
+│ -    console.log(JSON.stringify(preview.rows, null, 2));
+│      expect(preview.validRowCount).toBe(2);
+│      expect(preview.errorRowCount).toBe(2);
+│      expect(preview.duplicateRowCount).toBe(1);
+│ tests/integration/clients-completion.test.ts
+│ @@ -113,10 +113,10 @@
+│    }
+│    void activityOr;
+│    if (clientIds.length > 0) {
+│ -    await prisma.callLog.deleteMany({ where: { clientId: { in: clientIds } } });
+│      await prisma.comment.deleteMany({
+│        where: { callLog: { clientId: { in: clientIds } } },
+│      });
+│ +    await prisma.callLog.deleteMany({ where: { clientId: { in: clientIds } } });
+│      await prisma.stageHistory.deleteMany({ where: { clientId: { in: clientIds } } });
+│      await prisma.clientService.deleteMany({ where: { clientId: { in: clientIds } } });
+│      await prisma.contact.deleteMany({ where: { clientId: { in: clientIds } } });
+Implemented the client API completion slice within scope; dream_build.md untouched.
+
+Changed files
+- src/lib/validation/clients/constants.ts
+- src/lib/validation/clients/schemas.ts
+- src/lib/csv/index.ts (new)
+- src/server/services/clients/index.ts
+- src/server/services/clients/errors.ts (new)
+- src/server/services/clients/saved-views.ts (new)
+- src/server/services/clients/import.ts (new)
+- src/server/services/clients/export.ts (new)
+- src/app/api/clients/members/route.ts (new)
+- src/app/api/clients/services/route.ts (new)
+- src/app/api/clients/saved-views/route.ts (new)
+- src/app/api/clients/saved-views/[id]/route.ts (new)
+- src/app/api/clients/import/preview/route.ts (new)
+- src/app/api/clients/import/commit/route.ts (new)
+- src/app/api/clients/export/route.ts (new)
+- tests/unit/csv.test.ts (new)
+- tests/unit/clients-completion.test.ts (new)
+- tests/integration/clients-completion.test.ts (new)
+- tests/integration/clients.test.ts (updated Lost history expectation + preservation check)
+
+What changed
+- List rows now include services [{serviceId,key,name,otherDetail}] alongside existing summary fields.
+- Added safe GET /api/clients/members -> {members:[{id,name,email}], defaultOwnerId} for active admins only (no other user columns, no default owner if inactive/absent), and GET /api/clients/services -> {services} for service choices.
+- Stage history Lost transitions persist categorical reason + Other detail + optional stageReason as `LOST_REASON[, detail] — stageReason`; preserved after later transitions.
+- Website/social links accept only http(s) URLs; rejects javascript/data/other schemes.
+- ISO parser now rejects impossible calendar dates/time/offsets (e.g. 2026-02-30, 2027-02-29) rather than rolling over.
+- Client detail activity now includes Client, Contact (including deleted), CallLog and Comment audit entries resolved through existing metadata/foreign keys; metadata is defensively sanitized (drops note/comment body-like and credential keys, truncates long strings).
+- SavedView CRUD current-user only, unique name per user (409 SAVED_VIEW_NAME_TAKEN), owner-scoped update/delete/404, validated filters/columns/sort; persists real columns visibility and sort in SavedView.order; same-origin JSON writes and active-admin auth.
+- CSV import: RFC4180 parser (quotes, doubled quotes, commas, embedded newlines, CRLF/LF, BOM), bounded size/rows with clear codes, header auto/explicit mapping, preview structured row errors + DB and intra-batch duplicate warnings, persisted PENDING ImportBatch containing only checksum/headers/mapping/counts (no raw CSV/rows). Commit requires literal confirm:true, verifies batch belongs to actor and CSV checksum/mapping, revalidates inside one transaction, aborts whole batch with 409 DUPLICATE_WARNING unless confirmDuplicates:true, imports valid rows via shared client transaction helper (code allocation, invariants, DNC confirmation, duplicate handling, audit reused), rejects invalid rows with row-specific errors stored, writes minimal ImportBatch + clients.imported audit metadata, and returns identical stored result on retry (retried:true) without new writes. Preview writes only ImportBatch PENDING.
+- CSV export: scopes filtered/workspace/selected, deleted excluded, bounded count/page queries (10k cap, 500 selected ids), formula neutralization for leading whitespace/=/+/-/@/tab/CR, proper CSV escaping, action/content-disposition/no-store, and clients.exported audit without row data; auth enforced.
+
+API response contracts
+- GET /api/clients/members -> { members: [{ id, name, email }], defaultOwnerId: string | null }
+- GET /api/clients/services -> { services: [{ id, key, name, description, active, position }] }
+- GET/POST /api/clients/saved-views -> { views: [...] } / 201 { view: { id, name, filters, columns, sort, createdAt, updatedAt } }
+- PATCH/DELETE /api/clients/saved-views/[id] -> { view } / { ok: true }; 404 NOT_FOUND when not owned, 409 SAVED_VIEW_NAME_TAKEN on duplicate name.
+- POST /api/clients/import/preview body { csv, sourceName?, mapping? } -> { batchId, sourceName, headers, mapping, rowCount, skippedBlankRows, validRowCount, errorRowCount, duplicateRowCount, rows:[{ rowNumber, values, errors:[{rowNumber,field,code,message}], duplicateWarnings, valid }] }
+- POST /api/clients/import/commit body { batchId, csv, confirm: true, confirmDuplicates? } -> { batchId, state:"COMPLETED"|"FAILED", totalRows, processedRows, failedRows, importedClientIds, errors, duplicateWarnings, retried }
+- GET /api/clients/export?scope=filtered|workspace|selected&...list filters...&ids=... -> text/csv attachment with no-store; 400 INVALID_INPUT / EXPORT_TOO_LARGE; 401/403 auth/origin; error JSON otherwise.
+
+Verification actually run
+- pnpm run lint: passed.
+- pnpm run typecheck: passed.
+- pnpm run test:unit: 13 files, 83 tests passed.
+- pnpm run test:integration: 7 files, 74 tests passed on isolated MySQL test DB (clients.test.ts + clients-completion.test.ts 15 passed in focused run).
+- Did not run production build, tests:e2e, or deploy.
+
+LANE NOTES
+- Another worker concurrently modified prisma/schema.prisma and added migration 20261227000004_attachment_storage_lifecycle plus storage/files files; I did not edit those. My work required no schema change.
+- During an intermediate failing run, fixture cleanup failed due to FK order; I fixed cleanup order and removed only leftover `it-clients-completion-%` test fixtures from the isolated test DB. Final runs pass cleanly.
+- Existing clients.test.ts expected stage history reason `Budget decision` for an Other lost transition; I updated it to the new persisted format `OTHER: In-house team — Budget decision` and added assertion that it remains after moving to WON.
+- Commit semantics note: unconfirmed duplicates reject the whole batch (409, rollback, batch stays PENDING for retry with confirmation); invalid rows are rejected/skipped within the atomic commit of valid rows. All-invalid produces state FAILED with stored row errors and no client writes.
+
+session_id: local-2ac3a8a85b1e80427a226a4cd3082a702e371327271973da4efd4c52443b4942
+EXIT=0

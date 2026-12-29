@@ -1,0 +1,106 @@
+FORCE lane clients fresh session (context limit)
+│ src/lib/validation/clients/constants.ts
+│ @@ -24,7 +24,7 @@
+│  ] as const;
+│  export type LostReasonValue = (typeof LOST_REASONS)[number];
+│
+│ -export const CLIENT_VIEWS = ["all", "today", "overdue", "hot", "team-input"] as const;
+│ +export const CLIENT_VIEWS = ["all", "open", "today", "overdue", "hot", "team-input"] as const;
+│  export type ClientViewValue = (typeof CLIENT_VIEWS)[number];
+│
+│  export const CLIENT_SORTS = [
+│ src/server/services/clients/index.ts
+│ @@ -1364,7 +1364,9 @@
+│    if (query.ownerId) and.push({ ownerId: query.ownerId });
+│    if (query.priority) and.push({ priority: query.priority });
+│
+│ -  if (view === "today") {
+│ +  if (view === "open") {
+│ +    and.push({ stage: { notIn: ["WON", "LOST"] } });
+│ +  } else if (view === "today") {
+│      and.push({
+│        stage: { notIn: ["WON", "LOST"] },
+│        nextActionAt: { gte: todayStart, lt: todayEnd },
+│ tests/unit/clients-completion.test.ts
+│ @@ -7,6 +7,7 @@
+│    importPreviewSchema,
+│    isHttpUrl,
+│    isValidIsoDateString,
+│ +  listClientsQuerySchema,
+│    updateClientSchema,
+│    updateSavedViewSchema,
+│  } from "@/lib/validation/clients";
+│ tests/unit/clients-completion.test.ts
+│ @@ -138,6 +138,21 @@
+│    });
+│  });
+│
+│ +describe("open view filter validation", () => {
+│ +  it("accepts view=open for list, export and saved view filters", () => {
+│ +    expect(listClientsQuerySchema.parse({ view: "open" }).view).toBe("open");
+│ +    expect(exportClientsQuerySchema.parse({ view: "open" }).view).toBe("open");
+│ +    expect(
+│ +      createSavedViewSchema.parse({
+│ +        name: "Open leads",
+│ +        filters: { view: "open" },
+│ +        columns: [{ key: "brandName", visible: true }],
+│ +        sort: { by: "nextActionAt", order: "asc" },
+│ +      }).filters.view,
+│ +    ).toBe("open");
+│ +  });
+│ +});
+│ +
+│  describe("export and import request validation", () => {
+│    it("requires ids for selected exports and validates CSV limits", () => {
+│      expect(exportClientsQuerySchema.safeParse({ scope: "selected" }).success).toBe(false);
+│ tests/integration/clients.test.ts
+│ @@ -608,6 +608,19 @@
+│      );
+│      expect(hot.items.map((item) => item.id)).toEqual([closedLost.client.id]);
+│
+│ +    const openOnly = await listClients(
+│ +      prisma,
+│ +      { userId: actor.id },
+│ +      listClientsQuerySchema.parse({ ...baseQuery, view: "open", sort: "brandName", order: "asc" }),
+│ +      { now: FIXED_NOW },
+│ +    );
+│ +    expect(openOnly.items.map((item) => item.id)).toEqual([
+│ +      openOverdue.client.id,
+│ +      openToday.client.id,
+│ +      openTomorrow.client.id,
+│ +    ]);
+│ +    expect(openOnly.items.some((item) => item.id === closedLost.client.id)).toBe(false);
+│ +
+│      const all = await listClients(
+│        prisma,
+│        { userId: actor.id },
+│ tests/integration/clients-completion.test.ts
+│ @@ -661,6 +661,18 @@
+│      expect(wonCsv).toContain(`Export Won ${tag}`);
+│      expect(wonCsv).not.toContain(`Export Active ${tag}`);
+│
+│ +    const openOnly = await exportRoute(
+│ +      jsonRequest(
+│ +        `/api/clients/export?scope=filtered&view=open&search=${encodeURIComponent(tag)}`,
+│ +        { cookie },
+│ +      ),
+│ +    );
+│ +    expect(openOnly.status).toBe(200);
+│ +    const openCsv = await openOnly.text();
+│ +    expect(openCsv).toContain(`Export Active ${tag}`);
+│ +    expect(openCsv).not.toContain(`Export Won ${tag}`);
+│ +    expect(openCsv).not.toContain(`Export Deleted ${tag}`);
+│ +
+│      const selected = await exportRoute(
+│        jsonRequest(
+│          `/api/clients/export?scope=selected&ids=${encodeURIComponent(`${active.client.id},${deleted.client.id}`)}`,
+│ tests/integration/clients-completion.test.ts
+│ @@ -703,7 +703,7 @@
+│        where: { actorId: actor.id, action: "clients.exported", entityType: "Export" },
+│        orderBy: { createdAt: "asc" },
+│      });
+│ -    expect(audits.length).toBe(4);
+│ +    expect(audits.length).toBe(5);
+│      expect(audits[0]?.metadata).toMatchObject({ scope: "filtered", sort: "createdAt" });
+│      expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("Export Active");
+│      expect(JSON.stringify(audits.map((row) => row.metadata))).not.toContain("export@example.test");

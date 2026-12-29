@@ -1,0 +1,591 @@
+FORCE lane storage-security fresh session (previous task failed or was interrupted)
+│ prisma/schema.prisma
+│ @@ -488,6 +488,9 @@
+│    clientId     String
+│    uploadedById String
+│    storageState AttachmentStorageState @default(READY)
+│ +  /// Durable lease for an in-flight PENDING upload. Null for READY rows and
+│ +  /// legacy rows; cleanup of an expired PENDING row is safe and idempotent.
+│ +  uploadLeaseExpiresAt DateTime? @db.DateTime(3)
+│    deletedAt    DateTime?               @db.DateTime(3)
+│    deletedById  String?
+│    version      Int                     @default(0)
+│ prisma/migrations/20261227000005_attachment_upload_lease/migration.sql
+│ @@ -0,0 +1,6 @@
+│ +-- Additive upload lease for durable PENDING upload recovery.
+│ +-- Existing rows keep NULL: READY rows never use a lease, and a legacy PENDING
+│ +-- row with no lease is treated as abandoned and eligible for controlled cleanup.
+│ +
+│ +-- AlterTable
+│ +ALTER TABLE `Attachment` ADD COLUMN `uploadLeaseExpiresAt` DATETIME(3) NULL;
+│ src/server/services/attachments/index.ts
+│ @@ -14,6 +14,12 @@
+│
+│  export const ATTACHMENT_UPLOAD_RATE_LIMIT = { limit: 60, windowMs: 10 * 60 * 1000 } as const;
+│  export const ATTACHMENT_UPLOAD_RATE_LIMIT_SCOPE = "attachments.upload";
+│ +/**
+│ + * Durable lease protecting an in-flight PENDING upload from concurrent
+│ + * abandoned-upload cleanup. While the lease is unexpired, controlled cleanup
+│ + * refuses to touch the row or its object.
+│ + */
+│ +export const ATTACHMENT_UPLOAD_LEASE_MS = 15 * 60 * 1000;
+│
+│  export class AttachmentServiceError extends Error {
+│    readonly status: number;
+│ src/server/services/attachments/index.ts
+│ @@ -54,6 +54,12 @@
+│  export type AttachmentListResponse = {
+│    items: AttachmentItem[];
+│    total: number;
+│ +};
+│ +
+│ +export type AttachmentRecoveryResponse = {
+│ +  ok: true;
+│ +  attachmentId: string;
+│ +  cleaned: true;
+│  };
+│
+│  export type AttachmentDownload = {
+│ src/server/services/attachments/index.ts
+│ @@ -213,29 +213,91 @@
+│    };
+│  }
+│
+│ -async function cleanupPendingUpload(
+│ +type PendingCleanupOutcome =
+│ +  | { status: "cleaned" }
+│ +  | { status: "ready"; attachment: AttachmentItem | null }
+│ +  | { status: "not_pending" }
+│ +  | { status: "storage_failed" };
+│ +
+│ +/**
+│ + * Clean up a PENDING upload owned by the current request (after an R2 put or
+│ + * finalization failure). The root Client row lock is held across the state
+│ + * check and object deletion so a concurrently committed READY row can never
+│ + * lose its object:
+│ + *  - READY rows are never deleted; they are returned to the caller as a
+│ + *    recovered success when finalization committed but its outcome was
+│ + *    ambiguous.
+│ + *  - PURGE_PENDING rows belong to the Trash purge path and are left alone.
+│ + *  - Only a still-PENDING row has its object deleted (idempotently) and its
+│ + *    metadata removed. If object deletion fails, the durable PENDING row stays
+│ + *    hidden and retryable.
+│ + */
+│ +async function cleanupOwnPendingUpload(
+│    db: AttachmentsDb,
+│    input: { attachmentId: string; storageKey: string; clientId: string },
+│    storage: AttachmentStorage,
+│ -): Promise<boolean> {
+│ -  // Always remove the external object before dropping the durable metadata
+│ -  // intent. If object removal fails, the PENDING row stays as an explicit
+│ -  // durable marker that is never listed, downloaded or silently forgotten.
+│ +): Promise<PendingCleanupOutcome> {
+│    try {
+│ -    await storage.delete(input.storageKey);
+│ +    return (await db.$transaction(async (tx: AttachmentsDb) => {
+│ +      const locked = await lockClientRow(tx, input.clientId);
+│ +      const row = (await tx.attachment.findUnique({
+│ +        where: { id: input.attachmentId },
+│ +        select: {
+│ +          id: true,
+│ +          clientId: true,
+│ +          storageKey: true,
+│ +          storageState: true,
+│ +        },
+│ +      })) as {
+│ +        id: string;
+│ +        clientId: string;
+│ +        storageKey: string;
+│ +        storageState: string;
+│ +      } | null;
+│ +
+│ +      if (!row) {
+│ +        // No metadata remains; make sure an ambiguous object write cannot
+│ +        // leak. There is no READY row to protect in this branch.
+│ +        try {
+│ +          await storage.delete(input.storageKey);
+│ +          return { status: "cleaned" as const };
+│ +        } catch {
+│ +          return { status: "storage_failed" as const };
+│ +        }
+│ +      }
+│ +
+│ +      if (row.storageState === "READY") {
+│ +        const readyRow = (await tx.attachment.findUnique({
+│ +          where: { id: row.id },
+│ +          select: attachmentItemSelect,
+│ +        })) as AttachmentItemRow | null;
+│ +        return {
+│ +          status: "ready" as const,
+│ +          attachment: readyRow ? toAttachmentItem(readyRow) : null,
+│ +        };
+│ +      }
+│ +
+│ +      if (row.storageState !== "PENDING" || (!locked && row.clientId === input.clientId)) {
+│ +        return { status: "not_pending" as const };
+│ +      }
+│ +
+│ +      try {
+│ … omitted 215 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/attachments/index.ts
+│ @@ -277,7 +277,7 @@
+│          };
+│        }
+│
+│ -      if (row.storageState !== "PENDING" || (!locked && row.clientId === input.clientId)) {
+│ +      if (row.storageState !== "PENDING" || !locked || row.clientId !== input.clientId) {
+│          return { status: "not_pending" as const };
+│        }
+│
+│ src/app/api/attachments/route.ts
+│ @@ -45,8 +45,9 @@
+│    }
+│    try {
+│      const { session, prisma } = await requireRequestAdmin(request);
+│ -    const contentType = request.headers.get("content-type")?.toLowerCase() ?? "";
+│ -    if (!contentType.startsWith("multipart/form-data")) {
+│ +    const rawContentType = request.headers.get("content-type") ?? "";
+│ +    const mediaType = rawContentType.split(";")[0]?.trim().toLowerCase() ?? "";
+│ +    if (mediaType !== "multipart/form-data") {
+│        return jsonNoStore(
+│          { error: "Unsupported request.", code: "UNSUPPORTED_MEDIA_TYPE" },
+│          { status: 415 },
+│ @@ -59,8 +60,11 @@
+│      const bodyBytes = await readLimitedBody(request, MAX_ATTACHMENT_REQUEST_BYTES);
+│      let form: FormData;
+│      try {
+│ +      // Preserve the raw Content-Type header so the multipart boundary keeps
+│ +      // its exact case (boundaries are case-sensitive); only the media type
+│ +      // was compared case-insensitively above.
+│        form = await new Response(bodyBytes as unknown as BodyInit, {
+│ -        headers: { "content-type": contentType },
+│ +        headers: { "content-type": rawContentType },
+│        }).formData();
+│      } catch {
+│        throw new AttachmentServiceError(400, "INVALID_INPUT", "Invalid multipart upload.");
+│ src/app/api/attachments/[id]/recover/route.ts
+│ @@ -0,0 +1,29 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { recoverPendingAttachment } from "@/server/services/attachments";
+│ +import { resolveAttachmentStorage } from "@/server/storage";
+│ +import { handleAttachmentsError, parseAttachmentRouteId } from "../../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type RouteContext = { params: Promise<{ id: string }> };
+│ +
+│ +export async function POST(request: Request, context: RouteContext) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const { id } = await context.params;
+│ +    const attachmentId = parseAttachmentRouteId(id);
+│ +    const storage = await resolveAttachmentStorage();
+│ +    const result = await recoverPendingAttachment(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      { attachmentId },
+│ +      storage,
+│ +    );
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleAttachmentsError(error);
+│ +  }
+│ +}
+│ tests/integration/attachments.test.ts
+│ @@ -35,6 +35,7 @@
+│    POST as uploadAttachmentsRoute,
+│  } from "@/app/api/attachments/route";
+│  import { GET as downloadRoute } from "@/app/api/attachments/[id]/download/route";
+│ +import { POST as recoverRoute } from "@/app/api/attachments/[id]/recover/route";
+│  import { POST as permanentDeleteRoute } from "@/app/api/trash/permanent-delete/route";
+│  import { POST as softDeleteRoute } from "@/app/api/trash/soft-delete/route";
+│  import { POST as restoreRoute } from "@/app/api/trash/restore/route";
+│ tests/integration/attachments.test.ts
+│ @@ -364,6 +364,59 @@
+│    });
+│  }
+│
+│ +async function recoverViaRoute(
+│ +  attachmentId: string,
+│ +  cookie: string,
+│ +  options: { origin?: string } = {},
+│ +) {
+│ +  return recoverRoute(
+│ +    jsonPost(
+│ +      `/api/attachments/${attachmentId}/recover`,
+│ +      cookie,
+│ +      {},
+│ +      options.origin ?? "http://localhost:3000",
+│ +    ),
+│ +    { params: Promise.resolve({ id: attachmentId }) },
+│ +  );
+│ +}
+│ +
+│ +function mixedCaseBoundaryRequest(
+│ +  path: string,
+│ +  options: {
+│ +    clientId: string;
+│ +    cookie: string;
+│ +    filename?: string;
+│ +    bytes?: Uint8Array;
+│ +  },
+│ +) {
+│ +  // Browser-style multipart boundary is mixed case and therefore
+│ +  // case-sensitive; only the media type may be normalized.
+│ +  const boundary = "----WebKitFormBoundaryAbCdEfGhIjKlMnOpQrStUv";
+│ +  const bytes = options.bytes ?? pdfBytes("mixed boundary");
+│ +  const encoder = new TextEncoder();
+│ +  const prefix = encoder.encode(
+│ +    `--${boundary}\r\n` +
+│ +      `Content-Disposition: form-data; name="clientId"\r\n\r\n${options.clientId}\r\n` +
+│ +      `--${boundary}\r\n` +
+│ +      `Content-Disposition: form-data; name="file"; filename="${options.filename ?? "Mixed.pdf"}"\r\n` +
+│ +      `Content-Type: application/pdf\r\n\r\n`,
+│ +  );
+│ +  const suffix = encoder.encode(`\r\n--${boundary}--\r\n`);
+│ +  const body = new Uint8Array(prefix.byteLength + bytes.byteLength + suffix.byteLength);
+│ +  body.set(prefix, 0);
+│ +  body.set(bytes, prefix.byteLength);
+│ +  body.set(suffix, prefix.byteLength + bytes.byteLength);
+│ +  return new Request(`http://localhost:3000${path}`, {
+│ +    method: "POST",
+│ +    headers: {
+│ +      origin: "http://localhost:3000",
+│ +      cookie: options.cookie,
+│ +      "content-type": `Multipart/Form-Data; boundary=${boundary}`,
+│ +    },
+│ +    body,
+│ +  });
+│ +}
+│ +
+│  function storageUnavailableForTests() {
+│    (globalThis as TestGlobals).__attachmentTestStorage = undefined;
+│  }
+│ tests/integration/attachments.test.ts
+│ @@ -615,6 +615,38 @@
+│      expect(await unavailableUpload.json()).toMatchObject({ code: "STORAGE_UNAVAILABLE" });
+│      expect(MAX_ATTACHMENT_REQUEST_BYTES).toBeGreaterThan(MAX_ATTACHMENT_BYTES);
+│    });
+│ +
+│ +  it("accepts a real multipart body with a browser-style mixed-case boundary and mixed-case media type", async () => {
+│ +    const actor = await makeUser("mixed-boundary");
+│ +    const cookie = await cookieFor(actor.id);
+│ +    const client = await makeClient(actor.id, "Mixed Boundary");
+│ +    const bytes = pdfBytes("real mixed-case boundary upload");
+│ +
+│ +    const response = await uploadAttachmentsRoute(
+│ +      mixedCaseBoundaryRequest("/api/attachments", {
+│ +        clientId: client.id,
+│ +        cookie,
+│ +        filename: "Browser Upload.pdf",
+│ +        bytes,
+│ +      }),
+│ +    );
+│ +    expect(response.status).toBe(201);
+│ +    const body = await response.json();
+│ +    expect(body.attachment).toMatchObject({
+│ +      clientId: client.id,
+│ +      name: "Browser Upload.pdf",
+│ +      mimeType: "application/pdf",
+│ +      sizeBytes: bytes.byteLength,
+│ +      version: 1,
+│ +    });
+│ +    const row = await prisma.attachment.findUniqueOrThrow({
+│ +      where: { id: body.attachment.id },
+│ +    });
+│ +    expect(row.storageState).toBe("READY");
+│ +    expect(Array.from(storage.objects.get(row.storageKey)?.bytes ?? [])).toEqual(
+│ +      Array.from(bytes),
+│ +    );
+│ +  });
+│  });
+│
+│  describe("authorized private download, masking and Trash retention", () => {
+│ tests/integration/attachments.test.ts
+│ @@ -885,6 +885,218 @@
+│      expect(download.status).toBe(404);
+│      expect(storage.getCalls).toBe(0);
+│    });
+│ +
+│ +  it("keeps a committed READY row and its object when finalization reports an ambiguous outcome", async () => {
+│ +    const actor = await makeUser("ambiguous-finalize");
+│ +    const client = await makeClient(actor.id, "Ambiguous Finalize");
+│ +    const bytes = pdfBytes("ambiguous finalize commit");
+│ +    const prismaLike = prisma as unknown as object;
+│ +    let transactionCalls = 0;
+│ +    let throwAfterFinalize = true;
+│ +    const ambiguousDb = new Proxy(prismaLike, {
+│ +      get(target, prop) {
+│ +        if (prop === "$transaction") {
+│ +          return async (...args: unknown[]) => {
+│ +            transactionCalls += 1;
+│ +            const call = transactionCalls;
+│ +            const tx = (target as { $transaction: (...a: unknown[]) => Promise<unknown> })
+│ +              .$transaction;
+│ +            const result = await Reflect.apply(tx, prisma, args);
+│ +            // Simulate a transaction that committed READY but whose response
+│ +            // was lost to the caller.
+│ +            if (throwAfterFinalize && call === 2) {
+│ +              throwAfterFinalize = false;
+│ +              throw new Error("simulated ambiguous finalize commit");
+│ +            }
+│ +            return result;
+│ +          };
+│ +        }
+│ +        const value = Reflect.get(target, prop, prisma);
+│ +        return typeof value === "function" ? value.bind(prisma) : value;
+│ +      },
+│ +    });
+│ +
+│ +    const result = await uploadAttachment(
+│ +      ambiguousDb,
+│ +      { userId: actor.id },
+│ +      {
+│ +        clientId: client.id,
+│ +        filename: "Ambiguous.pdf",
+│ +        mimeType: "application/pdf",
+│ +        bytes,
+│ +      },
+│ +      storage,
+│ +    );
+│ +    expect(result.ok).toBe(true);
+│ +    expect(result.attachment).toMatchObject({ name: "Ambiguous.pdf", version: 1 });
+│ +    const row = await prisma.attachment.findUniqueOrThrow({
+│ +      where: { id: result.attachment.id },
+│ +    });
+│ +    expect(row.storageState).toBe("READY");
+│ +    expect(row.uploadLeaseExpiresAt).toBeNull();
+│ +    expect(storage.objects.has(row.storageKey)).toBe(true);
+│ +    expect(Array.from(storage.objects.get(row.storageKey)?.bytes ?? [])).toEqual(
+│ +      Array.from(bytes),
+│ +    );
+│ +    expect(storage.deleteCalls).toBe(0);
+│ +    expect(
+│ +      await prisma.activityLog.count({
+│ +        where: { entityType: "Attachment", entityId: row.id, action: "attachment.uploaded" },
+│ +      }),
+│ +    ).toBe(1);
+│ +  });
+│ +});
+│ +
+│ +describe("abandoned pending upload recovery, active-upload guard and Trash compatibility", () => {
+│ +  it("guards active in-flight uploads, fails closed on cleanup failure and recovers expired PENDING intent", async () => {
+│ +    const passwordHash = await hashPassword(TEST_PASSWORD);
+│ +    const actor = await makeUser("pending-recover", { passwordHash });
+│ +    usedRateLimitUserIds.add(actor.id);
+│ +    const inactive = await makeUser("pending-recover-inactive", { state: "INACTIVE" });
+│ +    const cookie = await cookieFor(actor.id);
+│ +    const inactiveCookie = await cookieFor(inactive.id);
+│ +    const client = await makeClient(actor.id, "Pending Recover");
+│ +    const bytes = pdfBytes("abandoned pending upload");
+│ +    const storageKey = `attachments/${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "")}`;
+│ +    storage.objects.set(storageKey, { bytes, contentType: "application/pdf" });
+│ +
+│ … omitted 140 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/storage.md
+│ @@ -122,7 +122,6 @@
+│  Trash behavior, passwords, tokens or session data.
+│
+│  ## HTTP API contract
+│ -
+│  All endpoints require an active `ADMIN` session verified per request
+│  (`requireRequestAdmin`) and return `Cache-Control: no-store`.
+│
+│ docs/runbooks/storage.md
+│ @@ -9,11 +9,15 @@
+│  unusable, attachment operations fail safely (`503 STORAGE_UNAVAILABLE`) before
+│  writing metadata.
+│
+│ -Schema additions are additive only (`prisma/migrations/20261227000004_attachment_storage_lifecycle`):
+│ -
+│ -- `Attachment.storageState` enum `PENDING | READY | PURGE_PENDING`, default
+│ -  `READY` so pre-existing metadata rows keep their prior semantics.
+│ -- Index on `storageState`.
+│ +Schema additions are additive only:
+│ +
+│ +- `prisma/migrations/20261227000004_attachment_storage_lifecycle`:
+│ +  `Attachment.storageState` enum `PENDING | READY | PURGE_PENDING`, default
+│ +  `READY` so pre-existing metadata rows keep their prior semantics, plus an
+│ +  index on `storageState`.
+│ +- `prisma/migrations/20261227000005_attachment_upload_lease`:
+│ +  `Attachment.uploadLeaseExpiresAt` nullable timestamp used as the durable
+│ +  in-flight upload lease for `PENDING` rows (`NULL` for `READY` and legacy rows).
+│
+│  Allowed uploads are restricted to safe document/image/text types (`PDF`, `PNG`,
+│  `JPEG`, `WebP`, `UTF-8 text/plain`) and at most 10 MiB. Filenames are validated
+│ docs/runbooks/storage.md
+│ @@ -63,7 +63,8 @@
+│     signature validation and upload rate limit (`attachments.upload`, 60 per 10
+│     minutes per actor, hashed bucket key). Under a `SELECT ... FOR UPDATE` lock
+│     on the root `Client`, verify the client exists and is not deleted, then
+│ -   insert metadata with `storageState = PENDING` and a random object key.
+│ +   insert metadata with `storageState = PENDING`, a random object key and a
+│ +   15-minute `uploadLeaseExpiresAt` lease protecting the in-flight upload.
+│  2. **Object write**: write the private object to R2 with the validated content
+│     type. If the write fails, attempt idempotent deletion of the object and, only
+│     after object removal succeeds, delete the `PENDING` row under the root Client
+│ @@ -71,12 +72,24 @@
+│     is never listed or downloadable and blocks parent client permanent deletion)
+│     instead of leaking an accessible object.
+│  3. **Finalize**: under the root Client lock, verify the parent client is still
+│ -   visible and the row is still the same `PENDING` upload, set `READY`, increment
+│ -   version and write `attachment.uploaded` audit metadata
+│ +   visible and the row is still the same `PENDING` upload, set `READY` and clear
+│ +   the lease, increment version and write `attachment.uploaded` audit metadata
+│     (`clientId`, `mimeType`, `sizeBytes`). If finalization fails (for example the
+│     parent was concurrently moved to Trash), remove the stored object and then
+│     the `PENDING` row; if cleanup fails the durable `PENDING` marker stays hidden.
+│ -4. **List/download**: only `READY`, non-deleted attachments whose parent client
+│ +   If finalization outcome is ambiguous, cleanup re-reads durable state under the
+│ +   Client lock: a committed `READY` row is never deleted and keeps its object,
+│ +   and the upload is returned as recovered success.
+│ +4. **Abandoned PENDING recovery**: `POST /api/attachments/[id]/recover`
+│ +   (same-origin JSON mutation guard) lets an active admin clean up an
+│ +   interrupted `PENDING` intent once its upload lease has expired (or when no
+│ +   lease exists on legacy rows). While the lease is still unexpired cleanup
+│ +   fails closed with `409 UPLOAD_IN_PROGRESS` so active uploads are guarded.
+│ +   Object deletion is idempotent inside the Client-locked cleanup transaction;
+│ +   only after it succeeds is the `PENDING` row removed and
+│ +   `attachment.pending_cleaned` audited (`{ clientId }`). R2 failure leaves the
+│ +   durable `PENDING` row and returns retryable `503 ATTACHMENT_CLEANUP_RETRY`.
+│ +5. **List/download**: only `READY`, non-deleted attachments whose parent client
+│     is visible are listed or downloadable. Authorized downloads stream the object
+│     with `Cache-Control: no-store`, `Pragma: no-cache`,
+│     `Content-Disposition: attachment` (ASCII fallback + RFC 5987 UTF-8 filename),
+│ @@ -84,11 +97,11 @@
+│     and no `storageKey`. Missing, deleted, parent-masked, pending and purge-pending
+│     attachments all return the same generic `404 NOT_FOUND` before any object is
+│     read, preventing enumeration.
+│ -5. **Soft delete/restore (Trash)**: soft delete sets `deletedAt` and retains the
+│ +6. **Soft delete/restore (Trash)**: soft delete sets `deletedAt` and retains the
+│     private object and `READY` state. Restore re-checks parent visibility and is
+│     blocked once `storageState = PURGE_PENDING` (and for unfinished `PENDING`
+│     uploads). `PENDING` and `PURGE_PENDING` attachments cannot be soft deleted.
+│ -6. **Permanent deletion**: requires existing Trash explicit confirmation
+│ +7. **Permanent deletion**: requires existing Trash explicit confirmation
+│     (`Attachment:<id>`), `expectedVersion`, fresh password proof and rate limit.
+│     - Phase 1 transaction (root Client lock + actor User lock with credential
+│       re-check): verify the row is soft-deleted, version matches, then persist
+│ docs/runbooks/storage.md
+│ @@ -131,6 +131,7 @@
+│
+│  - `attachment.uploaded`: `{ clientId, mimeType, sizeBytes }`
+│  - `attachment.downloaded`: `{ clientId, mimeType, sizeBytes }`
+│ +- `attachment.pending_cleaned`: `{ clientId }`
+│  - `attachment.deleted` / `attachment.restored` (existing Trash entries):
+│    `{ clientId, source, deletedAt? }`
+│  - `trash.permanently_deleted`: `{ entityType: "Attachment", counts: { attachments: 1 } }`
+│ docs/runbooks/storage.md
+│ @@ -140,6 +140,7 @@
+│  Trash behavior, passwords, tokens or session data.
+│
+│  ## HTTP API contract
+│ +
+│  All endpoints require an active `ADMIN` session verified per request
+│  (`requireRequestAdmin`) and return `Cache-Control: no-store`.
+│
+│ docs/runbooks/storage.md
+│ @@ -159,7 +159,14 @@
+│    `413 FILE_TOO_LARGE` / `PAYLOAD_TOO_LARGE`, `415 UNSUPPORTED_FILE_TYPE` /
+│    `FILE_TYPE_MISMATCH` / `FILE_CONTENT_MISMATCH`, `429 RATE_LIMITED`,
+│    `409 PARENT_DELETED`, `404 NOT_FOUND`, `503 UPLOAD_FAILED` /
+│ -  `STORAGE_UNAVAILABLE`.
+│ +  `STORAGE_UNAVAILABLE`. The multipart media type is compared case-insensitively
+│ +  while the raw `Content-Type` header is preserved for parsing so a
+│ +  case-sensitive browser-style boundary is not altered.
+│ +- `POST /api/attachments/[id]/recover` (same-origin JSON request, `{}`) cleans
+│ +  up an abandoned `PENDING` upload once its lease has expired -> `200
+│ +  { ok: true, attachmentId, cleaned: true }`. Unexpired lease -> `409
+│ +  UPLOAD_IN_PROGRESS`; non-pending -> `409 ATTACHMENT_NOT_PENDING`; R2 delete
+│ +  failure -> retryable `503 ATTACHMENT_CLEANUP_RETRY`; missing -> generic `404`.
+│  - `GET /api/attachments/[id]/download` -> `200` private stream with headers
+│    described above. Missing/deleted/parent-masked/pending/purge-pending -> generic
+│    `404 NOT_FOUND`; storage missing/failure -> `503 STORAGE_UNAVAILABLE`.
+│ src/server/services/trash/index.ts
+│ @@ -649,10 +649,10 @@
+│      const parentDeleted = input.parentDeleted;
+│      const restoreBlockedReason: TrashRestoreBlockedReason = !within
+│        ? "EXPIRED"
+│ -      : parentDeleted
+│ -        ? "PARENT_DELETED"
+│ -        : input.purgePending
+│ -          ? "PURGE_PENDING"
+│ +      : input.purgePending
+│ +        ? "PURGE_PENDING"
+│ +        : parentDeleted
+│ +          ? "PARENT_DELETED"
+│            : null;
+│      const permanentWarning =
+│        input.entityType === "Attachment"
+│ tests/integration/attachments.test.ts
+│ @@ -669,7 +669,9 @@
+│      expect(downloaded.headers.get("pragma")).toContain("no-cache");
+│      expect(downloaded.headers.get("x-content-type-options")).toBe("nosniff");
+│      expect(downloaded.headers.get("content-type")).toBe("application/pdf");
+│ -    expect(downloaded.headers.get("content-disposition")).toMatch(/^attachment; filename=".+"$/);
+│ +    expect(downloaded.headers.get("content-disposition")).toMatch(
+│ +      /^attachment; filename=".+"; filename\*=UTF-8''.+$/,
+│ +    );
+│      expect(downloaded.headers.get("content-disposition")).toContain("filename*=UTF-8''");
+│      expect(downloaded.headers.get("content-disposition")).not.toContain("\n");
+│      expect(downloaded.headers.get("content-disposition")).not.toContain("\r");
+│ tests/integration/trash.test.ts
+│ @@ -924,9 +924,8 @@
+│        { now: FIXED_NOW },
+│      ).catch((error: unknown) => error);
+│      expect(attachmentReject).toBeInstanceOf(TrashServiceError);
+│ -    expect((attachmentReject as TrashServiceError).code).toBe(
+│ -      "ATTACHMENT_DELETION_UNAVAILABLE",
+│ -    );
+│ +    expect((attachmentReject as TrashServiceError).status).toBe(503);
+│ +    expect((attachmentReject as TrashServiceError).code).toBe("STORAGE_UNAVAILABLE");
+│      expect(await prisma.attachment.count({ where: { id: attachment.id } })).toBe(1);
+│
+│      await softDeleteRecord(
+│ tests/integration/trash.test.ts
+│ @@ -981,10 +981,8 @@
+│      const attachmentItem = list.items.find(
+│        (item) => item.entityType === "Attachment" && item.id === attachment.id,
+│      );
+│ -    expect(attachmentItem?.permanentDeletion.eligible).toBe(false);
+│ -    expect(attachmentItem?.permanentDeletion.blockedReason).toBe(
+│ -      "ATTACHMENT_DELETION_UNAVAILABLE",
+│ -    );
+│ +    expect(attachmentItem?.permanentDeletion.eligible).toBe(true);
+│ +    expect(attachmentItem?.permanentDeletion.blockedReason).toBeNull();
+│      const clientItem = list.items.find(
+│        (item) => item.entityType === "Client" && item.id === clientWithAttachment.id,
+│      );
+Implemented the interrupted storage-slice recovery fixes.
+
+Changed files
+- prisma/schema.prisma — added nullable `Attachment.uploadLeaseExpiresAt`
+- prisma/migrations/20261227000005_attachment_upload_lease/migration.sql — additive migration for the lease column
+- src/server/services/attachments/index.ts — durable upload lease, READY-safe ambiguous finalize cleanup, controlled abandoned-PENDING cleanup with active-lease guard and retryable fail-closed state
+- src/app/api/attachments/route.ts — case-insensitive media-type check while preserving raw `Content-Type` and exact case-sensitive boundary for parsing
+- src/app/api/attachments/[id]/recover/route.ts — new authenticated same-origin JSON cleanup endpoint
+- src/server/services/trash/index.ts — purge-pending Trash reason takes precedence over parent-deleted so interrupted purge remains clearly retryable
+- tests/integration/attachments.test.ts — mixed-case boundary regression, ambiguous READY finalize preservation, active lease guard, durable cleanup retry/audit/Trash compatibility, plus stale Content-Disposition expectation update
+- tests/integration/trash.test.ts — updated stale expectations to implemented attachment purge behavior
+- docs/runbooks/storage.md — documented lease migration, cleanup contract and recovery endpoint
+
+Verification actually run
+- `pnpm exec prisma validate` and `pnpm exec prisma generate` — passed
+- `pnpm exec tsc --noEmit` — passed
+- scoped `eslint` — 0 errors, 5 pre-existing warnings only
+- `vitest run --config vitest.config.ts` — 17 files, 101 tests passed
+- `vitest run --config vitest.integration.config.ts tests/integration/attachments.test.ts tests/integration/trash.test.ts` — 24 tests passed
+- `dream_build.md` unchanged; no commits/push/deploy.
+
+LANE NOTES
+- Existing uncommitted storage slice preserved; only targeted fixes added.
+- Ambiguous finalize: re-checks durable state under root Client lock; READY rows return recovered success and never lose their object; only PENDING rows are cleaned.
+- Abandoned PENDING recovery is `POST /api/attachments/[id]/recover` (same-origin JSON `{}`); unexpired 15-minute lease returns `409 UPLOAD_IN_PROGRESS`; expired/legacy PENDING cleans object then metadata, audits `attachment.pending_cleaned` `{ clientId }`; storage failure leaves durable PENDING and returns retryable `503 ATTACHMENT_CLEANUP_RETRY`.
+- Trash compatibility: PENDING rows stay hidden, reject soft-delete/restore, and continue blocking parent client permanent deletion until cleaned.
+- Pre-existing lint warnings remain in validation/test imports; not introduced by this change.
+
+session_id: local-40ceebd1dde69485265da7861d2b5c64115a0c2441f10a25818f6473a1d8ff74
+EXIT=0

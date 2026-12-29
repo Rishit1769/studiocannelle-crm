@@ -1,0 +1,126 @@
+FORCE lane calls fresh session (previous task failed or was interrupted)
+│ src/components/calls/format.ts
+│ @@ -148,28 +148,30 @@
+│    }
+│    const tz = resolveTimeZone(timeZone);
+│    const target = calendar.getTime();
+│ -  let guess = target;
+│ -  for (let i = 0; i < 4; i += 1) {
+│ -    const offset = timeZoneOffsetMs(new Date(guess), tz);
+│ -    const next = target - offset;
+│ -    if (next === guess) break;
+│ -    guess = next;
+│ -  }
+│ -  // Round-trip check: reject wall-clock values that do not exist in this zone
+│ -  // (e.g. 2026-03-08T02:30 in America/New_York). The earlier fold instant from
+│ -  // the fixed-point iteration round-trips cleanly to the input wall clock.
+│ -  const roundTrip = getZonedParts(new Date(guess), tz);
+│ -  if (
+│ -    roundTrip.year !== year ||
+│ -    roundTrip.month !== month ||
+│ -    roundTrip.day !== day ||
+│ -    roundTrip.hour !== hour ||
+│ -    roundTrip.minute !== minute ||
+│ -    roundTrip.second !== second
+│ -  ) {
+│ -    return null;
+│ -  }
+│ -  return new Date(guess).toISOString();
+│ +  // Probe offsets around the target so both offsets of a DST fold (and either
+│ +  // side of any transition) are considered; a single fixed-point guess can
+│ +  // settle on the post-transition offset and miss the earlier fold instant.
+│ +  const offsets = new Set<number>();
+│ +  for (const hours of [-48, -24, -12, 0, 12, 24, 48]) {
+│ +    offsets.add(timeZoneOffsetMs(new Date(target + hours * 60 * 60 * 1000), tz));
+│ +  }
+│ +  const matches: number[] = [];
+│ +  for (const offset of offsets) {
+│ +    const candidate = target - offset;
+│ +    const roundTrip = getZonedParts(new Date(candidate), tz);
+│ +    if (
+│ +      roundTrip.year === year &&
+│ +      roundTrip.month === month &&
+│ +      roundTrip.day === day &&
+│ +      roundTrip.hour === hour &&
+│ +      roundTrip.minute === minute &&
+│ +      roundTrip.second === second
+│ +    ) {
+│ +      matches.push(candidate);
+│ +    }
+│ +  }
+│ +  if (matches.length === 0) return null;
+│ +  return new Date(Math.min(...matches)).toISOString();
+│  }
+│
+│  /**
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -52,16 +52,6 @@
+│
+│    const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│    const note = notePoll.data?.note ?? null;
+│ -
+│ -  useEffect(() => {
+│ -    autoMarkAttemptedRef.current = false;
+│ -    explicitUnreadRef.current = false;
+│ -    setNoteTrashed(false);
+│ -    setNoteTrashBusy(false);
+│ -    setNoteTrashError(null);
+│ -    setCommentTrashBusyId(null);
+│ -    setCommentTrashError(null);
+│ -  }, [noteId]);
+│
+│    // A note becomes read only for the authenticated viewer once the visible
+│    // detail view loads successfully. Lists and previews never call this. An
+│ src/app/(workspace)/calls/[id]/page.tsx
+│ @@ -6,5 +6,7 @@
+│
+│  export default async function CallNoteDetailPage({ params }: { params: RouteParams }) {
+│    const { id } = await params;
+│ -  return <CallNoteDetailClient noteId={decodeURIComponent(id)} />;
+│ +  return (
+│ +    <CallNoteDetailClient key={decodeURIComponent(id)} noteId={decodeURIComponent(id)} />
+│ +  );
+│  }
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -138,7 +138,6 @@
+│    const skipAutosaveRef = useRef(false);
+│
+│    const clientIdRef = useRef(clientId);
+│ -  clientIdRef.current = clientId;
+│    const generationRef = useRef(0);
+│    const saveTimerRef = useRef<number | null>(null);
+│    const saveSnapshotRef = useRef<DraftSnapshot | null>(null);
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -144,6 +144,10 @@
+│    const saveInFlightRef = useRef<Promise<void> | null>(null);
+│    const autosaveSuppressedRef = useRef(false);
+│    const mountedRef = useRef(true);
+│ +
+│ +  useEffect(() => {
+│ +    clientIdRef.current = clientId;
+│ +  }, [clientId]);
+│
+│    const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│    const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+Recovered calls lane corrected and verified; no commit/push/deploy, `dream_build.md` untouched, and no client/storage lane files modified.
+
+Changed files:
+- `src/components/calls/format.ts` — replaced fixed-point DST guess with offset probing around the target date (`-48h..+48h`), round-trip validation per candidate, earliest valid instant selected; gaps still return `null`.
+- `src/components/calls/CallNoteDetailClient.tsx` — removed synchronous state-reset effect flagged by lint; per-note state now resets via remount key.
+- `src/app/(workspace)/calls/[id]/page.tsx` — keys `CallNoteDetailClient` by decoded note id so remount resets read/trash state and auto-mark behavior.
+- `src/components/calls/NewCallNoteClient.tsx` — removed render-time ref mutation; syncs `clientIdRef` in an effect while preserving immediate update on client change.
+
+Verification actually run:
+- `pnpm exec vitest run --config vitest.config.ts tests/unit/calls-format.test.ts` — 5 passed (includes London 2026-10-25 fold, spring-forward gaps, IST/UTC).
+- `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/calls.test.ts` — 13 passed.
+- `pnpm exec playwright test tests/e2e/calls.spec.ts` — 4 passed, including mobile two-user private draft/polling unread/detail read/mark-unread flow.
+- Scoped ESLint over calls UI/API/services/validation/tests — 0 errors, 2 existing exhaustive-deps warnings.
+- `pnpm run typecheck` — passed.
+
+LANE NOTES:
+- Local MySQL service was stopped at start; started `brew services start mysql` to run integration/E2E against the guarded `_test` DB. Left running in case concurrent lanes need it.
+- Existing recovered uncommitted work in calls files was preserved; only the four files above were adjusted in this pass.
+- DOC transport remains for the later slice; `wrangler.jsonc` untouched.
+
+session_id: local-54f3da9b96d9f6b874f46cfc15fdc8c81817a3be605580626cd48c703170ca8a
+EXIT=0

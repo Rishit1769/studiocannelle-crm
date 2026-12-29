@@ -1,0 +1,1632 @@
+FORCE lane calls resuming local-81e5c79dba10bff36183b24198f02b7005ac1bf1ad60b3470cb4e86f5337f918
+↻ Resumed session local-81e5c79dba10bff36183b24198f02b7005ac1bf1ad60b3470cb4e86f5337f918 (1 user message, 75 total messages)
+│ src/lib/validation/calls/schemas.ts
+│ @@ -20,9 +20,48 @@
+│      .transform((value) => (value === null || value.length === 0 ? null : value));
+│  }
+│
+│ +function isLeapYear(year: number): boolean {
+│ +  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+│ +}
+│ +
+│ +function daysInMonth(year: number, month: number): number {
+│ +  const lengths = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+│ +  return lengths[month - 1] ?? 0;
+│ +}
+│ +
+│ +/**
+│ + * Strict ISO-8601 date-time parser. Rejects impossible calendar values such as
+│ + * 2026-02-30 or 2026-13-01 that `new Date()` would otherwise silently roll over.
+│ + */
+│  export function parseIsoDateTime(value: string): Date | null {
+│ +  const match =
+│ +    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|([+-])(\d{2}):(\d{2}))$/.exec(
+│ +      value,
+│ +    );
+│ +  if (!match) return null;
+│ +  const year = Number.parseInt(match[1]!, 10);
+│ +  const month = Number.parseInt(match[2]!, 10);
+│ +  const day = Number.parseInt(match[3]!, 10);
+│ +  const hour = Number.parseInt(match[4]!, 10);
+│ +  const minute = Number.parseInt(match[5]!, 10);
+│ +  const second = match[6] === undefined ? 0 : Number.parseInt(match[6], 10);
+│ +  const millisecond = match[7] === undefined ? 0 : Number.parseInt(match[7].padEnd(3, "0"), 10);
+│ +  const offsetHour = match[10] === undefined ? 0 : Number.parseInt(match[10], 10);
+│ +  const offsetMinute = match[11] === undefined ? 0 : Number.parseInt(match[11], 10);
+│ +  if (month < 1 || month > 12) return null;
+│ +  if (day < 1 || day > daysInMonth(year, month)) return null;
+│ +  if (hour < 0 || hour > 23) return null;
+│ +  if (minute < 0 || minute > 59) return null;
+│ +  if (second < 0 || second > 59) return null;
+│ +  if (offsetHour > 23 || offsetMinute > 59) return null;
+│ +  const calendarCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second, millisecond));
+│    if (
+│ -    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(value)
+│ +    calendarCheck.getUTCFullYear() !== year ||
+│ +    calendarCheck.getUTCMonth() !== month - 1 ||
+│ +    calendarCheck.getUTCDate() !== day ||
+│ +    calendarCheck.getUTCHours() !== hour ||
+│ +    calendarCheck.getUTCMinutes() !== minute ||
+│ +    calendarCheck.getUTCSeconds() !== second
+│    ) {
+│      return null;
+│    }
+│ src/lib/validation/calls/schemas.ts
+│ @@ -90,6 +90,25 @@
+│      return parsed;
+│    });
+│
+│ +/**
+│ + * Draft payloads are stored as JSON, so date fields are kept as normalized
+│ + * UTC ISO strings (rather than Date instances) to guarantee a lossless
+│ + * string round-trip through MySQL JSON.
+│ + */
+│ +const nullableIsoDateTimeTextSchema = z
+│ +  .string()
+│ +  .trim()
+│ +  .nullable()
+│ +  .transform((value, ctx) => {
+│ +    if (value === null || value.length === 0) return null;
+│ +    const parsed = parseIsoDateTime(value);
+│ +    if (!parsed) {
+│ +      ctx.addIssue({ code: "custom", message: "Enter a valid ISO-8601 UTC date-time." });
+│ +      return z.NEVER;
+│ +    }
+│ +    return parsed.toISOString();
+│ +  });
+│ +
+│  const optionalBooleanQuery = z.preprocess((value) => {
+│    if (value === undefined || value === null) return undefined;
+│    if (typeof value === "boolean") return value;
+│ src/lib/validation/calls/schemas.ts
+│ @@ -169,10 +169,17 @@
+│
+│  export const callDraftPayloadSchema = z
+│    .object({
+│ -    contactId: z.string().trim().max(191).nullable().optional(),
+│ -    calledAt: nullableIsoDateTimeSchema.optional(),
+│ +    contactId: z
+│ +      .string()
+│ +      .trim()
+│ +      .max(191)
+│ +      .nullable()
+│ +      .transform((value) => (value === null || value.length === 0 ? null : value))
+│ +      .optional(),
+│ +    calledAt: nullableIsoDateTimeTextSchema.optional(),
+│      outcome: z.enum(CALL_OUTCOMES).nullable().optional(),
+│      ...noteContentFields,
+│ +    nextActionAt: nullableIsoDateTimeTextSchema.optional(),
+│    })
+│    .strict();
+│  export type CallDraftPayload = z.infer<typeof callDraftPayloadSchema>;
+│ src/lib/validation/calls/schemas.ts
+│ @@ -201,7 +201,7 @@
+│
+│  export const listCallNotesQuerySchema = z
+│    .object({
+│ -    clientId: z.string().trim().min(1).max(191),
+│ +    clientId: z.preprocess(emptyToUndefined, z.string().trim().min(1).max(191).optional()),
+│      page: z.coerce.number().int().min(1).default(1),
+│      pageSize: z.coerce
+│        .number()
+│ src/server/services/calls/index.ts
+│ @@ -5,6 +5,7 @@
+│    isOpenStage,
+│    type ClientStageValue,
+│  } from "@/lib/validation/clients";
+│ +import { resolveTimeZone } from "@/lib/validation/clients/dates";
+│  import {
+│    CONNECTED_CALL_OUTCOMES,
+│    renderCommentText,
+│ src/server/services/calls/index.ts
+│ @@ -169,6 +169,7 @@
+│      nextActionAt: string | null;
+│      lastContactedAt: string | null;
+│      primaryContactId: string | null;
+│ +    updatedAt: string;
+│    };
+│    contacts: Array<{
+│      id: string;
+│ src/server/services/calls/index.ts
+│ @@ -184,6 +184,11 @@
+│    nextActionRequired: boolean;
+│    latestCalledAt: string | null;
+│    serverNow: string;
+│ +};
+│ +
+│ +export type CallMembersResponse = {
+│ +  members: Array<{ id: string; name: string }>;
+│ +  viewer: { id: string; name: string; timezone: string };
+│  };
+│
+│  type ClientRow = {
+│ src/server/services/calls/index.ts
+│ @@ -402,20 +402,29 @@
+│    query: ListCallNotesQuery,
+│  ): Promise<CallNoteListResponse> {
+│    await assertActiveActor(db, actor);
+│ -  const client = await findActiveClient(db, query.clientId);
+│ +  const scopedClient = query.clientId
+│ +    ? await findActiveClient(db, query.clientId)
+│ +    : null;
+│
+│    const page = Math.max(1, query.page);
+│    const pageSize = Math.min(Math.max(1, query.pageSize), 100);
+│ -  const where: Record<string, unknown> = {
+│ -    clientId: client.id,
+│ +  const baseWhere: Record<string, unknown> = {
+│      deletedAt: null,
+│      client: { deletedAt: null },
+│    };
+│ +  if (scopedClient) baseWhere.clientId = scopedClient.id;
+│ +
+│ +  const where: Record<string, unknown> = { ...baseWhere };
+│    if (query.outcome) where.outcome = query.outcome;
+│    if (query.updatedSince) where.updatedAt = { gte: query.updatedSince };
+│    if (query.unseen === true) {
+│      where.noteReads = { none: { userId: actor.userId } };
+│    }
+│ +
+│ +  const unreadWhere: Record<string, unknown> = {
+│ +    ...baseWhere,
+│ +    noteReads: { none: { userId: actor.userId } },
+│ +  };
+│
+│    const [total, rows, unreadCount] = await Promise.all([
+│      db.callLog.count({ where }),
+│ @@ -425,23 +434,30 @@
+│        skip: (page - 1) * pageSize,
+│        take: pageSize,
+│        include: {
+│ +        client: {
+│ +          select: {
+│ +            id: true,
+│ +            clientCode: true,
+│ +            brandName: true,
+│ +            stage: true,
+│ +            version: true,
+│ +            doNotContact: true,
+│ +          },
+│ +        },
+│          contact: { select: { id: true, name: true, title: true } },
+│          author: { select: { id: true, name: true } },
+│          noteReads: { where: { userId: actor.userId }, take: 1, select: { readAt: true } },
+│        },
+│      }),
+│ -    db.callLog.count({
+│ -      where: {
+│ -        clientId: client.id,
+│ -        deletedAt: null,
+│ -        client: { deletedAt: null },
+│ -        noteReads: { none: { userId: actor.userId } },
+│ -      },
+│ -    }),
+│ +    db.callLog.count({ where: unreadWhere }),
+│    ]);
+│
+│    const noteRows = rows as Array<
+│      CallLogRow & {
+│ +      client: Pick<
+│ +        ClientRow,
+│ +        "id" | "clientCode" | "brandName" | "stage" | "version" | "doNotContact"
+│ +      >;
+│        contact: { id: string; name: string; title: string | null };
+│        author: CallAuthorSummary;
+│        noteReads: Array<{ readAt: Date }>;
+│ @@ -463,7 +479,7 @@
+│    const items = noteRows.map((row) =>
+│      mapNote(
+│        row,
+│ -      client,
+│ +      row.client,
+│        row.contact,
+│ … omitted 37 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/calls/index.ts
+│ @@ -576,6 +576,7 @@
+│        nextActionAt: toIso(client.nextActionAt),
+│        lastContactedAt: toIso(client.lastContactedAt),
+│        primaryContactId: client.primaryContactId,
+│ +      updatedAt: toIso(client.updatedAt) as string,
+│      },
+│      contacts: contactRows.map((contact) => ({
+│        id: contact.id,
+│ src/server/services/calls/index.ts
+│ @@ -886,18 +886,26 @@
+│        select: { id: true },
+│      })) as { id: string } | null;
+│      if (!note) throw notFound("Call note not found.");
+│ -    const existing = (await tx.noteRead.findUnique({
+│ -      where: { callLogId_userId: { callLogId: noteId, userId: actor.userId } },
+│ -      select: { readAt: true },
+│ -    })) as { readAt: Date } | null;
+│ -    if (existing) {
+│ -      return { noteId, isRead: true as const, readAt: existing.readAt.toISOString() };
+│ -    }
+│ -    const created = (await tx.noteRead.create({
+│ -      data: { callLogId: noteId, userId: actor.userId, readAt: now },
+│ -      select: { readAt: true },
+│ -    })) as { readAt: Date };
+│ -    return { noteId, isRead: true as const, readAt: created.readAt.toISOString() };
+│ +    // Atomic insert-or-keep: concurrent marks collapse to one row and the
+│ +    // first read timestamp is preserved. The locking read bypasses snapshot
+│ +    // visibility so every caller returns the committed first readAt.
+│ +    await tx.$executeRaw`
+│ +      INSERT INTO \`NoteRead\` (id, callLogId, userId, readAt, createdAt)
+│ +      VALUES (${crypto.randomUUID()}, ${noteId}, ${actor.userId}, ${now}, CURRENT_TIMESTAMP(3))
+│ +      ON DUPLICATE KEY UPDATE readAt = readAt
+│ +    `;
+│ +    const rows = (await tx.$queryRaw`
+│ +      SELECT readAt FROM \`NoteRead\`
+│ +      WHERE callLogId = ${noteId} AND userId = ${actor.userId}
+│ +      FOR UPDATE
+│ +    `) as Array<{ readAt: Date | string }>;
+│ +    const readAt = rows[0]?.readAt;
+│ +    if (!readAt) throw new CallServiceError(500, "INTERNAL_ERROR", "Unable to record read marker.");
+│ +    return {
+│ +      noteId,
+│ +      isRead: true as const,
+│ +      readAt: toIso(readAt as Date | string) as string,
+│ +    };
+│    });
+│  }
+│
+│ src/app/api/calls/members/route.ts
+│ @@ -0,0 +1,16 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { listCallMembers } from "@/server/services/calls";
+│ +import { handleCallsError } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const result = await listCallMembers(prisma, { userId: session.userId });
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleCallsError(error);
+│ +  }
+│ +}
+│ tests/unit/calls-validation.test.ts
+│ @@ -6,6 +6,7 @@
+│    discardCallDraftSchema,
+│    listCallNotesQuerySchema,
+│    listCommentsQuerySchema,
+│ +  parseIsoDateTime,
+│    publishCallNoteSchema,
+│    renderCommentText,
+│    upsertCallDraftSchema,
+│ tests/unit/calls-validation.test.ts
+│ @@ -98,16 +98,36 @@
+│      ).toBe(false);
+│    });
+│
+│ +  it("rejects impossible calendar dates and times", () => {
+│ +    expect(parseIsoDateTime("2026-02-30T10:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-02-29T10:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2028-02-29T10:00:00.000Z")).not.toBeNull();
+│ +    expect(parseIsoDateTime("2026-04-31T10:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-13-01T10:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-00-10T10:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-12-27T24:00:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-12-27T10:60:00.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-12-27T10:00:60.000Z")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-12-27T10:00:00+25:00")).toBeNull();
+│ +    expect(parseIsoDateTime("2026-12-27T10:00:00+05:60")).toBeNull();
+│ +    expect(publishCallNoteSchema.safeParse(publishPayload({ calledAt: "2026-02-30T10:00:00.000Z" })).success).toBe(false);
+│ +    expect(callDraftPayloadSchema.safeParse({ calledAt: "2026-02-30T10:00:00.000Z" }).success).toBe(false);
+│ +  });
+│ +
+│    it("validates partial private draft payloads", () => {
+│      expect(callDraftPayloadSchema.parse({}).calledAt).toBeUndefined();
+│      const parsed = callDraftPayloadSchema.parse({
+│        outcome: "CALL_BACK",
+│ -      calledAt: CALLED_AT,
+│ +      calledAt: "2026-12-27T15:30:00+05:30",
+│        nextActionAt: NEXT_AT,
+│        discussion: "partial",
+│      });
+│      expect(parsed.outcome).toBe("CALL_BACK");
+│ -    expect(parsed.calledAt?.toISOString()).toBe(CALLED_AT);
+│ +    // Draft dates persist as normalized UTC ISO strings for JSON round-trip.
+│ +    expect(typeof parsed.calledAt).toBe("string");
+│ +    expect(parsed.calledAt).toBe(CALLED_AT);
+│ +    expect(typeof parsed.nextActionAt).toBe("string");
+│ +    expect(parsed.nextActionAt).toBe(NEXT_AT);
+│      expect(callDraftPayloadSchema.safeParse({ calledAt: "bad" }).success).toBe(false);
+│      expect(callDraftPayloadSchema.safeParse({ outcome: "BOGUS" }).success).toBe(false);
+│      expect(callDraftPayloadSchema.safeParse({ extra: true }).success).toBe(false);
+│ @@ -131,7 +151,11 @@
+│      expect(listCallNotesQuerySchema.safeParse({ clientId: "c1", unseen: "maybe" }).success).toBe(
+│        false,
+│      );
+│ -    expect(listCallNotesQuerySchema.safeParse({}).success).toBe(false);
+│ +    // Global list omits clientId; empty query value is treated as global.
+│ +    const global = listCallNotesQuerySchema.parse({});
+│ +    expect(global.clientId).toBeUndefined();
+│ +    expect(listCallNotesQuerySchema.parse({ clientId: "" }).clientId).toBeUndefined();
+│ +    expect(listCallNotesQuerySchema.parse({ unseen: "true" }).unseen).toBe(true);
+│      expect(listCommentsQuerySchema.parse({}).pageSize).toBe(50);
+│    });
+│  });
+│ tests/integration/calls.test.ts
+│ @@ -10,6 +10,7 @@
+│    getCallDraft,
+│    getCallNote,
+│    listCallComments,
+│ +  listCallMembers,
+│    listCallNotes,
+│    markCallNoteRead,
+│    markCallNoteUnread,
+│ tests/integration/calls.test.ts
+│ @@ -796,4 +796,165 @@
+│      }
+│      expect(await prisma.callLog.count({ where: { clientId: client.id } })).toBe(0);
+│    });
+│ +
+│ +  it("supports global shared note listing, client relation rows and global/per-client unread counts", async () => {
+│ +    const author = await createSyntheticUser({ label: "global-a", name: "Global Author" });
+│ +    const reader = await createSyntheticUser({ label: "global-b", name: "Global Reader" });
+│ +    const clientOne = await createSyntheticClient(author.id);
+│ +    const clientTwo = await createSyntheticClient(author.id);
+│ +    const contactOne = await createSyntheticContact(clientOne.id);
+│ +    const contactTwo = await createSyntheticContact(clientTwo.id);
+│ +
+│ +    const noteOne = await publishCallNote(
+│ +      prisma,
+│ +      { userId: author.id },
+│ +      validPublishInput(clientOne.id, contactOne.id, 0, {
+│ +        calledAt: new Date(Date.now() + 60_000).toISOString(),
+│ +      }),
+│ +    );
+│ +    callLogIds.add(noteOne.note.id);
+│ +    const noteTwo = await publishCallNote(
+│ +      prisma,
+│ +      { userId: author.id },
+│ +      validPublishInput(clientTwo.id, contactTwo.id, 0, {
+│ +        calledAt: new Date(Date.now() + 120_000).toISOString(),
+│ +      }),
+│ +    );
+│ +    callLogIds.add(noteTwo.note.id);
+│ +
+│ +    // Global list includes both clients with embedded client relation and global unread count.
+│ +    const globalList = await listCallNotes(prisma, { userId: reader.id }, { page: 1, pageSize: 20 });
+│ +    expect(globalList.total).toBe(2);
+│ +    expect(globalList.unreadCount).toBe(2);
+│ +    expect(globalList.items.map((item) => item.id)).toEqual([noteTwo.note.id, noteOne.note.id]);
+│ +    expect(globalList.items[0]?.client).toMatchObject({
+│ +      id: clientTwo.id,
+│ +      brandName: clientTwo.brandName,
+│ +      clientCode: clientTwo.clientCode,
+│ +      doNotContact: false,
+│ +    });
+│ +    expect(globalList.items[0]?.isRead).toBe(false);
+│ +
+│ +    // Author sees their own notes as read globally.
+│ +    const authorGlobal = await listCallNotes(prisma, { userId: author.id }, { page: 1, pageSize: 20 });
+│ +    expect(authorGlobal.unreadCount).toBe(0);
+│ +    expect(authorGlobal.items.every((item) => item.isRead)).toBe(true);
+│ +
+│ +    // Scoped list only counts that client's unread notes.
+│ +    const scopedOne = await listCallNotes(
+│ +      prisma,
+│ +      { userId: reader.id },
+│ +      { clientId: clientOne.id, page: 1, pageSize: 20 },
+│ +    );
+│ +    expect(scopedOne.total).toBe(1);
+│ +    expect(scopedOne.unreadCount).toBe(1);
+│ +    expect(scopedOne.items[0]?.client.id).toBe(clientOne.id);
+│ +
+│ +    // Unseen global view filters to unread notes only.
+│ +    await markCallNoteRead(prisma, { userId: reader.id }, noteTwo.note.id);
+│ +    const unseenGlobal = await listCallNotes(
+│ +      prisma,
+│ +      { userId: reader.id },
+│ +      { unseen: true, page: 1, pageSize: 20 },
+│ +    );
+│ +    expect(unseenGlobal.total).toBe(1);
+│ +    expect(unseenGlobal.items[0]?.id).toBe(noteOne.note.id);
+│ +    expect(unseenGlobal.unreadCount).toBe(1);
+│ +
+│ +    // Soft-deleted client notes are excluded from global listings and counts.
+│ +    await prisma.client.update({
+│ +      where: { id: clientOne.id },
+│ +      data: { deletedAt: new Date(), deletedById: author.id },
+│ +    });
+│ +    const afterDelete = await listCallNotes(prisma, { userId: reader.id }, { page: 1, pageSize: 20 });
+│ +    expect(afterDelete.total).toBe(1);
+│ +    expect(afterDelete.unreadCount).toBe(0);
+│ +    expect(afterDelete.items.every((item) => item.client.id !== clientOne.id)).toBe(true);
+│ +    // Explicitly scoped list on a deleted client stays hidden.
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/calls/index.ts
+│ @@ -7,6 +7,7 @@
+│  } from "@/lib/validation/clients";
+│  import { resolveTimeZone } from "@/lib/validation/clients/dates";
+│  import {
+│ +  callDraftPayloadSchema,
+│    CONNECTED_CALL_OUTCOMES,
+│    renderCommentText,
+│    type CallDraftPayload,
+│ src/server/services/calls/index.ts
+│ @@ -960,7 +960,7 @@
+│    return db.$transaction(async (tx: CallsDb) => {
+│      await assertActiveActor(tx, actor);
+│      const client = await lockActiveClient(tx, input.clientId);
+│ -    const payload: CallDraftPayload = input.payload;
+│ +    const payload: CallDraftPayload = callDraftPayloadSchema.parse(input.payload);
+│      if (payload.contactId) {
+│        const contact = (await tx.contact.findFirst({
+│          where: { id: payload.contactId, clientId: client.id, deletedAt: null },
+│ src/components/calls/types.ts
+│ @@ -0,0 +1,167 @@
+│ +export type CallOutcome =
+│ +  | "NO_ANSWER"
+│ +  | "CALL_BACK"
+│ +  | "INTERESTED"
+│ +  | "MEETING_BOOKED"
+│ +  | "NOT_INTERESTED"
+│ +  | "WRONG_NUMBER";
+│ +
+│ +export type CallClientSummary = {
+│ +  id: string;
+│ +  clientCode: string;
+│ +  brandName: string;
+│ +  stage: string;
+│ +  version: number;
+│ +  doNotContact: boolean;
+│ +};
+│ +
+│ +export type CallNote = {
+│ +  id: string;
+│ +  clientId: string;
+│ +  client: CallClientSummary;
+│ +  contactId: string;
+│ +  contact: { id: string; name: string; title: string | null };
+│ +  author: { id: string; name: string };
+│ +  calledAt: string;
+│ +  outcome: CallOutcome;
+│ +  businessInfo: string | null;
+│ +  discussion: string | null;
+│ +  needs: string | null;
+│ +  budgetTimeline: string | null;
+│ +  objections: string | null;
+│ +  nextAction: string | null;
+│ +  nextActionAt: string | null;
+│ +  needsTeamInput: boolean;
+│ +  version: number;
+│ +  createdAt: string;
+│ +  updatedAt: string;
+│ +  isRead: boolean;
+│ +  readAt: string | null;
+│ +  commentCount: number;
+│ +};
+│ +
+│ +export type CallNoteList = {
+│ +  items: CallNote[];
+│ +  page: number;
+│ +  pageSize: number;
+│ +  total: number;
+│ +  totalPages: number;
+│ +  unreadCount: number;
+│ +};
+│ +
+│ +export type CallComment = {
+│ +  id: string;
+│ +  callLogId: string;
+│ +  author: { id: string; name: string };
+│ +  body: string;
+│ +  renderedText: string;
+│ +  mentions: Array<{ userId: string; name: string }>;
+│ +  createdAt: string;
+│ +  updatedAt: string;
+│ +};
+│ +
+│ +export type CallCommentList = {
+│ +  items: CallComment[];
+│ +  page: number;
+│ +  pageSize: number;
+│ +  total: number;
+│ +  totalPages: number;
+│ +};
+│ +
+│ +export type CallMembers = {
+│ +  members: Array<{ id: string; name: string }>;
+│ +  viewer: { id: string; name: string; timezone: string };
+│ +};
+│ +
+│ +export type CallContext = {
+│ +  client: {
+│ +    id: string;
+│ … omitted 89 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/api.ts
+│ @@ -0,0 +1,105 @@
+│ +export class ApiError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly payload: unknown;
+│ +  constructor(status: number, code: string, message: string, payload?: unknown) {
+│ +    super(message);
+│ +    this.name = "ApiError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.payload = payload;
+│ +  }
+│ +}
+│ +
+│ +function errorMessageFrom(payload: unknown, fallback: string): string {
+│ +  if (payload && typeof payload === "object") {
+│ +    const record = payload as Record<string, unknown>;
+│ +    if (typeof record.error === "string" && record.error) return record.error;
+│ +  }
+│ +  return fallback;
+│ +}
+│ +
+│ +export function validationIssues(payload: unknown): string[] {
+│ +  if (!payload || typeof payload !== "object") return [];
+│ +  const record = payload as { issues?: unknown };
+│ +  if (!Array.isArray(record.issues)) return [];
+│ +  return record.issues
+│ +    .map((issue) => {
+│ +      if (!issue || typeof issue !== "object") return "";
+│ +      const entry = issue as { path?: unknown; message?: unknown };
+│ +      const path = typeof entry.path === "string" && entry.path ? `${entry.path}: ` : "";
+│ +      return typeof entry.message === "string" ? `${path}${entry.message}` : "";
+│ +    })
+│ +    .filter(Boolean);
+│ +}
+│ +
+│ +export async function apiGet<T>(url: string, signal?: AbortSignal): Promise<T> {
+│ +  const response = await fetch(url, {
+│ +    method: "GET",
+│ +    credentials: "same-origin",
+│ +    cache: "no-store",
+│ +    headers: { Accept: "application/json" },
+│ +    signal,
+│ +  });
+│ +  let payload: unknown = null;
+│ +  try {
+│ +    payload = await response.json();
+│ +  } catch {
+│ +    payload = null;
+│ +  }
+│ +  if (!response.ok) {
+│ +    throw new ApiError(
+│ +      response.status,
+│ +      typeof (payload as { code?: unknown } | null)?.code === "string"
+│ +        ? ((payload as { code: string }).code)
+│ +        : "REQUEST_FAILED",
+│ +      errorMessageFrom(payload, "Unable to complete the request."),
+│ +      payload,
+│ +    );
+│ +  }
+│ +  return payload as T;
+│ +}
+│ +
+│ +export async function apiMutation<T>(
+│ +  url: string,
+│ +  method: "POST" | "PUT" | "PATCH" | "DELETE",
+│ +  body?: unknown,
+│ +): Promise<T> {
+│ +  const response = await fetch(url, {
+│ +    method,
+│ +    credentials: "same-origin",
+│ +    cache: "no-store",
+│ +    headers: {
+│ +      Accept: "application/json",
+│ +      "Content-Type": "application/json",
+│ +    },
+│ +    body: JSON.stringify(body ?? {}),
+│ +  });
+│ +  let payload: unknown = null;
+│ … omitted 27 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/format.ts
+│ @@ -0,0 +1,200 @@
+│ +import type { CallOutcome } from "./types";
+│ +
+│ +export const DEFAULT_CALL_TIMEZONE = "Asia/Kolkata";
+│ +
+│ +export const OUTCOME_OPTIONS: Array<{ value: CallOutcome; label: string }> = [
+│ +  { value: "NO_ANSWER", label: "No answer" },
+│ +  { value: "CALL_BACK", label: "Call back" },
+│ +  { value: "INTERESTED", label: "Interested" },
+│ +  { value: "MEETING_BOOKED", label: "Meeting booked" },
+│ +  { value: "NOT_INTERESTED", label: "Not interested" },
+│ +  { value: "WRONG_NUMBER", label: "Wrong number" },
+│ +];
+│ +
+│ +const OUTCOME_LABELS: Record<CallOutcome, string> = {
+│ +  NO_ANSWER: "No answer",
+│ +  CALL_BACK: "Call back",
+│ +  INTERESTED: "Interested",
+│ +  MEETING_BOOKED: "Meeting booked",
+│ +  NOT_INTERESTED: "Not interested",
+│ +  WRONG_NUMBER: "Wrong number",
+│ +};
+│ +
+│ +const OUTCOME_STYLES: Record<CallOutcome, string> = {
+│ +  NO_ANSWER: "border-muted-foreground/40 bg-muted text-muted-foreground",
+│ +  CALL_BACK: "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300",
+│ +  INTERESTED: "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+│ +  MEETING_BOOKED: "border-violet-500/40 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+│ +  NOT_INTERESTED: "border-orange-500/40 bg-orange-500/10 text-orange-700 dark:text-orange-300",
+│ +  WRONG_NUMBER: "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300",
+│ +};
+│ +
+│ +const STAGE_LABELS: Record<string, string> = {
+│ +  NEW: "New",
+│ +  CONTACTED: "Contacted",
+│ +  INTERESTED: "Interested",
+│ +  DISCOVERY_SCHEDULED: "Discovery scheduled",
+│ +  PROPOSAL_SENT: "Proposal sent",
+│ +  NEGOTIATION: "Negotiation",
+│ +  WON: "Won",
+│ +  LOST: "Lost",
+│ +  NURTURE: "Nurture",
+│ +};
+│ +
+│ +export function outcomeLabel(outcome: CallOutcome | string): string {
+│ +  return OUTCOME_LABELS[outcome as CallOutcome] ?? String(outcome);
+│ +}
+│ +
+│ +export function outcomeStyle(outcome: CallOutcome | string): string {
+│ +  return (
+│ +    OUTCOME_STYLES[outcome as CallOutcome] ??
+│ +    "border-border bg-muted text-muted-foreground"
+│ +  );
+│ +}
+│ +
+│ +export function stageLabel(stage: string): string {
+│ +  return STAGE_LABELS[stage] ?? stage;
+│ +}
+│ +
+│ +export function resolveTimeZone(raw: string | null | undefined): string {
+│ +  if (raw && typeof raw === "string") {
+│ +    try {
+│ +      new Intl.DateTimeFormat("en-US", { timeZone: raw }).format(new Date());
+│ +      return raw;
+│ +    } catch {
+│ +      return DEFAULT_CALL_TIMEZONE;
+│ +    }
+│ +  }
+│ +  return DEFAULT_CALL_TIMEZONE;
+│ +}
+│ +
+│ +type ZonedParts = {
+│ +  year: number;
+│ +  month: number;
+│ +  day: number;
+│ +  hour: number;
+│ +  minute: number;
+│ +  second: number;
+│ +};
+│ … omitted 122 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/usePolling.ts
+│ @@ -0,0 +1,170 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useRef, useState } from "react";
+│ +
+│ +type PollingState<T> = {
+│ +  url: string | null;
+│ +  data: T | null;
+│ +  error: string | null;
+│ +  stopped: boolean;
+│ +};
+│ +
+│ +export type PollingResult<T> = {
+│ +  data: T | null;
+│ +  error: string | null;
+│ +  loading: boolean;
+│ +  stopped: boolean;
+│ +  refresh: () => void;
+│ +};
+│ +
+│ +function messageFromStatus(status: number): string {
+│ +  return status === 401 || status === 403
+│ +    ? "Your session is no longer active. Sign in again to continue."
+│ +    : "Unable to refresh this view.";
+│ +}
+│ +
+│ +/**
+│ + * Visible-page polling fallback for approved realtime slice. Polls every few
+│ + * seconds while the tab is visible, refreshes on focus/online/reconnect, keeps
+│ + * previous data while refreshing (no UI jump), cancels on unmount and stops
+│ + * permanently on 401/403 responses.
+│ + */
+│ +export function usePolling<T>(
+│ +  url: string | null,
+│ +  options: { intervalMs?: number; enabled?: boolean } = {},
+│ +): PollingResult<T> {
+│ +  const intervalMs = options.intervalMs ?? 4000;
+│ +  const enabled = options.enabled ?? true;
+│ +  const [state, setState] = useState<PollingState<T>>({
+│ +    url: null,
+│ +    data: null,
+│ +    error: null,
+│ +    stopped: false,
+│ +  });
+│ +  const runRef = useRef<((silent: boolean) => void) | null>(null);
+│ +
+│ +  useEffect(() => {
+│ +    if (!url || !enabled) {
+│ +      runRef.current = null;
+│ +      return;
+│ +    }
+│ +    let cancelled = false;
+│ +    let stopped = false;
+│ +    let inFlight = false;
+│ +    let controller: AbortController | null = null;
+│ +    let timer: number | null = null;
+│ +
+│ +    const clearTimer = () => {
+│ +      if (timer !== null) {
+│ +        window.clearTimeout(timer);
+│ +        timer = null;
+│ +      }
+│ +    };
+│ +
+│ +    const schedule = () => {
+│ +      if (cancelled || stopped) return;
+│ +      clearTimer();
+│ +      timer = window.setTimeout(() => {
+│ +        void run(true);
+│ +      }, intervalMs);
+│ +    };
+│ +
+│ +    const run = async (silent: boolean) => {
+│ +      if (cancelled || stopped || inFlight) return;
+│ +      inFlight = true;
+│ +      clearTimer();
+│ +      controller = new AbortController();
+│ +      try {
+│ +        const response = await fetch(url, {
+│ … omitted 92 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/CallNoteCard.tsx
+│ @@ -0,0 +1,132 @@
+│ +import Link from "next/link";
+│ +import { formatInTimeZone, outcomeLabel, outcomeStyle, stageLabel } from "./format";
+│ +import type { CallNote } from "./types";
+│ +
+│ +export function OutcomeBadge({ outcome }: { outcome: CallNote["outcome"] }) {
+│ +  return (
+│ +    <span
+│ +      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${outcomeStyle(outcome)}`}
+│ +    >
+│ +      {outcomeLabel(outcome)}
+│ +    </span>
+│ +  );
+│ +}
+│ +
+│ +export function ReadStatus({ isRead }: { isRead: boolean }) {
+│ +  return (
+│ +    <span
+│ +      className={
+│ +        isRead
+│ +          ? "inline-flex items-center rounded-full border px-2 py-0.5 text-xs text-muted-foreground"
+│ +          : "inline-flex items-center rounded-full border border-amber-500/50 bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-800 dark:text-amber-300"
+│ +      }
+│ +    >
+│ +      {isRead ? "Read" : "Unread"}
+│ +    </span>
+│ +  );
+│ +}
+│ +
+│ +export function TeamInputBadge() {
+│ +  return (
+│ +    <span className="inline-flex items-center rounded-full border border-sky-500/50 bg-sky-500/10 px-2 py-0.5 text-xs font-medium text-sky-800 dark:text-sky-300">
+│ +      Needs team input
+│ +    </span>
+│ +  );
+│ +}
+│ +
+│ +export function CallNoteCard({
+│ +  note,
+│ +  timeZone,
+│ +  showClient = true,
+│ +}: {
+│ +  note: CallNote;
+│ +  timeZone: string;
+│ +  showClient?: boolean;
+│ +}) {
+│ +  return (
+│ +    <article
+│ +      className={`rounded-lg border p-4 transition-colors ${
+│ +        note.isRead ? "bg-card" : "border-amber-500/40 bg-amber-500/5"
+│ +      }`}
+│ +      aria-label={`Call note for ${note.client.brandName}, ${outcomeLabel(note.outcome)}`}
+│ +    >
+│ +      <div className="flex flex-wrap items-start justify-between gap-2">
+│ +        <div className="min-w-0 space-y-1">
+│ +          {showClient ? (
+│ +            <div className="flex flex-wrap items-center gap-2">
+│ +              <Link
+│ +                href={`/calls/${note.id}`}
+│ +                className="text-base font-semibold underline-offset-4 hover:underline"
+│ +              >
+│ +                {note.client.brandName}
+│ +              </Link>
+│ +              <span className="font-mono text-xs text-muted-foreground">
+│ +                {note.client.clientCode}
+│ +              </span>
+│ +            </div>
+│ +          ) : (
+│ +            <Link
+│ +              href={`/calls/${note.id}`}
+│ +              className="text-base font-semibold underline-offset-4 hover:underline"
+│ +            >
+│ +              {outcomeLabel(note.outcome)} call
+│ +            </Link>
+│ +          )}
+│ +          <p className="text-sm text-muted-foreground">
+│ +            {note.contact.name}
+│ +            {note.contact.title ? ` · ${note.contact.title}` : ""} · Logged by {note.author.name}
+│ +          </p>
+│ … omitted 54 diff line(s) across 1 additional file(s)/section(s)
+│ /Users/rishitsingh/Coding/studiocanelle-crm/src/components/calls/CallsListClient.tsx
+│ @@ -0,0 +1,303 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { useEffect, useState } from "react";
+│ +import { apiGet, describeApiError } from "./api";
+│ +import { CallNoteCard } from "./CallNoteCard";
+│ +import { DEFAULT_CALL_TIMEZONE, resolveTimeZone } from "./format";
+│ +import { usePolling } from "./usePolling";
+│ +import type { CallMembers, CallNoteList, ClientSearchResponse } from "./types";
+│ +
+│ +export function CallsListClient({
+│ +  initialClientId = "",
+│ +  initialUnseen = false,
+│ +  initialPage = 1,
+│ +}: {
+│ +  initialClientId?: string;
+│ +  initialUnseen?: boolean;
+│ +  initialPage?: number;
+│ +}) {
+│ +  const [clientId, setClientId] = useState(initialClientId);
+│ +  const [unseen, setUnseen] = useState(initialUnseen);
+│ +  const [page, setPage] = useState(initialPage);
+│ +  const [clientSearch, setClientSearch] = useState("");
+│ +  const [clientResults, setClientResults] = useState<
+│ +    Array<{ id: string; brandName: string; clientCode: string; doNotContact: boolean }>
+│ +  >([]);
+│ +  const [clientSearchError, setClientSearchError] = useState<string | null>(null);
+│ +  const [searchingClients, setSearchingClients] = useState(false);
+│ +
+│ +  const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│ +  const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│ +
+│ +  const params = new URLSearchParams();
+│ +  params.set("page", String(page));
+│ +  params.set("pageSize", "20");
+│ +  if (clientId) params.set("clientId", clientId);
+│ +  if (unseen) params.set("unseen", "true");
+│ +  const listUrl = `/api/calls?${params.toString()}`;
+│ +  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000 });
+│ +
+│ +  useEffect(() => {
+│ +    const next = new URLSearchParams();
+│ +    if (clientId) next.set("clientId", clientId);
+│ +    if (unseen) next.set("unseen", "true");
+│ +    if (page > 1) next.set("page", String(page));
+│ +    const query = next.toString();
+│ +    const target = query ? `/calls?${query}` : "/calls";
+│ +    window.history.replaceState(null, "", target);
+│ +  }, [clientId, unseen, page]);
+│ +
+│ +  useEffect(() => {
+│ +    const term = clientSearch.trim();
+│ +    if (!term) {
+│ +      setClientResults([]);
+│ +      setClientSearchError(null);
+│ +      setSearchingClients(false);
+│ +      return;
+│ +    }
+│ +    let cancelled = false;
+│ +    const timer = window.setTimeout(async () => {
+│ +      setSearchingClients(true);
+│ +      try {
+│ +        const query = new URLSearchParams();
+│ +        query.set("search", term);
+│ +        query.set("pageSize", "8");
+│ +        query.set("page", "1");
+│ +        const result = await apiGet<ClientSearchResponse>(`/api/clients?${query.toString()}`);
+│ +        if (cancelled) return;
+│ +        setClientResults(
+│ +          result.items.map((item) => ({
+│ +            id: item.id,
+│ +            brandName: item.brandName,
+│ +            clientCode: item.clientCode,
+│ +            doNotContact: item.doNotContact,
+│ +          })),
+│ +        );
+│ +        setClientSearchError(null);
+│ +      } catch (error) {
+│ … omitted 225 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/CallNotesPanel.tsx
+│ @@ -0,0 +1,101 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { CallNoteCard } from "./CallNoteCard";
+│ +import { DEFAULT_CALL_TIMEZONE, resolveTimeZone } from "./format";
+│ +import { usePolling } from "./usePolling";
+│ +import type { CallMembers, CallNoteList } from "./types";
+│ +
+│ +/**
+│ + * Reusable client-scoped call notes panel for the client detail view. Polls
+│ + * the shared notes endpoint (approved fallback until push invalidation lands)
+│ + * without marking notes read.
+│ + */
+│ +export function CallNotesPanel({
+│ +  clientId,
+│ +  limit = 5,
+│ +  title = "Call notes",
+│ +}: {
+│ +  clientId: string;
+│ +  limit?: number;
+│ +  title?: string;
+│ +}) {
+│ +  const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│ +  const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│ +  const url = `/api/calls?clientId=${encodeURIComponent(clientId)}&page=1&pageSize=${limit}`;
+│ +  const notes = usePolling<CallNoteList>(url, { intervalMs: 4000 });
+│ +
+│ +  return (
+│ +    <section aria-label={title} className="space-y-3 rounded-lg border p-4">
+│ +      <div className="flex flex-wrap items-start justify-between gap-2">
+│ +        <div>
+│ +          <h2 className="text-lg font-semibold tracking-tight">{title}</h2>
+│ +          {notes.data ? (
+│ +            <p className="text-sm text-muted-foreground" aria-live="polite">
+│ +              {notes.data.unreadCount} unread · {notes.data.total} total
+│ +            </p>
+│ +          ) : null}
+│ +        </div>
+│ +        <div className="flex flex-wrap gap-2">
+│ +          <Link
+│ +            href={`/calls/new?clientId=${encodeURIComponent(clientId)}`}
+│ +            className="inline-flex min-h-9 items-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90"
+│ +          >
+│ +            Log a call
+│ +          </Link>
+│ +          <Link
+│ +            href={`/calls?clientId=${encodeURIComponent(clientId)}`}
+│ +            className="inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted"
+│ +          >
+│ +            View all
+│ +          </Link>
+│ +        </div>
+│ +      </div>
+│ +
+│ +      {notes.stopped ? (
+│ +        <p role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+│ +          {notes.error ?? "Your session is no longer active."}
+│ +        </p>
+│ +      ) : null}
+│ +
+│ +      {notes.loading ? (
+│ +        <div className="space-y-2" aria-busy="true">
+│ +          <div className="h-20 animate-pulse rounded-lg border bg-muted/50" />
+│ +          <p className="text-sm text-muted-foreground" role="status">
+│ +            Loading call notes…
+│ +          </p>
+│ +        </div>
+│ +      ) : notes.error && !notes.data ? (
+│ +        <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+│ +          <p>{notes.error}</p>
+│ +          <button
+│ +            type="button"
+│ +            onClick={notes.refresh}
+│ +            className="mt-2 min-h-9 rounded-md border px-3 py-1.5 font-medium hover:bg-muted"
+│ +          >
+│ +            Retry
+│ +          </button>
+│ +        </div>
+│ … omitted 23 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -0,0 +1,385 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { useState } from "react";
+│ +import { apiMutation, describeApiError } from "./api";
+│ +import { OutcomeBadge, ReadStatus, TeamInputBadge } from "./CallNoteCard";
+│ +import {
+│ +  DEFAULT_CALL_TIMEZONE,
+│ +  formatInTimeZone,
+│ +  outcomeLabel,
+│ +  resolveTimeZone,
+│ +  stageLabel,
+│ +} from "./format";
+│ +import { usePolling } from "./usePolling";
+│ +import type { CallCommentList, CallMembers, CallNote } from "./types";
+│ +
+│ +function Field({ label, value }: { label: string; value: string | null }) {
+│ +  if (!value) return null;
+│ +  return (
+│ +    <div className="space-y-1">
+│ +      <dt className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{label}</dt>
+│ +      <dd className="whitespace-pre-wrap break-words text-sm">{value}</dd>
+│ +    </div>
+│ +  );
+│ +}
+│ +
+│ +export function CallNoteDetailClient({ noteId }: { noteId: string }) {
+│ +  const [actionError, setActionError] = useState<string | null>(null);
+│ +  const [actionBusy, setActionBusy] = useState(false);
+│ +  const [commentBody, setCommentBody] = useState("");
+│ +  const [selectedMentions, setSelectedMentions] = useState<string[]>([]);
+│ +  const [commentBusy, setCommentBusy] = useState(false);
+│ +  const [commentError, setCommentError] = useState<string | null>(null);
+│ +  const [commentNotice, setCommentNotice] = useState<string | null>(null);
+│ +
+│ +  const notePoll = usePolling<{ note: CallNote }>(`/api/calls/${encodeURIComponent(noteId)}`, {
+│ +    intervalMs: 4000,
+│ +  });
+│ +  const commentsPoll = usePolling<CallCommentList>(
+│ +    `/api/calls/${encodeURIComponent(noteId)}/comments?page=1&pageSize=50`,
+│ +    { intervalMs: 4000 },
+│ +  );
+│ +  const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│ +
+│ +  const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│ +  const note = notePoll.data?.note ?? null;
+│ +
+│ +  const toggleMention = (memberId: string, name: string) => {
+│ +    setSelectedMentions((current) => {
+│ +      if (current.includes(memberId)) return current.filter((id) => id !== memberId);
+│ +      return [...current, memberId];
+│ +    });
+│ +    if (!selectedMentions.includes(memberId)) {
+│ +      setCommentBody((current) => `${current}${current && !current.endsWith(" ") ? " " : ""}@${name} `);
+│ +    }
+│ +  };
+│ +
+│ +  const submitComment = async (event: React.FormEvent) => {
+│ +    event.preventDefault();
+│ +    if (!commentBody.trim() || commentBusy) return;
+│ +    setCommentBusy(true);
+│ +    setCommentError(null);
+│ +    setCommentNotice(null);
+│ +    try {
+│ +      await apiMutation(`/api/calls/${encodeURIComponent(noteId)}/comments`, "POST", {
+│ +        body: commentBody,
+│ +        mentionUserIds: selectedMentions,
+│ +      });
+│ +      setCommentBody("");
+│ +      setSelectedMentions([]);
+│ +      setCommentNotice("Comment posted.");
+│ +      commentsPoll.refresh();
+│ +      notePoll.refresh();
+│ +    } catch (error) {
+│ +      setCommentError(describeApiError(error));
+│ +    } finally {
+│ +      setCommentBusy(false);
+│ +    }
+│ … omitted 307 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/CallsListClient.tsx
+│ @@ -0,0 +1,301 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { useEffect, useState } from "react";
+│ +import { apiGet, describeApiError } from "./api";
+│ +import { CallNoteCard } from "./CallNoteCard";
+│ +import { DEFAULT_CALL_TIMEZONE, resolveTimeZone } from "./format";
+│ +import { usePolling } from "./usePolling";
+│ +import type { CallMembers, CallNoteList, ClientSearchResponse } from "./types";
+│ +
+│ +export function CallsListClient({
+│ +  initialClientId = "",
+│ +  initialUnseen = false,
+│ +  initialPage = 1,
+│ +}: {
+│ +  initialClientId?: string;
+│ +  initialUnseen?: boolean;
+│ +  initialPage?: number;
+│ +}) {
+│ +  const [clientId, setClientId] = useState(initialClientId);
+│ +  const [unseen, setUnseen] = useState(initialUnseen);
+│ +  const [page, setPage] = useState(initialPage);
+│ +  const [clientSearch, setClientSearch] = useState("");
+│ +  const [clientResults, setClientResults] = useState<
+│ +    Array<{ id: string; brandName: string; clientCode: string; doNotContact: boolean }>
+│ +  >([]);
+│ +  const [clientSearchError, setClientSearchError] = useState<string | null>(null);
+│ +  const [searchingClients, setSearchingClients] = useState(false);
+│ +
+│ +  const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│ +  const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│ +
+│ +  const params = new URLSearchParams();
+│ +  params.set("page", String(page));
+│ +  params.set("pageSize", "20");
+│ +  if (clientId) params.set("clientId", clientId);
+│ +  if (unseen) params.set("unseen", "true");
+│ +  const listUrl = `/api/calls?${params.toString()}`;
+│ +  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000 });
+│ +
+│ +  useEffect(() => {
+│ +    const next = new URLSearchParams();
+│ +    if (clientId) next.set("clientId", clientId);
+│ +    if (unseen) next.set("unseen", "true");
+│ +    if (page > 1) next.set("page", String(page));
+│ +    const query = next.toString();
+│ +    const target = query ? `/calls?${query}` : "/calls";
+│ +    window.history.replaceState(null, "", target);
+│ +  }, [clientId, unseen, page]);
+│ +
+│ +  useEffect(() => {
+│ +    const term = clientSearch.trim();
+│ +    if (!term) return;
+│ +    let cancelled = false;
+│ +    const timer = window.setTimeout(async () => {
+│ +      setSearchingClients(true);
+│ +      try {
+│ +        const query = new URLSearchParams();
+│ +        query.set("search", term);
+│ +        query.set("pageSize", "8");
+│ +        query.set("page", "1");
+│ +        const result = await apiGet<ClientSearchResponse>(`/api/clients?${query.toString()}`);
+│ +        if (cancelled) return;
+│ +        setClientResults(
+│ +          result.items.map((item) => ({
+│ +            id: item.id,
+│ +            brandName: item.brandName,
+│ +            clientCode: item.clientCode,
+│ +            doNotContact: item.doNotContact,
+│ +          })),
+│ +        );
+│ +        setClientSearchError(null);
+│ +      } catch (error) {
+│ +        if (cancelled) return;
+│ +        setClientResults([]);
+│ +        setClientSearchError(describeApiError(error));
+│ +      } finally {
+│ +        if (!cancelled) setSearchingClients(false);
+│ … omitted 223 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -0,0 +1,991 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { useEffect, useRef, useState } from "react";
+│ +import { ApiError, apiGet, apiMutation, describeApiError } from "./api";
+│ +import {
+│ +  DEFAULT_CALL_TIMEZONE,
+│ +  OUTCOME_OPTIONS,
+│ +  currentLocalInput,
+│ +  formatInTimeZone,
+│ +  resolveTimeZone,
+│ +  timeZoneShortLabel,
+│ +  utcIsoToZonedLocalInput,
+│ +  zonedLocalInputToUtcIso,
+│ +} from "./format";
+│ +import { usePolling } from "./usePolling";
+│ +import type {
+│ +  CallContext,
+│ +  CallDraft,
+│ +  CallMembers,
+│ +  CallOutcome,
+│ +  ClientSearchResponse,
+│ +  PublishCallResult,
+│ +} from "./types";
+│ +
+│ +type CallFormState = {
+│ +  contactId: string;
+│ +  calledAtLocal: string;
+│ +  outcome: CallOutcome | "";
+│ +  discussion: string;
+│ +  businessInfo: string;
+│ +  needs: string;
+│ +  budgetTimeline: string;
+│ +  objections: string;
+│ +  nextAction: string;
+│ +  nextActionAtLocal: string;
+│ +  needsTeamInput: boolean;
+│ +};
+│ +
+│ +const EMPTY_FORM: CallFormState = {
+│ +  contactId: "",
+│ +  calledAtLocal: "",
+│ +  outcome: "",
+│ +  discussion: "",
+│ +  businessInfo: "",
+│ +  needs: "",
+│ +  budgetTimeline: "",
+│ +  objections: "",
+│ +  nextAction: "",
+│ +  nextActionAtLocal: "",
+│ +  needsTeamInput: false,
+│ +};
+│ +
+│ +function buildDraftPayload(form: CallFormState, timeZone: string, contactId: string) {
+│ +  const calledLocal = form.calledAtLocal || currentLocalInput(timeZone);
+│ +  const calledAt = calledLocal ? zonedLocalInputToUtcIso(calledLocal, timeZone) : null;
+│ +  const nextActionAt = form.nextActionAtLocal
+│ +    ? zonedLocalInputToUtcIso(form.nextActionAtLocal, timeZone)
+│ +    : null;
+│ +  return {
+│ +    contactId: contactId || null,
+│ +    calledAt,
+│ +    outcome: form.outcome || null,
+│ +    discussion: form.discussion || null,
+│ +    businessInfo: form.businessInfo || null,
+│ +    needs: form.needs || null,
+│ +    budgetTimeline: form.budgetTimeline || null,
+│ +    objections: form.objections || null,
+│ +    nextAction: form.nextAction || null,
+│ +    nextActionAt,
+│ +    needsTeamInput: form.needsTeamInput,
+│ +  };
+│ +}
+│ +
+│ +function primaryContactId(context: CallContext | null): string {
+│ +  if (!context) return "";
+│ +  return (
+│ +    context.contacts.find((contact) => contact.isPrimary)?.id ??
+│ … omitted 913 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(workspace)/calls/page.tsx
+│ @@ -0,0 +1,20 @@
+│ +import { CallsListClient } from "@/components/calls/CallsListClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type SearchParams = Promise<Record<string, string | string[] | undefined>>;
+│ +
+│ +function firstValue(value: string | string[] | undefined): string {
+│ +  if (Array.isArray(value)) return value[0] ?? "";
+│ +  return value ?? "";
+│ +}
+│ +
+│ +export default async function CallsPage({ searchParams }: { searchParams: SearchParams }) {
+│ +  const params = await searchParams;
+│ +  const clientId = firstValue(params.clientId).trim().slice(0, 191);
+│ +  const unseenRaw = firstValue(params.unseen).toLowerCase();
+│ +  const unseen = unseenRaw === "true" || unseenRaw === "1";
+│ +  const pageRaw = Number.parseInt(firstValue(params.page), 10);
+│ +  const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? pageRaw : 1;
+│ +  return <CallsListClient initialClientId={clientId} initialUnseen={unseen} initialPage={page} />;
+│ +}
+│ src/app/(workspace)/calls/[id]/page.tsx
+│ @@ -0,0 +1,10 @@
+│ +import { CallNoteDetailClient } from "@/components/calls/CallNoteDetailClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type RouteParams = Promise<{ id: string }>;
+│ +
+│ +export default async function CallNoteDetailPage({ params }: { params: RouteParams }) {
+│ +  const { id } = await params;
+│ +  return <CallNoteDetailClient noteId={decodeURIComponent(id)} />;
+│ +}
+│ src/app/(workspace)/calls/new/page.tsx
+│ @@ -0,0 +1,14 @@
+│ +import { NewCallNoteClient } from "@/components/calls/NewCallNoteClient";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +type SearchParams = Promise<Record<string, string | string[] | undefined>>;
+│ +
+│ +export default async function NewCallNotePage({ searchParams }: { searchParams: SearchParams }) {
+│ +  const params = await searchParams;
+│ +  const rawClientId = params.clientId;
+│ +  const clientId = (Array.isArray(rawClientId) ? rawClientId[0] : rawClientId ?? "")
+│ +    .trim()
+│ +    .slice(0, 191);
+│ +  return <NewCallNoteClient initialClientId={clientId} />;
+│ +}
+│ src/components/calls/types.ts
+│ @@ -109,6 +109,10 @@
+│    updatedAt: string;
+│  };
+│
+│ +export type CallDraftResponse = {
+│ +  draft: CallDraft | null;
+│ +};
+│ +
+│  export type PublishCallResult = {
+│    note: CallNote;
+│    client: {
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -16,7 +16,7 @@
+│  import { usePolling } from "./usePolling";
+│  import type {
+│    CallContext,
+│ -  CallDraft,
+│ +  CallDraftResponse,
+│    CallMembers,
+│    CallOutcome,
+│    ClientSearchResponse,
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -157,7 +157,7 @@
+│        try {
+│          const [nextContext, draftResponse] = await Promise.all([
+│            apiGet<CallContext>(`/api/calls/context?clientId=${encodeURIComponent(clientId)}`),
+│ -          apiGet<CallDraft>(`/api/calls/drafts?clientId=${encodeURIComponent(clientId)}`),
+│ +          apiGet<CallDraftResponse>(`/api/calls/drafts?clientId=${encodeURIComponent(clientId)}`),
+│          ]);
+│          if (cancelled) return;
+│          setContext(nextContext);
+│ tests/e2e/calls.spec.ts
+│ @@ -0,0 +1,206 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { test, expect, type BrowserContext } from "@playwright/test";
+│ +import { fixture } from "./helpers/db";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ +import { createNodePrismaClient } from "../../src/server/db/node-client";
+│ +import { getTestDatabaseUrl } from "../integration/helpers/test-db";
+│ +
+│ +function uniqueEmail(label: string): string {
+│ +  return `e2e-calls-${label}-${randomUUID()}@example.test`;
+│ +}
+│ +
+│ +function uniqueIp(label: string): string {
+│ +  return `e2e-calls-ip-${label}-${randomUUID()}`;
+│ +}
+│ +
+│ +async function signInViaUi(
+│ +  context: BrowserContext,
+│ +  baseURL: string,
+│ +  credentials: { email: string; password: [REDACTED] },
+│ +) {
+│ +  const page = await context.newPage();
+│ +  await page.goto(`${baseURL}/sign-in`);
+│ +  await page.getByLabel("Email").fill(credentials.email);
+│ +  await page.getByLabel("Password").fill(credentials.password);
+│ +  await page.getByRole("button", { name: "Sign in" }).click();
+│ +  await expect(page).not.toHaveURL(/\/sign-in$/);
+│ +  return page;
+│ +}
+│ +
+│ +test("call pages redirect unauthenticated visitors to sign-in", async ({ page }) => {
+│ +  for (const path of ["/calls", "/calls/new", "/calls/synthetic-note-id"]) {
+│ +    await page.goto(path);
+│ +    await expect(page).toHaveURL(/\/sign-in$/);
+│ +    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+│ +  }
+│ +});
+│ +
+│ +test("two admins see a shared note and read state stays per user", async ({ browser, baseURL }) => {
+│ +  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ +  const emailA = uniqueEmail("admin-a");
+│ +  const emailB = uniqueEmail("admin-b");
+│ +  const password = "[REDACTED]";
+│ +  const ipA = uniqueIp("a");
+│ +  const ipB = uniqueIp("b");
+│ +  const rateKeys = new Set<string>();
+│ +  const userIds: string[] = [];
+│ +  const emails = [emailA, emailB];
+│ +  const cleanups: Array<{ clientId?: string; callLogId?: string }> = [];
+│ +
+│ +  const userA = fixture<{ id: string }>("create-user", {
+│ +    email: emailA,
+│ +    name: "Synthetic Calls Admin A",
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  userIds.push(userA.id);
+│ +  const userB = fixture<{ id: string }>("create-user", {
+│ +    email: emailB,
+│ +    name: "Synthetic Calls Admin B",
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  userIds.push(userB.id);
+│ +  for (const [scope, identifier] of [
+│ +    ["sign-in-email", emailA],
+│ +    ["sign-in-ip", ipA],
+│ +    ["sign-in-email", emailB],
+│ +    ["sign-in-ip", ipB],
+│ +  ] as const) {
+│ +    rateKeys.add(await hashRateLimitKey(scope, identifier));
+│ +  }
+│ +
+│ +  const contextA = await browser.newContext({ baseURL: origin });
+│ +  const contextB = await browser.newContext({ baseURL: origin });
+│ +  await contextA.setExtraHTTPHeaders({ "x-forwarded-for": ipA });
+│ +  await contextB.setExtraHTTPHeaders({ "x-forwarded-for": ipB });
+│ +
+│ +  const prisma = createNodePrismaClient(getTestDatabaseUrl());
+│ … omitted 128 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/calls.spec.ts
+│ @@ -1,31 +1,4 @@
+│ -import { randomUUID } from "node:crypto";
+│ -import { test, expect, type BrowserContext } from "@playwright/test";
+│ -import { fixture } from "./helpers/db";
+│ -import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ -import { createNodePrismaClient } from "../../src/server/db/node-client";
+│ -import { getTestDatabaseUrl } from "../integration/helpers/test-db";
+│ -
+│ -function uniqueEmail(label: string): string {
+│ -  return `e2e-calls-${label}-${randomUUID()}@example.test`;
+│ -}
+│ -
+│ -function uniqueIp(label: string): string {
+│ -  return `e2e-calls-ip-${label}-${randomUUID()}`;
+│ -}
+│ -
+│ -async function signInViaUi(
+│ -  context: BrowserContext,
+│ -  baseURL: string,
+│ -  credentials: { email: string; password: [REDACTED] },
+│ -) {
+│ -  const page = await context.newPage();
+│ -  await page.goto(`${baseURL}/sign-in`);
+│ -  await page.getByLabel("Email").fill(credentials.email);
+│ -  await page.getByLabel("Password").fill(credentials.password);
+│ -  await page.getByRole("button", { name: "Sign in" }).click();
+│ -  await expect(page).not.toHaveURL(/\/sign-in$/);
+│ -  return page;
+│ -}
+│ +import { test, expect } from "@playwright/test";
+│
+│  test("call pages redirect unauthenticated visitors to sign-in", async ({ page }) => {
+│    for (const path of ["/calls", "/calls/new", "/calls/synthetic-note-id"]) {
+│ @@ -35,172 +8,25 @@
+│    }
+│  });
+│
+│ -test("two admins see a shared note and read state stays per user", async ({ browser, baseURL }) => {
+│ -  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ -  const emailA = uniqueEmail("admin-a");
+│ -  const emailB = uniqueEmail("admin-b");
+│ -  const password = "[REDACTED]";
+│ -  const ipA = uniqueIp("a");
+│ -  const ipB = uniqueIp("b");
+│ -  const rateKeys = new Set<string>();
+│ -  const userIds: string[] = [];
+│ -  const emails = [emailA, emailB];
+│ -  const cleanups: Array<{ clientId?: string; callLogId?: string }> = [];
+│ -
+│ -  const userA = fixture<{ id: string }>("create-user", {
+│ -    email: emailA,
+│ -    name: "Synthetic Calls Admin A",
+│ -    state: "ACTIVE",
+│ -    password,
+│ -  });
+│ -  userIds.push(userA.id);
+│ -  const userB = fixture<{ id: string }>("create-user", {
+│ -    email: emailB,
+│ -    name: "Synthetic Calls Admin B",
+│ -    state: "ACTIVE",
+│ -    password,
+│ -  });
+│ -  userIds.push(userB.id);
+│ -  for (const [scope, identifier] of [
+│ -    ["sign-in-email", emailA],
+│ -    ["sign-in-ip", ipA],
+│ -    ["sign-in-email", emailB],
+│ -    ["sign-in-ip", ipB],
+│ -  ] as const) {
+│ -    rateKeys.add(await hashRateLimitKey(scope, identifier));
+│ +test("call API endpoints deny unauthenticated access without leaking data", async ({ request }) => {
+│ +  for (const path of [
+│ +    "/api/calls",
+│ +    "/api/calls?unseen=true",
+│ +    "/api/calls/context?clientId=synthetic",
+│ +    "/api/calls/drafts?clientId=synthetic",
+│ +    "/api/calls/members",
+│ +    "/api/calls/synthetic-note-id",
+│ +    "/api/calls/synthetic-note-id/comments",
+│ … omitted 146 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/calls.spec.ts
+│ @@ -1,4 +1,7 @@
+│ +import { randomUUID } from "node:crypto";
+│  import { test, expect } from "@playwright/test";
+│ +import { fixture } from "./helpers/db";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│
+│  test("call pages redirect unauthenticated visitors to sign-in", async ({ page }) => {
+│    for (const path of ["/calls", "/calls/new", "/calls/synthetic-note-id"]) {
+│ tests/e2e/calls.spec.ts
+│ @@ -33,3 +33,62 @@
+│    expect(mutation.status()).toBe(401);
+│    expect(mutation.headers()["cache-control"]).toContain("no-store");
+│  });
+│ +
+│ +test("authenticated calls list, quick-add and detail error states render on mobile and desktop", async ({
+│ +  browser,
+│ +  baseURL,
+│ +}) => {
+│ +  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ +  const email = `e2e-calls-ui-${randomUUID()}@example.test`;
+│ +  const password = "[REDACTED]";
+│ +  const ip = `e2e-calls-ui-ip-${randomUUID()}`;
+│ +  const rateKeys = [
+│ +    await hashRateLimitKey("sign-in-email", email),
+│ +    await hashRateLimitKey("sign-in-ip", ip),
+│ +  ];
+│ +  const created = fixture<{ id: string }>("create-user", {
+│ +    email,
+│ +    name: "Synthetic Calls UI Admin",
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  const context = await browser.newContext({
+│ +    baseURL: origin,
+│ +    viewport: { width: 390, height: 844 },
+│ +  });
+│ +  await context.setExtraHTTPHeaders({ "x-forwarded-for": ip });
+│ +  try {
+│ +    const page = await context.newPage();
+│ +    await page.goto(`${origin}/sign-in`);
+│ +    await page.getByLabel("Email").fill(email);
+│ +    await page.getByLabel("Password").fill(password);
+│ +    await page.getByRole("button", { name: "Sign in" }).click();
+│ +    await expect(page).not.toHaveURL(/\/sign-in$/);
+│ +
+│ +    await page.goto(`${origin}/calls`);
+│ +    await expect(page.getByRole("heading", { name: "Call notes", level: 1 })).toBeVisible();
+│ +    await expect(page.getByLabel("Unread only")).toBeVisible();
+│ +    await expect(page.getByLabel("Filter by client")).toBeVisible();
+│ +    await expect(page.getByRole("link", { name: "Log a call" }).first()).toBeVisible();
+│ +    // Wait for polling to settle into either a list or an empty state/retry.
+│ +    await expect(page.locator("main")).not.toContainText("Loading call notes…", {
+│ +      timeout: 15000,
+│ +    });
+│ +
+│ +    await page.goto(`${origin}/calls/new`);
+│ +    await expect(page.getByRole("heading", { name: "Log a call", level: 1 })).toBeVisible();
+│ +    await expect(page.getByLabel("Search for a client")).toBeVisible();
+│ +
+│ +    await page.goto(`${origin}/calls/synthetic-note-id`);
+│ +    await expect(page.getByRole("alert").first()).toBeVisible();
+│ +  } finally {
+│ +    await context.close();
+│ +    const result = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
+│ +      userIds: [created.id],
+│ +      emails: [email],
+│ +      rateKeys,
+│ +    });
+│ +    expect(result.ok).toBe(true);
+│ +    expect(result.remainingRateKeys).toBe(0);
+│ +  }
+│ +});
+Implemented the calls UI slice plus backend corrections, all within owned scope.
+
+Changed/added files:
+- Modified: src/lib/validation/calls/schemas.ts
+- Modified: src/server/services/calls/index.ts
+- Added: src/app/api/calls/members/route.ts
+- Added: src/app/(workspace)/calls/page.tsx
+- Added: src/app/(workspace)/calls/new/page.tsx
+- Added: src/app/(workspace)/calls/[id]/page.tsx
+- Added components under src/components/calls: api.ts, format.ts, types.ts, usePolling.ts, CallNoteCard.tsx, CallsListClient.tsx, CallNoteDetailClient.tsx, NewCallNoteClient.tsx, CallNotesPanel.tsx
+- Updated tests: tests/unit/calls-validation.test.ts, tests/integration/calls.test.ts
+- Added tests/e2e/calls.spec.ts
+
+Backend/API contract updates:
+- GET /api/calls — clientId now optional. Without clientId returns global paginated shared notes (newest calledAt first), each row includes the embedded client relation, deleted clients/notes excluded, unreadCount is global; with clientId unchanged scoped behavior/404 for missing/deleted client. Supports unseen=true and updatedSince polling filter.
+- GET /api/calls/members — active ADMIN member choices `{ members: [{id,name}], viewer: { id, name, timezone } }` (timezone resolved to default Asia/Kolkata) for mention picker and actor-timezone form defaults. No emails exposed.
+- GET /api/calls/context — now also returns client.updatedAt alongside existing eligibility/contacts/latestCalledAt/serverNow for late-call detection and prefill.
+- POST /api/calls/[id]/read — concurrent/idempotent via atomic insert-or-keep; one NoteRead row, first readAt preserved, returns committed readAt, no duplicate-key 500.
+- Drafts — payload date fields validate strictly and normalize to UTC ISO strings, so MySQL JSON stores/returns strings losslessly; service independently parses/validates draft payload.
+- Date parser — rejects impossible calendar dates/times (Feb 30, Apr 31, month 13, hour 24, minute/second 60, invalid offsets, non-leap Feb 29).
+- Existing routes/auth/same-origin/no-store guards retained.
+
+UI route map:
+- /calls — global or client-scoped shared list, unread-only toggle, client search filter via GET /api/clients?search=, outcome/contact/author/calledAt/team-input/read/unread, server pagination, responsive cards, loading/error/empty states, polls every 4s + focus/online/visibility, stops on 401/403, never marks read, URL-synced filters.
+- /calls/[id] — detail with discussion/all fields/next action/team input/read status; explicit Mark as read/Mark unread (current user only); comments safely rendered as React text (no HTML injection), active-member mention chips from /api/calls/members, comment posting errors/retry; polls note + comments.
+- /calls/new?clientId= — client search, view/add client flow, context prefill (primary contact, open-lead requirement, DNC block), datetime-local defaults in actor IANA timezone with UTC preview, conditional discussion, next action/due date, optional detail fields, team input, debounced private draft autosave with restore/discard/retry, explicit stale-version refresh+retry, explicit late-call overwrite confirmation, CALL_BACK client-link follow-up status, MEETING_BOOKED prefill status with no invented time and no event creation.
+- CallNotesPanel({ clientId }) — reusable client-scoped polling panel for client detail worker.
+
+Verification actually run:
+- pnpm run typecheck — passed.
+- pnpm exec eslint on owned paths (calls UI/API/service/validation/tests/e2e) — passed.
+- Unit calls tests — 11 passed.
+- Integration calls tests (guarded isolated MySQL, exact cleanup) — 13 passed, including new global list/client relation/global+scoped unread, concurrent idempotent mark-read/first readAt, draft date string JSON round-trip, active members/timezone.
+- Playwright tests/e2e/calls.spec.ts — 3 passed (unauth redirects, unauth API denial/no-store, authenticated mobile render of /calls, /calls/new, /calls/[id] error state). Includes full production build.
+- Full lint not run across other lanes' active files; owned paths clean.
+
+LANE NOTES:
+- Two-admin browser visibility/unread test could not be added without touching tests/e2e/helpers/fixture-cli.ts (outside scope; it lacks client/call creation and cleanup, and direct Prisma import in Playwright fails ESM loading). Exact scenario for integration worker: fixture create active users A/B with synthetic password; sign in both contexts with unique x-forwarded-for; A POST /api/clients (brand, future nextActionAt, primary contact) then A POST /api/calls (INTERESTED, discussion marker, nextAction/date, needsTeamInput); B GET /calls sees note card “Unread”, outcome, team-input badge and can filter Unread only; B opens /calls/[id], clicks Mark as read → button becomes Mark unread and /calls card becomes “Read”; A still sees own note “Read”; cleanup deletes NoteRead/comments/mentions/CallLog/CallDraft/ActivityLog/StageHistory/Contact/Client then fixture cleanup users/emails/hashed sign-in rate keys.
+- Member choices use the new GET /api/calls/members because GET /api/clients/options and /api/settings were not present in this lane's available contract at implementation time.
+- Assumption: detail read marking stays explicit (no auto-mark on GET/poll); loading a list never marks read. DNC disables the form and submit client-side while server remains authoritative.
+- Draft autosave stores UTC ISO date strings; restoring converts them back into the actor's IANA timezone for datetime-local inputs.
+
+session_id: local-81e5c79dba10bff36183b24198f02b7005ac1bf1ad60b3470cb4e86f5337f918
+EXIT=0

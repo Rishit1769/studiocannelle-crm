@@ -1,0 +1,1186 @@
+FORCE lane calls fresh session (context limit)
+│ src/components/calls/format.ts
+│ @@ -120,7 +120,11 @@
+│
+│  /**
+│   * Converts a `datetime-local` wall-clock value interpreted in the viewer's IANA
+│ - * time zone into a UTC ISO instant. Returns null for invalid input.
+│ + * time zone into a UTC ISO instant. Returns null for invalid input and for
+│ + * nonexistent local wall-clock values (the DST spring-forward gap), which are
+│ + * verified by round-tripping the computed instant back to local wall-clock
+│ + * parts. Ambiguous fall-back wall-clock values are deterministic: the earlier
+│ + * (first-occurring, pre-transition offset) instant is selected.
+│   */
+│  export function zonedLocalInputToUtcIso(localValue: string, timeZone: string): string | null {
+│    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(localValue.trim());
+│ @@ -150,6 +154,20 @@
+│      const next = target - offset;
+│      if (next === guess) break;
+│      guess = next;
+│ +  }
+│ +  // Round-trip check: reject wall-clock values that do not exist in this zone
+│ +  // (e.g. 2026-03-08T02:30 in America/New_York). The earlier fold instant from
+│ +  // the fixed-point iteration round-trips cleanly to the input wall clock.
+│ +  const roundTrip = getZonedParts(new Date(guess), tz);
+│ +  if (
+│ +    roundTrip.year !== year ||
+│ +    roundTrip.month !== month ||
+│ +    roundTrip.day !== day ||
+│ +    roundTrip.hour !== hour ||
+│ +    roundTrip.minute !== minute ||
+│ +    roundTrip.second !== second
+│ +  ) {
+│ +    return null;
+│    }
+│    return new Date(guess).toISOString();
+│  }
+│ src/components/calls/usePolling.ts
+│ @@ -7,6 +7,7 @@
+│    data: T | null;
+│    error: string | null;
+│    stopped: boolean;
+│ +  authStopped: boolean;
+│  };
+│
+│  export type PollingResult<T> = {
+│ @@ -14,6 +15,7 @@
+│    error: string | null;
+│    loading: boolean;
+│    stopped: boolean;
+│ +  authStopped: boolean;
+│    refresh: () => void;
+│  };
+│
+│ @@ -23,11 +25,22 @@
+│      : "Unable to refresh this view.";
+│  }
+│
+│ +async function readErrorMessage(response: Response, fallback: string): Promise<string> {
+│ +  try {
+│ +    const payload = (await response.json()) as { error?: unknown } | null;
+│ +    if (payload && typeof payload.error === "string" && payload.error) return payload.error;
+│ +  } catch {
+│ +    // Ignore non-JSON error bodies.
+│ +  }
+│ +  return fallback;
+│ +}
+│ +
+│  /**
+│   * Visible-page polling fallback for approved realtime slice. Polls every few
+│ - * seconds while the tab is visible, refreshes on focus/online/reconnect, keeps
+│ - * previous data while refreshing (no UI jump), cancels on unmount and stops
+│ - * permanently on 401/403 responses.
+│ + * seconds while the tab is visible, pauses on hidden tabs, refreshes on
+│ + * focus/visibility/online/reconnect, keeps previous data while refreshing (no
+│ + * UI jump), cancels on unmount, stops permanently and clears cached protected
+│ + * data on 401/403, and clears deleted records on 404.
+│   */
+│  export function usePolling<T>(
+│    url: string | null,
+│ @@ -40,6 +53,7 @@
+│      data: null,
+│      error: null,
+│      stopped: false,
+│ +    authStopped: false,
+│    });
+│    const runRef = useRef<((silent: boolean) => void) | null>(null);
+│
+│ @@ -63,14 +77,18 @@
+│
+│      const schedule = () => {
+│        if (cancelled || stopped) return;
+│ +      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+│        clearTimer();
+│        timer = window.setTimeout(() => {
+│ +        if (cancelled || stopped) return;
+│ +        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+│          void run(true);
+│        }, intervalMs);
+│      };
+│
+│      const run = async (silent: boolean) => {
+│        if (cancelled || stopped || inFlight) return;
+│ +      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+│        inFlight = true;
+│        clearTimer();
+│        controller = new AbortController();
+│ @@ -85,12 +103,27 @@
+│          if (cancelled) return;
+│          if (response.status === 401 || response.status === 403) {
+│            stopped = true;
+│ -          setState((previous) => ({
+│ +          // Clear cached protected data immediately so it cannot remain on screen.
+│ +          setState({
+│              url,
+│ -            data: previous.url === url ? previous.data : null,
+│ +            data: null,
+│ … omitted 86 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/types.ts
+│ @@ -56,6 +56,7 @@
+│    body: string;
+│    renderedText: string;
+│    mentions: Array<{ userId: string; name: string }>;
+│ +  version: number;
+│    createdAt: string;
+│    updatedAt: string;
+│  };
+│ src/components/calls/types.ts
+│ @@ -72,6 +72,16 @@
+│  export type CallMembers = {
+│    members: Array<{ id: string; name: string }>;
+│    viewer: { id: string; name: string; timezone: string };
+│ +};
+│ +
+│ +export type CallSettingsResponse = {
+│ +  workspace: {
+│ +    introCallScript: string;
+│ +    discoveryChecklist: string[];
+│ +    version: number;
+│ +    updatedAt: string | null;
+│ +    updatedBy: { id: string; name: string } | null;
+│ +  };
+│  };
+│
+│  export type CallContext = {
+│ src/server/services/calls/index.ts
+│ @@ -145,6 +145,7 @@
+│    body: string;
+│    renderedText: string;
+│    mentions: CommentMentionResponse[];
+│ +  version: number;
+│    createdAt: string;
+│    updatedAt: string;
+│  };
+│ src/server/services/calls/index.ts
+│ @@ -1006,6 +1006,7 @@
+│      id: string;
+│      callLogId: string;
+│      body: string;
+│ +    version?: number;
+│      createdAt: Date;
+│      updatedAt: Date;
+│      author: { id: string; name: string };
+│ @@ -1022,6 +1023,7 @@
+│        userId: mention.user.id,
+│        name: mention.user.name,
+│      })),
+│ +    version: Number(row.version ?? 0),
+│      createdAt: toIso(row.createdAt) as string,
+│      updatedAt: toIso(row.updatedAt) as string,
+│    };
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -1,7 +1,7 @@
+│  "use client";
+│
+│  import Link from "next/link";
+│ -import { useState } from "react";
+│ +import { useEffect, useRef, useState } from "react";
+│  import { apiMutation, describeApiError } from "./api";
+│  import { OutcomeBadge, ReadStatus, TeamInputBadge } from "./CallNoteCard";
+│  import {
+│ @@ -12,7 +12,7 @@
+│    stageLabel,
+│  } from "./format";
+│  import { usePolling } from "./usePolling";
+│ -import type { CallCommentList, CallMembers, CallNote } from "./types";
+│ +import type { CallComment, CallCommentList, CallMembers, CallNote } from "./types";
+│
+│  function Field({ label, value }: { label: string; value: string | null }) {
+│    if (!value) return null;
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -32,18 +32,69 @@
+│    const [commentBusy, setCommentBusy] = useState(false);
+│    const [commentError, setCommentError] = useState<string | null>(null);
+│    const [commentNotice, setCommentNotice] = useState<string | null>(null);
+│ +  const [noteTrashed, setNoteTrashed] = useState(false);
+│ +  const [noteTrashBusy, setNoteTrashBusy] = useState(false);
+│ +  const [noteTrashError, setNoteTrashError] = useState<string | null>(null);
+│ +  const [commentTrashBusyId, setCommentTrashBusyId] = useState<string | null>(null);
+│ +  const [commentTrashError, setCommentTrashError] = useState<string | null>(null);
+│ +  const autoMarkAttemptedRef = useRef(false);
+│ +  const explicitUnreadRef = useRef(false);
+│
+│    const notePoll = usePolling<{ note: CallNote }>(`/api/calls/${encodeURIComponent(noteId)}`, {
+│      intervalMs: 4000,
+│ +    enabled: !noteTrashed,
+│    });
+│    const commentsPoll = usePolling<CallCommentList>(
+│      `/api/calls/${encodeURIComponent(noteId)}/comments?page=1&pageSize=50`,
+│ -    { intervalMs: 4000 },
+│ +    { intervalMs: 4000, enabled: !noteTrashed },
+│    );
+│    const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│
+│    const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│    const note = notePoll.data?.note ?? null;
+│ +
+│ +  useEffect(() => {
+│ +    autoMarkAttemptedRef.current = false;
+│ +    explicitUnreadRef.current = false;
+│ +    setNoteTrashed(false);
+│ +    setNoteTrashBusy(false);
+│ +    setNoteTrashError(null);
+│ +    setCommentTrashBusyId(null);
+│ +    setCommentTrashError(null);
+│ +  }, [noteId]);
+│ +
+│ +  // A note becomes read only for the authenticated viewer once the visible
+│ +  // detail view loads successfully. Lists and previews never call this. An
+│ +  // explicit mark-unread suppresses auto-marking for this mount; a new mount
+│ +  // (revisiting the detail page) marks read again.
+│ +  useEffect(() => {
+│ +    if (!note || note.isRead || noteTrashed) return;
+│ +    if (autoMarkAttemptedRef.current || explicitUnreadRef.current) return;
+│ +    let cancelled = false;
+│ +    const attempt = () => {
+│ +      if (cancelled || autoMarkAttemptedRef.current || explicitUnreadRef.current) return;
+│ +      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+│ +      autoMarkAttemptedRef.current = true;
+│ +      void apiMutation(`/api/calls/${encodeURIComponent(noteId)}/read`, "POST", {})
+│ +        .then(() => {
+│ +          if (!cancelled) notePoll.refresh();
+│ +        })
+│ +        .catch((error) => {
+│ +          if (!cancelled) setActionError(describeApiError(error));
+│ +        });
+│ +    };
+│ +    attempt();
+│ +    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+│ +      document.addEventListener("visibilitychange", attempt);
+│ +      return () => {
+│ +        cancelled = true;
+│ +        document.removeEventListener("visibilitychange", attempt);
+│ +      };
+│ +    }
+│ +    return () => {
+│ +      cancelled = true;
+│ +    };
+│ +  }, [note, noteId, notePoll.refresh, noteTrashed]);
+│
+│    const toggleMention = (memberId: string, name: string) => {
+│      setSelectedMentions((current) => {
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -131,6 +131,10 @@
+│
+│    const setReadState = async (read: boolean) => {
+│      if (actionBusy) return;
+│ +    if (!read) {
+│ +      explicitUnreadRef.current = true;
+│ +      autoMarkAttemptedRef.current = true;
+│ +    }
+│      setActionBusy(true);
+│      setActionError(null);
+│      try {
+│ @@ -141,9 +145,62 @@
+│        );
+│        notePoll.refresh();
+│      } catch (error) {
+│ +      if (!read) explicitUnreadRef.current = false;
+│        setActionError(describeApiError(error));
+│      } finally {
+│        setActionBusy(false);
+│ +    }
+│ +  };
+│ +
+│ +  const moveNoteToTrash = async () => {
+│ +    if (!note || noteTrashBusy || noteTrashed) return;
+│ +    if (
+│ +      typeof window !== "undefined" &&
+│ +      !window.confirm("Move this call note to Trash? It can be restored within 30 days.")
+│ +    ) {
+│ +      return;
+│ +    }
+│ +    setNoteTrashBusy(true);
+│ +    setNoteTrashError(null);
+│ +    try {
+│ +      await apiMutation("/api/trash/soft-delete", "POST", {
+│ +        entityType: "CallLog",
+│ +        entityId: note.id,
+│ +        expectedVersion: note.version,
+│ +      });
+│ +      setNoteTrashed(true);
+│ +      setActionError(null);
+│ +    } catch (error) {
+│ +      setNoteTrashError(describeApiError(error));
+│ +    } finally {
+│ +      setNoteTrashBusy(false);
+│ +    }
+│ +  };
+│ +
+│ +  const moveCommentToTrash = async (comment: CallComment) => {
+│ +    if (commentTrashBusyId) return;
+│ +    if (
+│ +      typeof window !== "undefined" &&
+│ +      !window.confirm("Move this comment to Trash? It can be restored within 30 days.")
+│ +    ) {
+│ +      return;
+│ +    }
+│ +    setCommentTrashBusyId(comment.id);
+│ +    setCommentTrashError(null);
+│ +    setCommentNotice(null);
+│ +    try {
+│ +      await apiMutation("/api/trash/soft-delete", "POST", {
+│ +        entityType: "Comment",
+│ +        entityId: comment.id,
+│ +        expectedVersion: comment.version,
+│ +      });
+│ +      setCommentNotice("Comment moved to Trash.");
+│ +      commentsPoll.refresh();
+│ +      notePoll.refresh();
+│ +    } catch (error) {
+│ +      setCommentTrashError(describeApiError(error));
+│ +    } finally {
+│ +      setCommentTrashBusyId(null);
+│      }
+│    };
+│
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -225,9 +225,29 @@
+│        {notePoll.stopped ? (
+│          <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
+│            <p>{notePoll.error ?? "Your session is no longer active."}</p>
+│ -          <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ -            Go to sign in
+│ +          {notePoll.authStopped ? (
+│ +            <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ +              Go to sign in
+│ +            </Link>
+│ +          ) : (
+│ +            <Link href="/calls" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ +              Back to call notes
+│ +            </Link>
+│ +          )}
+│ +        </div>
+│ +      ) : null}
+│ +
+│ +      {noteTrashed ? (
+│ +        <div role="status" className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-4 text-sm">
+│ +          <p>Call note moved to Trash. It can be restored within 30 days.</p>
+│ +          <Link href="/calls" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ +            Back to call notes
+│            </Link>
+│ +        </div>
+│ +      ) : null}
+│ +      {noteTrashError ? (
+│ +        <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
+│ +          <p>{noteTrashError}</p>
+│          </div>
+│        ) : null}
+│
+│ @@ -239,7 +259,7 @@
+│              Loading call note…
+│            </p>
+│          </div>
+│ -      ) : notePoll.error && !note ? (
+│ +      ) : notePoll.stopped ? null : notePoll.error && !note ? (
+│          <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
+│            <p>{notePoll.error}</p>
+│            <button
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -313,7 +313,7 @@
+│                  </p>
+│                </div>
+│                <div className="flex flex-wrap gap-2">
+│ -                {note.isRead ? (
+│ +                {!noteTrashed && note.isRead ? (
+│                    <button
+│                      type="button"
+│                      onClick={() => void setReadState(false)}
+│ @@ -322,7 +322,7 @@
+│                    >
+│                      {actionBusy ? "Updating…" : "Mark unread"}
+│                    </button>
+│ -                ) : (
+│ +                ) : !noteTrashed ? (
+│                    <button
+│                      type="button"
+│                      onClick={() => void setReadState(true)}
+│ @@ -331,7 +331,17 @@
+│                    >
+│                      {actionBusy ? "Updating…" : "Mark as read"}
+│                    </button>
+│ -                )}
+│ +                ) : null}
+│ +                {!noteTrashed ? (
+│ +                  <button
+│ +                    type="button"
+│ +                    onClick={() => void moveNoteToTrash()}
+│ +                    disabled={noteTrashBusy}
+│ +                    className="min-h-10 rounded-md border border-red-500/40 px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
+│ +                  >
+│ +                    {noteTrashBusy ? "Moving to Trash…" : "Move to Trash"}
+│ +                  </button>
+│ +                ) : null}
+│                </div>
+│              </div>
+│              {actionError ? (
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -398,6 +398,17 @@
+│              {commentsPoll.stopped ? (
+│                <p role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+│                  {commentsPoll.error ?? "Your session is no longer active."}
+│ +              </p>
+│ +            ) : null}
+│ +
+│ +            {commentTrashError ? (
+│ +              <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+│ +                <p>{commentTrashError}</p>
+│ +              </div>
+│ +            ) : null}
+│ +            {commentNotice ? (
+│ +              <p role="status" className="rounded-md border border-emerald-500/40 bg-emerald-500/5 p-3 text-sm">
+│ +                {commentNotice}
+│                </p>
+│              ) : null}
+│
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -436,12 +436,24 @@
+│                <ul className="space-y-3" aria-label="Comment list">
+│                  {commentsPoll.data.items.map((comment) => (
+│                    <li key={comment.id} className="rounded-md border p-3">
+│ -                    <p className="text-sm font-medium">
+│ -                      {comment.author.name}{" "}
+│ -                      <span className="font-normal text-muted-foreground">
+│ -                        · {formatInTimeZone(comment.createdAt, timeZone)}
+│ -                      </span>
+│ -                    </p>
+│ +                    <div className="flex flex-wrap items-start justify-between gap-2">
+│ +                      <p className="text-sm font-medium">
+│ +                        {comment.author.name}{" "}
+│ +                        <span className="font-normal text-muted-foreground">
+│ +                          · {formatInTimeZone(comment.createdAt, timeZone)}
+│ +                        </span>
+│ +                      </p>
+│ +                      {!noteTrashed ? (
+│ +                        <button
+│ +                          type="button"
+│ +                          onClick={() => void moveCommentToTrash(comment)}
+│ +                          disabled={commentTrashBusyId === comment.id}
+│ +                          className="min-h-9 rounded-md border border-red-500/40 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-500/5 disabled:opacity-60 dark:text-red-300"
+│ +                        >
+│ +                          {commentTrashBusyId === comment.id ? "Moving to Trash…" : "Move to Trash"}
+│ +                        </button>
+│ +                      ) : null}
+│ +                    </div>
+│                      {/* Rendered as React text only; HTML is never interpreted. */}
+│                      <p className="mt-2 whitespace-pre-wrap break-words text-sm">{comment.body}</p>
+│                      {comment.mentions.length > 0 ? (
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -521,11 +521,6 @@
+│                    </button>
+│                  </div>
+│                ) : null}
+│ -              {commentNotice ? (
+│ -                <p role="status" className="text-sm">
+│ -                  {commentNotice}
+│ -                </p>
+│ -              ) : null}
+│                <button
+│                  type="submit"
+│                  disabled={commentBusy || !commentBody.trim()}
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -467,6 +467,7 @@
+│                </ul>
+│              ) : null}
+│
+│ +            {!noteTrashed ? (
+│              <form onSubmit={submitComment} className="space-y-3 border-t pt-4">
+│                <div className="space-y-1">
+│                  <label htmlFor="call-comment-body" className="block text-sm font-medium">
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -530,6 +530,7 @@
+│                  {commentBusy ? "Posting…" : "Post comment"}
+│                </button>
+│              </form>
+│ +            ) : null}
+│            </section>
+│            <p className="text-xs text-muted-foreground">
+│              Note and comments refresh automatically while this tab is visible. Outcome:{" "}
+│ src/components/calls/CallsListClient.tsx
+│ @@ -199,13 +199,15 @@
+│        {list.stopped ? (
+│          <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/5 p-4 text-sm">
+│            <p>{list.error ?? "Your session is no longer active."}</p>
+│ -          <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ -            Go to sign in
+│ -          </Link>
+│ +          {list.authStopped ? (
+│ +            <Link href="/sign-in" className="mt-2 inline-block font-medium underline underline-offset-4">
+│ +              Go to sign in
+│ +            </Link>
+│ +          ) : null}
+│          </div>
+│        ) : null}
+│
+│ -      {list.error && !list.stopped && list.data ? (
+│ +      {list.error && !list.stopped && !list.stopped && list.data ? (
+│          <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
+│            <p>{list.error}</p>
+│            <button
+│ src/components/calls/CallsListClient.tsx
+│ @@ -229,7 +229,7 @@
+│              Loading call notes…
+│            </p>
+│          </div>
+│ -      ) : list.error && !list.data ? (
+│ +      ) : list.stopped ? null : list.error && !list.data ? (
+│          <div role="alert" className="rounded-lg border border-red-500/40 p-4 text-sm">
+│            <p>{list.error}</p>
+│            <button
+│ src/components/calls/CallNotesPanel.tsx
+│ @@ -65,7 +65,7 @@
+│              Loading call notes…
+│            </p>
+│          </div>
+│ -      ) : notes.error && !notes.data ? (
+│ +      ) : notes.stopped ? null : notes.error && !notes.data ? (
+│          <div role="alert" className="rounded-md border border-red-500/40 p-3 text-sm">
+│            <p>{notes.error}</p>
+│            <button
+│ src/components/calls/CallsListClient.tsx
+│ @@ -207,7 +207,7 @@
+│          </div>
+│        ) : null}
+│
+│ -      {list.error && !list.stopped && !list.stopped && list.data ? (
+│ +      {list.error && !list.stopped && list.data ? (
+│          <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/5 p-3 text-sm">
+│            <p>{list.error}</p>
+│            <button
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -19,6 +19,7 @@
+│    CallDraftResponse,
+│    CallMembers,
+│    CallOutcome,
+│ +  CallSettingsResponse,
+│    ClientSearchResponse,
+│    PublishCallResult,
+│  } from "./types";
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -81,6 +81,34 @@
+│      ""
+│    );
+│  }
+│ +
+│ +/**
+│ + * Stable fresh form values: current local wall-clock time for the call and the
+│ + * client's current next action when present. Using the server context time (or
+│ + * an explicit now) keeps the prefill from drifting between renders.
+│ + */
+│ +function freshFormState(
+│ +  context: CallContext | null,
+│ +  timeZone: string,
+│ +  now: Date = new Date(),
+│ +): CallFormState {
+│ +  if (!context) return { ...EMPTY_FORM };
+│ +  return {
+│ +    ...EMPTY_FORM,
+│ +    contactId: primaryContactId(context),
+│ +    calledAtLocal: currentLocalInput(timeZone, now),
+│ +    nextAction: context.client.nextAction ?? "",
+│ +    nextActionAtLocal: context.client.nextActionAt
+│ +      ? utcIsoToZonedLocalInput(context.client.nextActionAt, timeZone)
+│ +      : "",
+│ +  };
+│ +}
+│ +
+│ +type DraftSnapshot = {
+│ +  clientId: string;
+│ +  generation: number;
+│ +  payload: Record<string, unknown>;
+│ +};
+│
+│  export function NewCallNoteClient({ initialClientId = "" }: { initialClientId?: string }) {
+│    const [clientId, setClientId] = useState(initialClientId);
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -137,9 +137,124 @@
+│    const [published, setPublished] = useState(false);
+│    const skipAutosaveRef = useRef(false);
+│
+│ +  const clientIdRef = useRef(clientId);
+│ +  clientIdRef.current = clientId;
+│ +  const generationRef = useRef(0);
+│ +  const saveTimerRef = useRef<number | null>(null);
+│ +  const saveSnapshotRef = useRef<DraftSnapshot | null>(null);
+│ +  const saveInFlightRef = useRef<Promise<void> | null>(null);
+│ +  const autosaveSuppressedRef = useRef(false);
+│ +  const mountedRef = useRef(true);
+│ +
+│    const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│    const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│    const membersReady = membersPoll.data !== null || membersPoll.error !== null || membersPoll.stopped;
+│ +  const settingsPoll = usePolling<CallSettingsResponse>("/api/settings", {
+│ +    intervalMs: 60000,
+│ +    enabled: Boolean(clientId),
+│ +  });
+│ +
+│ +  function clearSaveTimer() {
+│ +    if (saveTimerRef.current !== null) {
+│ +      window.clearTimeout(saveTimerRef.current);
+│ +      saveTimerRef.current = null;
+│ +    }
+│ +  }
+│ +
+│ +  async function saveDraftSnapshot(snapshot: DraftSnapshot): Promise<boolean> {
+│ +    const isCurrentAtStart = () =>
+│ +      snapshot.generation === generationRef.current && snapshot.clientId === clientIdRef.current;
+│ +    if (isCurrentAtStart()) {
+│ +      setDraftStatus("saving");
+│ +      setDraftError(null);
+│ +    }
+│ +    try {
+│ +      const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
+│ +        "/api/calls/drafts",
+│ +        "PUT",
+│ +        { clientId: snapshot.clientId, payload: snapshot.payload },
+│ +      );
+│ +      if (!mountedRef.current) return true;
+│ +      if (isCurrentAtStart() && saveSnapshotRef.current === null) {
+│ +        setDraftStatus("saved");
+│ +        setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
+│ +        setDraftError(null);
+│ +      }
+│ +      return true;
+│ +    } catch (error) {
+│ +      if (!mountedRef.current) return false;
+│ +      if (isCurrentAtStart()) {
+│ +        setDraftStatus("error");
+│ +        setDraftError(describeApiError(error));
+│ +      }
+│ +      return false;
+│ +    }
+│ +  }
+│ +
+│ +  function startDraftSaveLoop(): Promise<void> {
+│ +    if (saveInFlightRef.current) return saveInFlightRef.current;
+│ +    const loopPromise = (async () => {
+│ +      while (true) {
+│ +        if (!mountedRef.current || autosaveSuppressedRef.current) break;
+│ +        const snapshot = saveSnapshotRef.current;
+│ +        if (!snapshot) break;
+│ +        saveSnapshotRef.current = null;
+│ +        const ok = await saveDraftSnapshot(snapshot);
+│ +        if (!ok) break;
+│ +      }
+│ +    })();
+│ +    saveInFlightRef.current = loopPromise;
+│ +    void loopPromise.finally(() => {
+│ +      if (saveInFlightRef.current === loopPromise) {
+│ +        saveInFlightRef.current = null;
+│ +        if (mountedRef.current && !autosaveSuppressedRef.current && saveSnapshotRef.current) {
+│ +          void startDraftSaveLoop();
+│ +        }
+│ +      }
+│ +    });
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -297,13 +297,14 @@
+│    useEffect(() => {
+│      if (!clientId || hydrated || !membersReady) return;
+│      let cancelled = false;
+│ +    const generation = generationRef.current;
+│      const load = async () => {
+│        try {
+│          const [nextContext, draftResponse] = await Promise.all([
+│            apiGet<CallContext>(`/api/calls/context?clientId=${encodeURIComponent(clientId)}`),
+│            apiGet<CallDraftResponse>(`/api/calls/drafts?clientId=${encodeURIComponent(clientId)}`),
+│          ]);
+│ -        if (cancelled) return;
+│ +        if (cancelled || generation !== generationRef.current) return;
+│          setContext(nextContext);
+│          const draft = draftResponse.draft;
+│          if (draft && draft.payload) {
+│ @@ -319,7 +320,7 @@
+│              calledAtLocal:
+│                typeof payload.calledAt === "string" && payload.calledAt
+│                  ? utcIsoToZonedLocalInput(payload.calledAt, timeZone)
+│ -                : "",
+│ +                : currentLocalInput(timeZone, new Date(nextContext.serverNow)),
+│              outcome:
+│                typeof payload.outcome === "string" ? (payload.outcome as CallOutcome) : "",
+│              discussion: typeof payload.discussion === "string" ? payload.discussion : "",
+│ @@ -342,12 +343,12 @@
+│            setDraftSavedAt(draft.updatedAt);
+│          } else {
+│            skipAutosaveRef.current = true;
+│ -          setForm({ ...EMPTY_FORM, contactId: primaryContactId(nextContext) });
+│ +          setForm(freshFormState(nextContext, timeZone, new Date(nextContext.serverNow)));
+│          }
+│          setLoadError(null);
+│          setHydrated(true);
+│        } catch (error) {
+│ -        if (cancelled) return;
+│ +        if (cancelled || generation !== generationRef.current) return;
+│          setLoadError(describeApiError(error));
+│        }
+│      };
+│ @@ -357,34 +358,50 @@
+│      };
+│    }, [clientId, hydrated, membersReady, timeZone]);
+│
+│ -  // Debounced private draft autosave.
+│ +  // Debounced private draft autosave, serialized so the newest edit wins.
+│    useEffect(() => {
+│      if (!clientId || !hydrated || published || submitting) return;
+│      if (skipAutosaveRef.current) {
+│        skipAutosaveRef.current = false;
+│        return;
+│      }
+│ -    const timer = window.setTimeout(async () => {
+│ -      setDraftStatus("saving");
+│ -      setDraftError(null);
+│ -      try {
+│ -        const payload = buildDraftPayload(form, timeZone, form.contactId);
+│ -        const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
+│ -          "/api/calls/drafts",
+│ -          "PUT",
+│ -          { clientId, payload },
+│ -        );
+│ -        setDraftStatus("saved");
+│ -        setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
+│ -      } catch (error) {
+│ -        setDraftStatus("error");
+│ -        setDraftError(describeApiError(error));
+│ +    if (autosaveSuppressedRef.current) return;
+│ +    saveSnapshotRef.current = {
+│ +      clientId,
+│ +      generation: generationRef.current,
+│ +      payload: buildDraftPayload(form, timeZone, form.contactId),
+│ +    };
+│ +    clearSaveTimer();
+│ +    saveTimerRef.current = window.setTimeout(() => {
+│ +      saveTimerRef.current = null;
+│ +      void startDraftSaveLoop();
+│ +    }, 800);
+│ +    return () => {
+│ … omitted 38 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -442,21 +442,14 @@
+│
+│    const retryDraftSave = async () => {
+│      if (!clientId) return;
+│ -    setDraftStatus("saving");
+│ -    setDraftError(null);
+│ -    try {
+│ -      const payload = buildDraftPayload(form, timeZone, form.contactId);
+│ -      const saved = await apiMutation<{ draft: { updatedAt: string } | null }>(
+│ -        "/api/calls/drafts",
+│ -        "PUT",
+│ -        { clientId, payload },
+│ -      );
+│ -      setDraftStatus("saved");
+│ -      setDraftSavedAt(saved.draft?.updatedAt ?? new Date().toISOString());
+│ -    } catch (error) {
+│ -      setDraftStatus("error");
+│ -      setDraftError(describeApiError(error));
+│ -    }
+│ +    autosaveSuppressedRef.current = false;
+│ +    saveSnapshotRef.current = {
+│ +      clientId,
+│ +      generation: generationRef.current,
+│ +      payload: buildDraftPayload(form, timeZone, form.contactId),
+│ +    };
+│ +    clearSaveTimer();
+│ +    await startDraftSaveLoop();
+│    };
+│
+│    const discardDraft = async () => {
+│ @@ -464,35 +457,56 @@
+│      if (typeof window !== "undefined" && !window.confirm("Discard the saved draft for this client?")) {
+│        return;
+│      }
+│ +    const generation = generationRef.current;
+│ +    await suspendAutosave();
+│      try {
+│        await apiMutation(`/api/calls/drafts`, "DELETE", { clientId });
+│ +      if (generation !== generationRef.current || clientId !== clientIdRef.current) {
+│ +        autosaveSuppressedRef.current = false;
+│ +        return;
+│ +      }
+│ +      generationRef.current += 1;
+│ +      saveSnapshotRef.current = null;
+│        skipAutosaveRef.current = true;
+│ -      setForm({ ...EMPTY_FORM, contactId: primaryContactId(context) });
+│ +      setForm(freshFormState(context, timeZone));
+│        setDraftRestoredNotice(null);
+│        setDraftStatus("idle");
+│        setDraftSavedAt(null);
+│        setDraftError(null);
+│        setOverrideConfirmed(false);
+│ +      autosaveSuppressedRef.current = false;
+│      } catch (error) {
+│ +      if (generation !== generationRef.current || clientId !== clientIdRef.current) {
+│ +        autosaveSuppressedRef.current = false;
+│ +        return;
+│ +      }
+│        setDraftStatus("error");
+│        setDraftError(describeApiError(error));
+│ +      autosaveSuppressedRef.current = false;
+│ +      requeueCurrentDraft(800);
+│      }
+│    };
+│
+│    const refreshContext = async () => {
+│      if (!clientId) return;
+│ +    const generation = generationRef.current;
+│ +    const targetClientId = clientId;
+│      setRefreshingContext(true);
+│      try {
+│        const next = await apiGet<CallContext>(
+│          `/api/calls/context?clientId=${encodeURIComponent(clientId)}`,
+│        );
+│ +      if (generation !== generationRef.current || targetClientId !== clientIdRef.current) return;
+│        setContext(next);
+│        setStaleVersion(null);
+│        setSubmitError(null);
+│      } catch (error) {
+│ … omitted 117 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -429,9 +429,11 @@
+│
+│    const effectiveCalledAtLocal = form.calledAtLocal || currentLocalInput(timeZone);
+│    const effectiveCalledAtIso = zonedLocalInputToUtcIso(effectiveCalledAtLocal, timeZone);
+│ +  const calledAtInvalid = Boolean(form.calledAtLocal) && effectiveCalledAtIso === null;
+│    const nextActionAtIso = form.nextActionAtLocal
+│      ? zonedLocalInputToUtcIso(form.nextActionAtLocal, timeZone)
+│      : null;
+│ +  const nextActionAtInvalid = Boolean(form.nextActionAtLocal) && nextActionAtIso === null;
+│    const existingDecision = Boolean(context?.client.nextAction || context?.client.nextActionAt);
+│    const isLate =
+│      Boolean(context && existingDecision && effectiveCalledAtIso) &&
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -958,11 +958,19 @@
+│                        value={effectiveCalledAtLocal}
+│                        onChange={(event) => updateForm("calledAtLocal", event.target.value)}
+│                        required
+│ +                      aria-invalid={calledAtInvalid}
+│                        className="min-h-11 w-full rounded-md border bg-background px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+│                      />
+│ -                    <p className="text-xs text-muted-foreground">
+│ -                      Stored as {effectiveCalledAtIso ?? "—"} (UTC)
+│ -                    </p>
+│ +                    {calledAtInvalid ? (
+│ +                      <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+│ +                        This local time does not exist in {timeZone} (daylight saving transition).
+│ +                        Choose another time.
+│ +                      </p>
+│ +                    ) : (
+│ +                      <p className="text-xs text-muted-foreground">
+│ +                        Stored as {effectiveCalledAtIso ?? "—"} (UTC)
+│ +                      </p>
+│ +                    )}
+│                    </div>
+│
+│                    <div className="space-y-1">
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -1051,9 +1051,15 @@
+│                        value={form.nextActionAtLocal}
+│                        onChange={(event) => updateForm("nextActionAtLocal", event.target.value)}
+│                        required={context.nextActionRequired}
+│ +                      aria-invalid={nextActionAtInvalid}
+│                        className="min-h-11 w-full rounded-md border bg-background px-3 py-2 text-sm focus-visible:outline-2 focus-visible:outline-offset-2"
+│                      />
+│ -                    {nextActionAtIso ? (
+│ +                    {nextActionAtInvalid ? (
+│ +                      <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+│ +                        This local time does not exist in {timeZone} (daylight saving transition).
+│ +                        Choose another time.
+│ +                      </p>
+│ +                    ) : nextActionAtIso ? (
+│                        <p className="text-xs text-muted-foreground">
+│                          Stored as {nextActionAtIso} (UTC)
+│                        </p>
+│ src/components/calls/NewCallNoteClient.tsx
+│ @@ -1159,6 +1159,51 @@
+│                      </div>
+│                    </div>
+│                  </details>
+│ +
+│ +                <details className="rounded-md border p-3">
+│ +                  <summary className="cursor-pointer text-sm font-medium">
+│ +                    Intro-call script and discovery checklist
+│ +                  </summary>
+│ +                  <div className="mt-4 space-y-4 text-sm">
+│ +                    {settingsPoll.loading ? (
+│ +                      <p className="text-muted-foreground" role="status">
+│ +                        Loading call playbook…
+│ +                      </p>
+│ +                    ) : settingsPoll.stopped ? (
+│ +                      <p role="alert" className="text-red-600 dark:text-red-400">
+│ +                        {settingsPoll.error ?? "Unable to load the call playbook."}
+│ +                      </p>
+│ +                    ) : settingsPoll.data ? (
+│ +                      <>
+│ +                        <div className="space-y-1">
+│ +                          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+│ +                            Intro-call script
+│ +                          </h3>
+│ +                          <p className="whitespace-pre-wrap break-words">
+│ +                            {settingsPoll.data.workspace.introCallScript ||
+│ +                              "No intro-call script configured."}
+│ +                          </p>
+│ +                        </div>
+│ +                        <div className="space-y-1">
+│ +                          <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+│ +                            Discovery checklist
+│ +                          </h3>
+│ +                          {settingsPoll.data.workspace.discoveryChecklist.length > 0 ? (
+│ +                            <ul className="list-disc space-y-1 pl-5">
+│ +                              {settingsPoll.data.workspace.discoveryChecklist.map((item, index) => (
+│ +                                <li key={`${index}-${item}`}>{item}</li>
+│ +                              ))}
+│ +                            </ul>
+│ +                          ) : (
+│ +                            <p className="text-muted-foreground">No checklist items configured.</p>
+│ +                          )}
+│ +                        </div>
+│ +                      </>
+│ +                    ) : (
+│ +                      <p className="text-muted-foreground">No call playbook available.</p>
+│ +                    )}
+│ +                  </div>
+│ +                </details>
+│                </fieldset>
+│
+│                {submitError ? (
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -1,3 +1,4 @@
+│ +import { randomUUID } from "node:crypto";
+│  import { createNodePrismaClient } from "../../../src/server/db/node-client";
+│  import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
+│  import { generateOpaqueToken, hashAuthToken } from "../../../src/server/auth/tokens";
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -95,19 +95,170 @@
+│            : 0;
+│          return { count };
+│        }
+│ +      case "create-client": {
+│ +        const ownerId = requireString(payload, "ownerId");
+│ +        const brandName =
+│ +          typeof payload.brandName === "string" && payload.brandName.trim()
+│ +            ? payload.brandName.trim()
+│ +            : `Synthetic Calls Brand ${randomUUID().slice(0, 6)}`;
+│ +        const contactName =
+│ +          typeof payload.contactName === "string" && payload.contactName.trim()
+│ +            ? payload.contactName.trim()
+│ +            : "Synthetic Calls Contact";
+│ +        const phone = "+91 90000 00000";
+│ +        const clientCode = `E2E-${randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+│ +        const stage = (typeof payload.stage === "string" ? payload.stage : "NEW") as
+│ +          | "NEW"
+│ +          | "CONTACTED"
+│ +          | "INTERESTED"
+│ +          | "DISCOVERY_SCHEDULED"
+│ +          | "PROPOSAL_SENT"
+│ +          | "NEGOTIATION"
+│ +          | "WON"
+│ +          | "LOST"
+│ +          | "NURTURE";
+│ +        const client = await prisma.client.create({
+│ +          data: {
+│ +            clientCode,
+│ +            brandName,
+│ +            normalizedBrandName: brandName.toLowerCase(),
+│ +            ownerId,
+│ +            createdById: ownerId,
+│ +            updatedById: ownerId,
+│ +            stage,
+│ +          },
+│ +        });
+│ +        const contact = await prisma.contact.create({
+│ +          data: {
+│ +            clientId: client.id,
+│ +            name: contactName,
+│ +            phone,
+│ +            normalizedPhone: "919000000000",
+│ +          },
+│ +        });
+│ +        await prisma.client.update({
+│ +          where: { id: client.id },
+│ +          data: { primaryContactId: contact.id },
+│ +        });
+│ +        return {
+│ +          clientId: client.id,
+│ +          contactId: contact.id,
+│ +          clientCode,
+│ +          brandName,
+│ +        };
+│ +      }
+│        case "cleanup": {
+│          const userIds = Array.isArray(payload.userIds) ? (payload.userIds as string[]) : [];
+│          const emails = Array.isArray(payload.emails) ? (payload.emails as string[]) : [];
+│          const rateKeys = Array.isArray(payload.rateKeys) ? (payload.rateKeys as string[]) : [];
+│ +        const clientIds = Array.isArray(payload.clientIds) ? (payload.clientIds as string[]) : [];
+│ +        const explicitCallLogIds = Array.isArray(payload.callLogIds)
+│ +          ? (payload.callLogIds as string[])
+│ +          : [];
+│ +
+│ +        let callLogIds = [...explicitCallLogIds];
+│ +        if (clientIds.length || userIds.length) {
+│ +          const logs = await prisma.callLog.findMany({
+│ +            where: {
+│ +              OR: [
+│ +                ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+│ +                ...(userIds.length ? [{ authorId: { in: userIds } }] : []),
+│ +              ],
+│ +            },
+│ +            select: { id: true },
+│ +          });
+│ +          callLogIds = [...new Set([...callLogIds, ...logs.map((log) => log.id)])];
+│ +        }
+│ +        let commentIds: string[] = [];
+│ … omitted 96 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/calls-format.test.ts
+│ @@ -0,0 +1,62 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  currentLocalInput,
+│ +  utcIsoToZonedLocalInput,
+│ +  zonedLocalInputToUtcIso,
+│ +} from "@/components/calls/format";
+│ +
+│ +describe("call local wall-clock conversion", () => {
+│ +  it("converts IST local time to UTC with the +05:30 offset", () => {
+│ +    expect(zonedLocalInputToUtcIso("2026-12-27T15:30", "Asia/Kolkata")).toBe(
+│ +      "2026-12-27T10:00:00.000Z",
+│ +    );
+│ +    expect(utcIsoToZonedLocalInput("2026-12-27T10:00:00.000Z", "Asia/Kolkata")).toBe(
+│ +      "2026-12-27T15:30",
+│ +    );
+│ +  });
+│ +
+│ +  it("keeps UTC local wall-clock values identity-mapped", () => {
+│ +    expect(zonedLocalInputToUtcIso("2026-12-27T10:00", "UTC")).toBe(
+│ +      "2026-12-27T10:00:00.000Z",
+│ +    );
+│ +    expect(utcIsoToZonedLocalInput("2026-12-27T10:00:00.000Z", "UTC")).toBe(
+│ +      "2026-12-27T10:00",
+│ +    );
+│ +  });
+│ +
+│ +  it("rejects nonexistent DST spring-forward wall-clock times via round-trip", () => {
+│ +    // America/New_York skips 02:00-02:59 on 2026-03-08.
+│ +    expect(zonedLocalInputToUtcIso("2026-03-08T02:30", "America/New_York")).toBeNull();
+│ +    expect(zonedLocalInputToUtcIso("2026-03-08T02:00", "America/New_York")).toBeNull();
+│ +    // Immediately before and after the gap are valid.
+│ +    expect(zonedLocalInputToUtcIso("2026-03-08T01:59", "America/New_York")).toBe(
+│ +      "2026-03-08T06:59:00.000Z",
+│ +    );
+│ +    expect(zonedLocalInputToUtcIso("2026-03-08T03:00", "America/New_York")).toBe(
+│ +      "2026-03-08T07:00:00.000Z",
+│ +    );
+│ +    // Europe/London skips 01:00-01:59 on 2026-03-29.
+│ +    expect(zonedLocalInputToUtcIso("2026-03-29T01:30", "Europe/London")).toBeNull();
+│ +    expect(zonedLocalInputToUtcIso("2026-03-29T02:30", "Europe/London")).toBe(
+│ +      "2026-03-29T01:30:00.000Z",
+│ +    );
+│ +  });
+│ +
+│ +  it("resolves ambiguous DST fall-back wall-clock times deterministically to the earlier instant", () => {
+│ +    // America/New_York repeats 01:00-01:59 on 2026-11-01 (EDT then EST).
+│ +    // Documented behavior: choose the first-occurring, pre-transition offset (EDT, -04:00).
+│ +    expect(zonedLocalInputToUtcIso("2026-11-01T01:30", "America/New_York")).toBe(
+│ +      "2026-11-01T05:30:00.000Z",
+│ +    );
+│ +    // Europe/London repeats 01:00-01:59 on 2026-10-25 (BST then GMT).
+│ +    expect(zonedLocalInputToUtcIso("2026-10-25T01:30", "Europe/London")).toBe(
+│ +      "2026-10-25T00:30:00.000Z",
+│ +    );
+│ +  });
+│ +
+│ +  it("formats a stable current local value for the chosen time zone", () => {
+│ +    const now = new Date("2026-12-27T10:00:00.000Z");
+│ +    expect(currentLocalInput("Asia/Kolkata", now)).toBe("2026-12-27T15:30");
+│ +    expect(currentLocalInput("UTC", now)).toBe("2026-12-27T10:00");
+│ +  });
+│ +});
+│ tests/integration/calls.test.ts
+│ @@ -636,6 +636,7 @@
+│        mentionUserIds: [mentioned.id],
+│      });
+│      expect(created.comment.mentions).toEqual([{ userId: mentioned.id, name: "Mentioned Admin" }]);
+│ +    expect(created.comment.version).toBe(0);
+│      expect(created.comment.renderedText).toContain("&lt;script&gt;");
+│      expect(created.comment.renderedText).not.toContain("<script>");
+│      expect(created.comment.renderedText).toContain("&quot;x&quot;");
+│ tests/e2e/calls.spec.ts
+│ @@ -92,3 +92,193 @@
+│      expect(result.remainingRateKeys).toBe(0);
+│    }
+│  });
+│ +
+│ +test("mobile two-user call note flow: private draft, polling unread, detail read and mark unread", async ({
+│ +  browser,
+│ +  baseURL,
+│ +}) => {
+│ +  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ +  const tag = randomUUID().slice(0, 8);
+│ +  const userA = {
+│ +    email: `e2e-calls-a-${tag}@example.test`,
+│ +    ip: `e2e-calls-a-ip-${tag}`,
+│ +    name: "Synthetic Calls Mobile A",
+│ +  };
+│ +  const userB = {
+│ +    email: `e2e-calls-b-${tag}@example.test`,
+│ +    ip: `e2e-calls-b-ip-${tag}`,
+│ +    name: "Synthetic Calls Mobile B",
+│ +  };
+│ +  const password = "[REDACTED]";
+│ +  const rateKeys = [
+│ +    await hashRateLimitKey("sign-in-email", userA.email),
+│ +    await hashRateLimitKey("sign-in-ip", userA.ip),
+│ +    await hashRateLimitKey("sign-in-email", userB.email),
+│ +    await hashRateLimitKey("sign-in-ip", userB.ip),
+│ +  ];
+│ +  const createdA = fixture<{ id: string }>("create-user", {
+│ +    email: userA.email,
+│ +    name: userA.name,
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  const createdB = fixture<{ id: string }>("create-user", {
+│ +    email: userB.email,
+│ +    name: userB.name,
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  const clientFixture = fixture<{
+│ +    clientId: string;
+│ +    contactId: string;
+│ +    clientCode: string;
+│ +    brandName: string;
+│ +  }>("create-client", {
+│ +    ownerId: createdA.id,
+│ +    brandName: `Synthetic Mobile Calls ${tag}`,
+│ +    contactName: "Synthetic Mobile Contact",
+│ +  });
+│ +  const { clientId, contactId, brandName } = clientFixture;
+│ +  const cardName = `Call note for ${brandName}, Interested`;
+│ +  const draftPrivateText = `Private draft discussion ${tag}`;
+│ +  const finalDiscussion = `Final mobile call discussion ${tag}`;
+│ +  const nextActionText = `Send mobile proposal ${tag}`;
+│ +  const nextActionAtLocal = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000)
+│ +    .toISOString()
+│ +    .slice(0, 16);
+│ +
+│ +  const contextA = await browser.newContext({
+│ +    baseURL: origin,
+│ +    viewport: { width: 390, height: 844 },
+│ +  });
+│ +  const contextB = await browser.newContext({
+│ +    baseURL: origin,
+│ +    viewport: { width: 390, height: 844 },
+│ +  });
+│ +  await contextA.setExtraHTTPHeaders({ "x-forwarded-for": userA.ip });
+│ +  await contextB.setExtraHTTPHeaders({ "x-forwarded-for": userB.ip });
+│ +
+│ +  try {
+│ +    const pageB = await contextB.newPage();
+│ +    await pageB.goto(`${origin}/sign-in`);
+│ +    await pageB.getByLabel("Email").fill(userB.email);
+│ +    await pageB.getByLabel("Password").fill(password);
+│ +    await pageB.getByRole("button", { name: "Sign in" }).click();
+│ +    await expect(pageB).not.toHaveURL(/\/sign-in$/);
+│ +
+│ +    // Viewer B opens the unread view before A logs the note.
+│ … omitted 115 diff line(s) across 1 additional file(s)/section(s)

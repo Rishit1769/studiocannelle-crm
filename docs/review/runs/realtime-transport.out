@@ -1,0 +1,1156 @@
+FORCE lane calls resuming local-54f3da9b96d9f6b874f46cfc15fdc8c81817a3be605580626cd48c703170ca8a
+↻ Resumed session local-54f3da9b96d9f6b874f46cfc15fdc8c81817a3be605580626cd48c703170ca8a (1 user message, 61 total messages)
+│ src/server/realtime/protocol.ts
+│ @@ -0,0 +1,79 @@
+│ +import { SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME } from "../auth/constants";
+│ +
+│ +/**
+│ + * Generic realtime invalidation payload. Events never carry CRM records,
+│ + * identifiers, user data, session tokens or secrets; clients refetch from the
+│ + * authoritative HTTP API after receiving an invalidation.
+│ + */
+│ +export type CallInvalidationEvent = {
+│ +  type: "invalidate";
+│ +  scope: "calls";
+│ +};
+│ +
+│ +export const CALL_INVALIDATION_EVENT: Readonly<CallInvalidationEvent> = Object.freeze({
+│ +  type: "invalidate",
+│ +  scope: "calls",
+│ +});
+│ +
+│ +export function buildCallInvalidationEvent(): string {
+│ +  return JSON.stringify(CALL_INVALIDATION_EVENT);
+│ +}
+│ +
+│ +export function parseCallInvalidationEvent(raw: string): CallInvalidationEvent | null {
+│ +  if (typeof raw !== "string" || raw.length > 128) return null;
+│ +  try {
+│ +    const parsed: unknown = JSON.parse(raw);
+│ +    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+│ +    const record = parsed as Record<string, unknown>;
+│ +    if (Object.keys(record).length !== 2) return null;
+│ +    if (record.type !== "invalidate" || record.scope !== "calls") return null;
+│ +    return { type: "invalidate", scope: "calls" };
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +export function isRealtimeUpgradeRequest(request: Request): boolean {
+│ +  if (request.method !== "GET") return false;
+│ +  const upgrade = request.headers.get("upgrade");
+│ +  return typeof upgrade === "string" && upgrade.toLowerCase() === "websocket";
+│ +}
+│ +
+│ +export type RealtimeSessionCookie = {
+│ +  token: [REDACTED]
+│ +  /** Cookie name doubles as the Auth.js JWT salt. */
+│ +  salt: string;
+│ +};
+│ +
+│ +/**
+│ + * Reads either the production-prefixed or local session cookie name and keeps
+│ + * the original cookie name as the JWT salt. Returns null for missing/empty
+│ + * values; no cookie value is ever logged.
+│ + */
+│ +export function readRealtimeSessionCookie(request: Request): RealtimeSessionCookie | null {
+│ +  const header = request.headers.get("cookie");
+│ +  if (!header) return null;
+│ +  const values = new Map<string, string>();
+│ +  for (const part of header.split(";")) {
+│ +    const trimmed = part.trim();
+│ +    if (!trimmed) continue;
+│ +    const eq = trimmed.indexOf("=");
+│ +    if (eq <= 0) continue;
+│ +    const name = trimmed.slice(0, eq).trim();
+│ +    if (name !== SECURE_SESSION_COOKIE_NAME && name !== SESSION_COOKIE_NAME) continue;
+│ +    const rawValue = trimmed.slice(eq + 1);
+│ +    if (!rawValue) continue;
+│ +    let value = rawValue;
+│ +    try {
+│ +      value = decodeURIComponent(rawValue);
+│ +    } catch {
+│ +      value = rawValue;
+│ +    }
+│ +    if (value) values.set(name, value);
+│ +  }
+│ +  for (const name of [SECURE_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME]) {
+│ +    const token = [REDACTED]
+│ +    if (token) return { token, salt: name };
+│ +  }
+│ +  return null;
+│ … omitted 1 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/realtime/types.ts
+│ @@ -0,0 +1,12 @@
+│ +export type RealtimeNamespace = {
+│ +  idFromName(name: string): unknown;
+│ +  get(id: unknown): { fetch(request: Request): Promise<Response> };
+│ +};
+│ +
+│ +export type RealtimeEnv = {
+│ +  AUTH_SECRET?: string;
+│ +  HYPERDRIVE?: { connectionString?: string };
+│ +  DATABASE_URL?: string;
+│ +  CALL_REALTIME?: RealtimeNamespace;
+│ +  [key: string]: unknown;
+│ +};
+│ src/server/realtime/auth.ts
+│ @@ -0,0 +1,32 @@
+│ +import { verifySession, type AuthDb, type AuthSession } from "../auth/session";
+│ +import { createPrismaClient } from "../db/client";
+│ +import type { RealtimeEnv } from "./types";
+│ +
+│ +export async function verifyRealtimeCredential(
+│ +  db: AuthDb,
+│ +  env: RealtimeEnv,
+│ +  token: [REDACTED],
+│ +  salt: string,
+│ +): Promise<AuthSession | null> {
+│ +  if (!env.AUTH_SECRET) return null;
+│ +  try {
+│ +    return await verifySession(db, { token, secret: [REDACTED], salt });
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +/**
+│ + * Creates a short-lived Prisma client for realtime authorization checks.
+│ + * Hyperdrive remains the Worker runtime connection; DATABASE_URL is only a
+│ + * fallback when no binding is present. Returns null if neither is configured.
+│ + */
+│ +export function createRealtimePrisma(env: RealtimeEnv): AuthDb | null {
+│ +  const url = env.HYPERDRIVE?.connectionString || env.DATABASE_URL;
+│ +  if (!url) return null;
+│ +  try {
+│ +    return createPrismaClient(url);
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ src/server/realtime/cloudflare.d.ts
+│ @@ -0,0 +1,17 @@
+│ +declare module "cloudflare:workers" {
+│ +  export class DurableObject<Env = unknown> {
+│ +    protected ctx: DurableObjectState;
+│ +    protected env: Env;
+│ +    constructor(ctx: DurableObjectState, env: Env);
+│ +  }
+│ +}
+│ +
+│ +declare class WebSocketPair {
+│ +  0: WebSocket;
+│ +  1: WebSocket;
+│ +}
+│ +
+│ +interface DurableObjectState {
+│ +  acceptWebSocket(socket: WebSocket): void;
+│ +  getWebSockets(): WebSocket[];
+│ +}
+│ src/server/realtime/durable-object.ts
+│ @@ -0,0 +1,171 @@
+│ +import { DurableObject } from "cloudflare:workers";
+│ +import { createRealtimePrisma, verifyRealtimeCredential } from "./auth";
+│ +import { buildCallInvalidationEvent } from "./protocol";
+│ +import type { RealtimeEnv } from "./types";
+│ +
+│ +type HibernatableSocket = WebSocket & {
+│ +  serializeAttachment(value: unknown): void;
+│ +  deserializeAttachment(): unknown;
+│ +};
+│ +
+│ +type SocketAttachment = { token: [REDACTED] salt: string };
+│ +
+│ +function noStoreJson(body: unknown, status = 200): Response {
+│ +  return new Response(JSON.stringify(body), {
+│ +    status,
+│ +    headers: {
+│ +      "Content-Type": "application/json",
+│ +      "Cache-Control": "no-store, max-age=0",
+│ +      Pragma: "no-cache",
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +function readAttachment(socket: HibernatableSocket): SocketAttachment | null {
+│ +  try {
+│ +    const value = socket.deserializeAttachment();
+│ +    if (!value || typeof value !== "object") return null;
+│ +    const record = value as Record<string, unknown>;
+│ +    if (typeof record.token !== "string" || typeof record.salt !== "string") return null;
+│ +    if (!record.token || !record.salt) return null;
+│ +    return { token: [REDACTED], salt: record.salt };
+│ +  } catch {
+│ +    return null;
+│ +  }
+│ +}
+│ +
+│ +function safeClose(socket: WebSocket, code: number, reason: string): void {
+│ +  try {
+│ +    socket.close(code, reason);
+│ +  } catch {
+│ +    try {
+│ +      socket.close();
+│ +    } catch {
+│ +      // Socket already closed.
+│ +    }
+│ +  }
+│ +}
+│ +
+│ +/**
+│ + * Single Durable Object coordinating generic call invalidation events over
+│ + * hibernatable WebSockets. Session cookies are stored only in the server-side
+│ + * per-socket attachment; every broadcast re-verifies JWT expiry plus the
+│ + * hashed MySQL session row, revocation state and active ADMIN membership and
+│ + * closes sockets that are no longer authorized.
+│ + */
+│ +export class CallRealtimeHub extends DurableObject<RealtimeEnv> {
+│ +  async fetch(request: Request): Promise<Response> {
+│ +    const url = new URL(request.url);
+│ +    if (url.pathname === "/connect") {
+│ +      return this.handleConnect(request);
+│ +    }
+│ +    if (url.pathname === "/broadcast" && request.method === "POST") {
+│ +      return this.handleBroadcast();
+│ +    }
+│ +    return noStoreJson({ error: "Not found." }, 404);
+│ +  }
+│ +
+│ +  private async handleConnect(request: Request): Promise<Response> {
+│ +    const token = [REDACTED]"x-realtime-token");
+│ +    const salt = request.headers.get("x-realtime-salt");
+│ +    if (!token || !salt) return noStoreJson({ error: "Authentication required." }, 401);
+│ +
+│ +    const prisma = createRealtimePrisma(this.env);
+│ +    if (!prisma) return noStoreJson({ error: "Realtime transport unavailable." }, 503);
+│ +    let session;
+│ +    try {
+│ +      session = await verifyRealtimeCredential(prisma, this.env, token, salt);
+│ +    } finally {
+│ … omitted 93 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/realtime/notify.ts
+│ @@ -0,0 +1,36 @@
+│ +import { getCloudflareContext } from "@opennextjs/cloudflare";
+│ +import type { RealtimeEnv } from "./types";
+│ +
+│ +export type CallInvalidationReason =
+│ +  | "note.created"
+│ +  | "comment.created"
+│ +  | "read.changed"
+│ +  | "trash.changed";
+│ +
+│ +/**
+│ + * Best-effort post-commit invalidation to connected clients. MySQL remains the
+│ + * source of truth: notification failures never fail the committed mutation,
+│ + * and clients still recover through polling, focus/visibility refresh and
+│ + * reconnect/refetch. Outside a Cloudflare Worker context this is a no-op.
+│ + */
+│ +export async function notifyCallInvalidation(
+│ +  reason: CallInvalidationReason,
+│ +): Promise<boolean> {
+│ +  try {
+│ +    const context = await getCloudflareContext({ async: true });
+│ +    const env = context.env as RealtimeEnv;
+│ +    const namespace = env.CALL_REALTIME;
+│ +    if (!namespace) return false;
+│ +    const stub = namespace.get(namespace.idFromName("calls"));
+│ +    const response = await stub.fetch(
+│ +      new Request("https://call-realtime.internal/broadcast", {
+│ +        method: "POST",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        body: JSON.stringify({ reason }),
+│ +      }),
+│ +    );
+│ +    return response.ok;
+│ +  } catch {
+│ +    return false;
+│ +  }
+│ +}
+│ worker.ts
+│ @@ -0,0 +1,80 @@
+│ +/* eslint-disable @typescript-eslint/ban-ts-comment */
+│ +// @ts-ignore `.open-next/worker.js` is generated by `opennextjs-cloudflare build`.
+│ +import nextWorker from "./.open-next/worker.js";
+│ +import { isSameOriginRequest } from "./src/server/auth/origin";
+│ +import { createRealtimePrisma, verifyRealtimeCredential } from "./src/server/realtime/auth";
+│ +import {
+│ +  isRealtimeUpgradeRequest,
+│ +  readRealtimeSessionCookie,
+│ +} from "./src/server/realtime/protocol";
+│ +import type { RealtimeEnv } from "./src/server/realtime/types";
+│ +
+│ +export { CallRealtimeHub } from "./src/server/realtime/durable-object";
+│ +
+│ +function noStoreJson(body: unknown, status: number): Response {
+│ +  return new Response(JSON.stringify(body), {
+│ +    status,
+│ +    headers: {
+│ +      "Content-Type": "application/json",
+│ +      "Cache-Control": "no-store, max-age=0",
+│ +      Pragma: "no-cache",
+│ +    },
+│ +  });
+│ +}
+│ +
+│ +async function handleRealtimeUpgrade(request: Request, env: RealtimeEnv): Promise<Response> {
+│ +  if (!isRealtimeUpgradeRequest(request)) {
+│ +    return noStoreJson({ error: "WebSocket upgrade required." }, 426);
+│ +  }
+│ +  if (!isSameOriginRequest(request)) {
+│ +    return noStoreJson({ error: "Request origin not allowed." }, 403);
+│ +  }
+│ +  const cookie = readRealtimeSessionCookie(request);
+│ +  if (!cookie) {
+│ +    return noStoreJson({ error: "Authentication required." }, 401);
+│ +  }
+│ +  const namespace = env.CALL_REALTIME;
+│ +  if (!namespace) {
+│ +    return noStoreJson({ error: "Realtime transport unavailable." }, 503);
+│ +  }
+│ +  const prisma = createRealtimePrisma(env);
+│ +  if (!prisma) {
+│ +    return noStoreJson({ error: "Realtime transport unavailable." }, 503);
+│ +  }
+│ +  let session;
+│ +  try {
+│ +    session = await verifyRealtimeCredential(prisma, env, cookie.token, cookie.salt);
+│ +  } finally {
+│ +    try {
+│ +      await prisma.$disconnect();
+│ +    } catch {
+│ +      // Ignore disconnect cleanup errors.
+│ +    }
+│ +  }
+│ +  if (!session) {
+│ +    return noStoreJson({ error: "Authentication required." }, 401);
+│ +  }
+│ +
+│ +  const stub = namespace.get(namespace.idFromName("calls"));
+│ +  const connectRequest = new Request("https://call-realtime.internal/connect", {
+│ +    method: "GET",
+│ +    headers: {
+│ +      "x-realtime-token": [REDACTED],
+│ +      "x-realtime-salt": cookie.salt,
+│ +    },
+│ +  });
+│ +  return stub.fetch(connectRequest);
+│ +}
+│ +
+│ +export default {
+│ +  async fetch(request: Request, env: RealtimeEnv, ctx: unknown): Promise<Response> {
+│ +    const url = new URL(request.url);
+│ +    if (url.pathname === "/api/realtime") {
+│ +      return handleRealtimeUpgrade(request, env);
+│ +    }
+│ +    const handler = nextWorker as {
+│ +      fetch(request: Request, env: unknown, ctx: unknown): Promise<Response>;
+│ +    };
+│ +    return handler.fetch(request, env, ctx);
+│ … omitted 2 diff line(s) across 1 additional file(s)/section(s)
+│ wrangler.jsonc
+│ @@ -1,9 +1,23 @@
+│  {
+│    "$schema": "node_modules/wrangler/config-schema.json",
+│    "name": "studiocanelle-crm",
+│ -  "main": ".open-next/worker.js",
+│ +  "main": "./worker.ts",
+│    "compatibility_date": "2026-12-20",
+│    "compatibility_flags": ["nodejs_compat"],
+│ +  "durable_objects": {
+│ +    "bindings": [
+│ +      {
+│ +        "name": "CALL_REALTIME",
+│ +        "class_name": "CallRealtimeHub"
+│ +      }
+│ +    ]
+│ +  },
+│ +  "migrations": [
+│ +    {
+│ +      "tag": "v1-call-realtime",
+│ +      "new_sqlite_classes": ["CallRealtimeHub"]
+│ +    }
+│ +  ],
+│    "assets": {
+│      "directory": ".open-next/assets",
+│      "binding": "ASSETS"
+│ src/app/api/calls/route.ts
+│ @@ -1,6 +1,7 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { listCallNotes, publishCallNote } from "@/server/services/calls";
+│ +import { notifyCallInvalidation } from "@/server/realtime/notify";
+│  import { listCallNotesQuerySchema, publishCallNoteSchema } from "@/lib/validation/calls";
+│  import { handleCallsError, queryParamsToObject, readJsonBody } from "./_http";
+│
+│ src/app/api/calls/route.ts
+│ @@ -27,6 +27,7 @@
+│      const body = await readJsonBody(request);
+│      const input = publishCallNoteSchema.parse(body);
+│      const result = await publishCallNote(prisma, { userId: session.userId }, input);
+│ +    await notifyCallInvalidation("note.created");
+│      return jsonNoStore(result, { status: 201 });
+│    } catch (error) {
+│      return handleCallsError(error);
+│ src/app/api/calls/[id]/comments/route.ts
+│ @@ -1,6 +1,7 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { createCallComment, listCallComments } from "@/server/services/calls";
+│ +import { notifyCallInvalidation } from "@/server/realtime/notify";
+│  import { createCommentSchema, listCommentsQuerySchema } from "@/lib/validation/calls";
+│  import { handleCallsError, parseRouteId, queryParamsToObject, readJsonBody } from "../../_http";
+│
+│ src/app/api/calls/[id]/comments/route.ts
+│ @@ -33,6 +33,7 @@
+│      const body = await readJsonBody(request);
+│      const input = createCommentSchema.parse(body);
+│      const result = await createCallComment(prisma, { userId: session.userId }, noteId, input);
+│ +    await notifyCallInvalidation("comment.created");
+│      return jsonNoStore(result, { status: 201 });
+│    } catch (error) {
+│      return handleCallsError(error);
+│ src/app/api/calls/[id]/read/route.ts
+│ @@ -1,6 +1,7 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { markCallNoteRead, markCallNoteUnread } from "@/server/services/calls";
+│ +import { notifyCallInvalidation } from "@/server/realtime/notify";
+│  import { handleCallsError, parseRouteId } from "../../_http";
+│
+│  export const dynamic = "force-dynamic";
+│ src/app/api/calls/[id]/read/route.ts
+│ @@ -16,6 +16,7 @@
+│      const { id } = await context.params;
+│      const noteId = parseRouteId(id);
+│      const result = await markCallNoteRead(prisma, { userId: session.userId }, noteId);
+│ +    await notifyCallInvalidation("read.changed");
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleCallsError(error);
+│ src/app/api/calls/[id]/read/route.ts
+│ @@ -31,6 +31,7 @@
+│      const { id } = await context.params;
+│      const noteId = parseRouteId(id);
+│      const result = await markCallNoteUnread(prisma, { userId: session.userId }, noteId);
+│ +    await notifyCallInvalidation("read.changed");
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleCallsError(error);
+│ src/server/realtime/notify.ts
+│ @@ -34,3 +34,10 @@
+│      return false;
+│    }
+│  }
+│ +
+│ +export async function notifyTrashInvalidation(entityType: string): Promise<boolean> {
+│ +  if (entityType !== "CallLog" && entityType !== "Comment" && entityType !== "Client") {
+│ +    return false;
+│ +  }
+│ +  return notifyCallInvalidation("trash.changed");
+│ +}
+│ src/app/api/trash/soft-delete/route.ts
+│ @@ -1,6 +1,7 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { softDeleteRecord } from "@/server/services/trash";
+│ +import { notifyTrashInvalidation } from "@/server/realtime/notify";
+│  import { trashTargetSchema } from "@/lib/validation/trash";
+│  import { handleTrashError, readJsonBody } from "../_http";
+│
+│ src/app/api/trash/soft-delete/route.ts
+│ @@ -15,6 +15,7 @@
+│      const body = await readJsonBody(request);
+│      const input = trashTargetSchema.parse(body);
+│      const result = await softDeleteRecord(prisma, { userId: session.userId }, input);
+│ +    await notifyTrashInvalidation(result.entityType);
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleTrashError(error);
+│ src/app/api/trash/restore/route.ts
+│ @@ -1,6 +1,7 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│  import { restoreRecord } from "@/server/services/trash";
+│ +import { notifyTrashInvalidation } from "@/server/realtime/notify";
+│  import { trashTargetSchema } from "@/lib/validation/trash";
+│  import { handleTrashError, readJsonBody } from "../_http";
+│
+│ src/app/api/trash/restore/route.ts
+│ @@ -15,6 +15,7 @@
+│      const body = await readJsonBody(request);
+│      const input = trashTargetSchema.parse(body);
+│      const result = await restoreRecord(prisma, { userId: session.userId }, input);
+│ +    await notifyTrashInvalidation(result.entityType);
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleTrashError(error);
+│ src/app/api/trash/permanent-delete/route.ts
+│ @@ -3,6 +3,7 @@
+│  import { permanentlyDeleteRecord } from "@/server/services/trash";
+│  import { permanentDeleteSchema } from "@/lib/validation/trash";
+│  import { resolveAttachmentStorage } from "@/server/storage";
+│ +import { notifyTrashInvalidation } from "@/server/realtime/notify";
+│  import { handleTrashError, readJsonBody } from "../_http";
+│
+│  export const dynamic = "force-dynamic";
+│ src/app/api/trash/permanent-delete/route.ts
+│ @@ -23,6 +23,7 @@
+│        input,
+│        storage ? { storage } : {},
+│      );
+│ +    await notifyTrashInvalidation(result.entityType);
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleTrashError(error);
+│ src/components/calls/CallNotesPanel.tsx
+│ @@ -13,17 +13,19 @@
+│   */
+│  export function CallNotesPanel({
+│    clientId,
+│ +  doNotContact = false,
+│    limit = 5,
+│    title = "Call notes",
+│  }: {
+│    clientId: string;
+│ +  doNotContact?: boolean;
+│    limit?: number;
+│    title?: string;
+│  }) {
+│    const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│    const timeZone = resolveTimeZone(membersPoll.data?.viewer.timezone ?? DEFAULT_CALL_TIMEZONE);
+│    const url = `/api/calls?clientId=${encodeURIComponent(clientId)}&page=1&pageSize=${limit}`;
+│ -  const notes = usePolling<CallNoteList>(url, { intervalMs: 4000 });
+│ +  const notes = usePolling<CallNoteList>(url, { intervalMs: 4000, realtime: true });
+│
+│    return (
+│      <section aria-label={title} className="space-y-3 rounded-lg border p-4">
+│ src/components/calls/CallNotesPanel.tsx
+│ @@ -39,12 +39,18 @@
+│            ) : null}
+│          </div>
+│          <div className="flex flex-wrap gap-2">
+│ -          <Link
+│ -            href={`/calls/new?clientId=${encodeURIComponent(clientId)}`}
+│ -            className="inline-flex min-h-9 items-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90"
+│ -          >
+│ -            Log a call
+│ -          </Link>
+│ +          {doNotContact ? (
+│ +            <span className="inline-flex min-h-9 items-center rounded-md border border-destructive/40 px-3 py-1.5 text-sm font-medium text-destructive">
+│ +              Do not contact — call logging blocked
+│ +            </span>
+│ +          ) : (
+│ +            <Link
+│ +              href={`/calls/new?clientId=${encodeURIComponent(clientId)}`}
+│ +              className="inline-flex min-h-9 items-center rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90"
+│ +            >
+│ +              Log a call
+│ +            </Link>
+│ +          )}
+│            <Link
+│              href={`/calls?clientId=${encodeURIComponent(clientId)}`}
+│              className="inline-flex min-h-9 items-center rounded-md border px-3 py-1.5 text-sm font-medium hover:bg-muted"
+│ src/components/clients/ClientDetailClient.tsx
+│ @@ -561,7 +561,9 @@
+│            </>
+│          ) : null}
+│
+│ -        {tab === "call-notes" ? <CallNotesPanel clientId={client.id} /> : null}
+│ +        {tab === "call-notes" ? (
+│ +          <CallNotesPanel clientId={client.id} doNotContact={client.doNotContact} />
+│ +        ) : null}
+│          {tab === "files" ? <ClientFilesPanel clientId={client.id} /> : null}
+│          {tab === "activity" ? <ClientActivityTab client={client} timeZone={timeZone} /> : null}
+│        </div>
+│ src/components/calls/usePolling.ts
+│ @@ -1,6 +1,7 @@
+│  "use client";
+│
+│  import { useCallback, useEffect, useRef, useState } from "react";
+│ +import { parseCallInvalidationEvent } from "@/server/realtime/protocol";
+│
+│  type PollingState<T> = {
+│    url: string | null;
+│ @@ -36,18 +37,21 @@
+│  }
+│
+│  /**
+│ - * Visible-page polling fallback for approved realtime slice. Polls every few
+│ - * seconds while the tab is visible, pauses on hidden tabs, refreshes on
+│ - * focus/visibility/online/reconnect, keeps previous data while refreshing (no
+│ - * UI jump), cancels on unmount, stops permanently and clears cached protected
+│ - * data on 401/403, and clears deleted records on 404.
+│ + * Visible-page polling fallback plus optional authenticated realtime
+│ + * invalidation. Polls every few seconds while the tab is visible, pauses on
+│ + * hidden tabs, refreshes on focus/visibility/online/reconnect, receives only
+│ + * generic call invalidations over /api/realtime and refetches from the
+│ + * authoritative HTTP API, reconnects with bounded backoff, keeps previous
+│ + * data while refreshing, cancels on unmount, stops permanently and clears
+│ + * cached protected data on 401/403, and clears deleted records on 404.
+│   */
+│  export function usePolling<T>(
+│    url: string | null,
+│ -  options: { intervalMs?: number; enabled?: boolean } = {},
+│ +  options: { intervalMs?: number; enabled?: boolean; realtime?: boolean } = {},
+│  ): PollingResult<T> {
+│    const intervalMs = options.intervalMs ?? 4000;
+│    const enabled = options.enabled ?? true;
+│ +  const realtime = options.realtime ?? false;
+│    const [state, setState] = useState<PollingState<T>>({
+│      url: null,
+│      data: null,
+│ @@ -67,11 +71,37 @@
+│      let inFlight = false;
+│      let controller: AbortController | null = null;
+│      let timer: number | null = null;
+│ +    let socket: WebSocket | null = null;
+│ +    let reconnectTimer: number | null = null;
+│ +    let reconnectAttempt = 0;
+│
+│      const clearTimer = () => {
+│        if (timer !== null) {
+│          window.clearTimeout(timer);
+│          timer = null;
+│ +      }
+│ +    };
+│ +
+│ +    const clearReconnect = () => {
+│ +      if (reconnectTimer !== null) {
+│ +        window.clearTimeout(reconnectTimer);
+│ +        reconnectTimer = null;
+│ +      }
+│ +    };
+│ +
+│ +    const closeSocket = () => {
+│ +      clearReconnect();
+│ +      const current = socket;
+│ +      socket = null;
+│ +      if (!current) return;
+│ +      current.onopen = null;
+│ +      current.onmessage = null;
+│ +      current.onerror = null;
+│ +      current.onclose = null;
+│ +      try {
+│ +        current.close();
+│ +      } catch {
+│ +        // Socket already closed.
+│        }
+│      };
+│
+│ @@ -84,6 +114,63 @@
+│          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+│          void run(true);
+│        }, intervalMs);
+│ +    };
+│ … omitted 116 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/calls/CallsListClient.tsx
+│ @@ -36,7 +36,7 @@
+│    if (clientId) params.set("clientId", clientId);
+│    if (unseen) params.set("unseen", "true");
+│    const listUrl = `/api/calls?${params.toString()}`;
+│ -  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000 });
+│ +  const list = usePolling<CallNoteList>(listUrl, { intervalMs: 4000, realtime: true });
+│
+│    useEffect(() => {
+│      const next = new URLSearchParams();
+│ src/components/calls/CallNoteDetailClient.tsx
+│ @@ -43,10 +43,11 @@
+│    const notePoll = usePolling<{ note: CallNote }>(`/api/calls/${encodeURIComponent(noteId)}`, {
+│      intervalMs: 4000,
+│      enabled: !noteTrashed,
+│ +    realtime: true,
+│    });
+│    const commentsPoll = usePolling<CallCommentList>(
+│      `/api/calls/${encodeURIComponent(noteId)}/comments?page=1&pageSize=50`,
+│ -    { intervalMs: 4000, enabled: !noteTrashed },
+│ +    { intervalMs: 4000, enabled: !noteTrashed, realtime: true },
+│    );
+│    const membersPoll = usePolling<CallMembers>("/api/calls/members", { intervalMs: 30000 });
+│
+│ tests/unit/calls-realtime.test.ts
+│ @@ -0,0 +1,81 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  buildCallInvalidationEvent,
+│ +  CALL_INVALIDATION_EVENT,
+│ +  isRealtimeUpgradeRequest,
+│ +  parseCallInvalidationEvent,
+│ +  readRealtimeSessionCookie,
+│ +} from "@/server/realtime/protocol";
+│ +
+│ +describe("call realtime protocol", () => {
+│ +  it("emits only a generic invalidation event with no record data or secrets", () => {
+│ +    const raw = buildCallInvalidationEvent();
+│ +    expect(raw).toBe(JSON.stringify(CALL_INVALIDATION_EVENT));
+│ +    expect(JSON.parse(raw)).toEqual({ type: "invalidate", scope: "calls" });
+│ +    expect(Object.keys(JSON.parse(raw) as object).sort()).toEqual(["scope", "type"]);
+│ +  });
+│ +
+│ +  it("rejects events carrying extra fields or other scopes", () => {
+│ +    expect(parseCallInvalidationEvent('{"type":"invalidate","scope":"calls"}')).toEqual({
+│ +      type: "invalidate",
+│ +      scope: "calls",
+│ +    });
+│ +    expect(parseCallInvalidationEvent('{"type":"invalidate","scope":"clients"}')).toBeNull();
+│ +    expect(
+│ +      parseCallInvalidationEvent(
+│ +        '{"type":"invalidate","scope":"calls","discussion":"private note"}',
+│ +      ),
+│ +    ).toBeNull();
+│ +    expect(parseCallInvalidationEvent("not-json")).toBeNull();
+│ +    expect(parseCallInvalidationEvent("[]")).toBeNull();
+│ +  });
+│ +
+│ +  it("requires a GET WebSocket upgrade request", () => {
+│ +    expect(
+│ +      isRealtimeUpgradeRequest(
+│ +        new Request("https://crm.test/api/realtime", {
+│ +          headers: { Upgrade: "WebSocket" },
+│ +        }),
+│ +      ),
+│ +    ).toBe(true);
+│ +    expect(isRealtimeUpgradeRequest(new Request("https://crm.test/api/realtime"))).toBe(false);
+│ +    expect(
+│ +      isRealtimeUpgradeRequest(
+│ +        new Request("https://crm.test/api/realtime", {
+│ +          method: "POST",
+│ +          headers: { Upgrade: "websocket" },
+│ +        }),
+│ +      ),
+│ +    ).toBe(false);
+│ +  });
+│ +
+│ +  it("reads either session cookie and preserves its name as the JWT salt", () => {
+│ +    expect(
+│ +      readRealtimeSessionCookie(
+│ +        new Request("https://crm.test/api/realtime", {
+│ +          headers: { cookie: "other=1; authjs.session-token=[REDACTED]" },
+│ +        }),
+│ +      ),
+│ +    ).toEqual({ token: "[REDACTED]", salt: "authjs.session-token" });
+│ +    expect(
+│ +      readRealtimeSessionCookie(
+│ +        new Request("https://crm.test/api/realtime", {
+│ +          headers: {
+│ +            cookie: "authjs.session-token=old; __Secure-authjs.session-token=[REDACTED]",
+│ +          },
+│ +        }),
+│ +      ),
+│ +    ).toEqual({
+│ +      token: "[REDACTED]",
+│ +      salt: "__Secure-authjs.session-token",
+│ +    });
+│ +    expect(
+│ +      readRealtimeSessionCookie(
+│ +        new Request("https://crm.test/api/realtime", {
+│ +          headers: { cookie: "authjs.session-token=; other=value" },
+│ +        }),
+│ +      ),
+│ +    ).toBeNull();
+│ … omitted 3 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/smoke/local-workerd.ts
+│ @@ -28,7 +28,8 @@
+│  import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+│  import { randomBytes, randomUUID } from "node:crypto";
+│  import { existsSync, mkdtempSync, rmSync } from "node:fs";
+│ -import { createServer } from "node:net";
+│ +import { request as httpRequest } from "node:http";
+│ +import { createServer, type Socket } from "node:net";
+│  import { tmpdir } from "node:os";
+│  import path from "node:path";
+│  import { config as loadEnv } from "dotenv";
+│ scripts/smoke/local-workerd.ts
+│ @@ -83,6 +83,190 @@
+│    });
+│  }
+│
+│ +type SocketCloseResult = { code: number; reason: string };
+│ +
+│ +type TestWebSocket = {
+│ +  waitForMessage: (timeoutMs?: number) => Promise<string>;
+│ +  waitForClose: (timeoutMs?: number) => Promise<SocketCloseResult>;
+│ +  destroy: () => void;
+│ +};
+│ +
+│ +type MessageWaiter = {
+│ +  resolve: (value: string) => void;
+│ +  reject: (error: Error) => void;
+│ +  timer: ReturnType<typeof setTimeout>;
+│ +};
+│ +
+│ +type CloseWaiter = {
+│ +  resolve: (value: SocketCloseResult) => void;
+│ +  timer: ReturnType<typeof setTimeout>;
+│ +};
+│ +
+│ +function createTestWebSocket(socket: Socket, head: Buffer): TestWebSocket {
+│ +  let buffer = Buffer.from(head);
+│ +  const messages: string[] = [];
+│ +  const messageWaiters: MessageWaiter[] = [];
+│ +  const closeWaiters: CloseWaiter[] = [];
+│ +  let closeResult: SocketCloseResult | null = null;
+│ +
+│ +  const settleClose = (result: SocketCloseResult) => {
+│ +    if (closeResult) return;
+│ +    closeResult = result;
+│ +    for (const waiter of closeWaiters.splice(0)) {
+│ +      clearTimeout(waiter.timer);
+│ +      waiter.resolve(result);
+│ +    }
+│ +    for (const waiter of messageWaiters.splice(0)) {
+│ +      clearTimeout(waiter.timer);
+│ +      waiter.reject(new Error(`WebSocket closed (${result.code}) before message`));
+│ +    }
+│ +  };
+│ +
+│ +  const deliverMessage = (value: string) => {
+│ +    const waiter = messageWaiters.shift();
+│ +    if (waiter) {
+│ +      clearTimeout(waiter.timer);
+│ +      waiter.resolve(value);
+│ +      return;
+│ +    }
+│ +    messages.push(value);
+│ +  };
+│ +
+│ +  const parseFrames = () => {
+│ +    while (buffer.length >= 2) {
+│ +      const first = buffer[0]!;
+│ +      const second = buffer[1]!;
+│ +      const opcode = first & 0x0f;
+│ +      const masked = (second & 0x80) !== 0;
+│ +      let length = second & 0x7f;
+│ +      let offset = 2;
+│ +      if (length === 126) {
+│ +        if (buffer.length < 4) return;
+│ +        length = buffer.readUInt16BE(2);
+│ +        offset = 4;
+│ +      } else if (length === 127) {
+│ +        if (buffer.length < 10) return;
+│ +        length = Number(buffer.readBigUInt64BE(2));
+│ +        offset = 10;
+│ +      }
+│ +      if (masked) offset += 4;
+│ +      if (buffer.length < offset + length) return;
+│ +      let payload = buffer.subarray(offset, offset + length);
+│ +      if (masked) {
+│ +        const mask = buffer.subarray(offset - 4, offset);
+│ +        payload = Buffer.from(payload.map((byte, index) => byte ^ (mask[index % 4] ?? 0)));
+│ +      }
+│ +      buffer = buffer.subarray(offset + length);
+│ +      if (opcode === 0x1) {
+│ … omitted 112 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/smoke/local-workerd.ts
+│ @@ -154,7 +154,7 @@
+│        let payload = buffer.subarray(offset, offset + length);
+│        if (masked) {
+│          const mask = buffer.subarray(offset - 4, offset);
+│ -        payload = Buffer.from(payload.map((byte, index) => byte ^ (mask[index % 4] ?? 0)));
+│ +        payload = Buffer.from(payload.map((byte: number, index: number) => byte ^ (mask[index % 4] ?? 0)));
+│        }
+│        buffer = buffer.subarray(offset + length);
+│        if (opcode === 0x1) {
+│ scripts/smoke/local-workerd.ts
+│ @@ -304,6 +304,7 @@
+│    const runId = randomUUID();
+│    const marker = `SMOKE ${runId.slice(0, 8)}`;
+│    const email = `smoke-${runId}@example.test`;
+│ +  const emailB = `smoke-rt-${runId}@example.test`;
+│    const syntheticPassword = [REDACTED]"base64url")}9!aA`;
+│    const syntheticIp = `smoke-ip-${runId}`;
+│    const authSecret = [REDACTED]"hex");
+│ @@ -311,6 +312,7 @@
+│    // Per-run, test-only rate-limit keys (hashed exactly as the auth service does).
+│    const rateKeys = [
+│      await hashRateLimitKey("sign-in-email", email),
+│ +    await hashRateLimitKey("sign-in-email", emailB),
+│      await hashRateLimitKey("sign-in-ip", syntheticIp),
+│    ];
+│
+│ scripts/smoke/local-workerd.ts
+│ @@ -336,7 +336,10 @@
+│    let persistDir: string | undefined;
+│    let serverOutput = "";
+│    let userId: string | undefined;
+│ +  let userIdB: string | undefined;
+│    const trackedClientIds: string[] = [];
+│ +  const trackedCallLogIds: string[] = [];
+│ +  const trackedCommentIds: string[] = [];
+│    let primaryError: unknown;
+│    let cleanupError: unknown;
+│
+│ scripts/smoke/local-workerd.ts
+│ @@ -520,6 +520,22 @@
+│        return { status: response.status, body, setCookies: response.headers.getSetCookie() };
+│      };
+│
+│ +    const signInCookie = async (signInEmail: string): Promise<string> => {
+│ +      const response = await api("/api/auth/sign-in", {
+│ +        method: "POST",
+│ +        body: { email: signInEmail, password: [REDACTED] },
+│ +      });
+│ +      assert(
+│ +        response.status === 200 && response.body.ok === true,
+│ +        `secondary synthetic sign-in returned ${response.status}`,
+│ +      );
+│ +      const cookie = response.setCookies.find((value) =>
+│ +        /^(?:__Secure-)?authjs\.session-token=[REDACTED],
+│ +      );
+│ +      assert(cookie, "secondary synthetic sign-in did not set a session cookie");
+│ +      return cookie.split(";")[0] ?? "";
+│ +    };
+│ +
+│      // 5. Sign-in, cookie flags, session verification.
+│      const signIn = await api("/api/auth/sign-in", {
+│        method: "POST",
+│ scripts/smoke/local-workerd.ts
+│ @@ -728,7 +728,282 @@
+│        `PASS concurrent client codes (${parallelCount} parallel creates, ${parallelCount} unique codes)\n`,
+│      );
+│
+│ -    // 10. Sign-out revokes the stored session; replayed cookie is rejected.
+│ +    // 10. Authenticated Durable Object realtime transport over local workerd.
+│ +    const userB = await prisma.user.create({
+│ +      data: {
+│ +        email: emailB,
+│ +        name: "Synthetic Local Smoke Realtime",
+│ +        role: "ADMIN",
+│ +        state: "ACTIVE",
+│ +        passwordHash: await hashPassword(syntheticPassword),
+│ +        activatedAt: new Date(),
+│ +      },
+│ +    });
+│ +    userIdB = userB.id;
+│ +    const cookieB = await signInCookie(emailB);
+│ +
+│ +    const contact = await prisma.contact.create({
+│ +      data: {
+│ +        clientId,
+│ +        name: "Synthetic Realtime Contact",
+│ +        phone: "+91 90000 00001",
+│ +        normalizedPhone: "919000000001",
+│ +      },
+│ +    });
+│ +
+│ +    let clientVersion = 1;
+│ +    const publishNote = async (
+│ +      discussion: string,
+│ +    ): Promise<{ noteId: string; version: number }> => {
+│ +      const response = await api("/api/calls", {
+│ +        method: "POST",
+│ +        cookie: cookieHeader,
+│ +        body: {
+│ +          clientId,
+│ +          contactId: contact.id,
+│ +          expectedClientVersion: clientVersion,
+│ +          calledAt: new Date().toISOString(),
+│ +          outcome: "INTERESTED",
+│ +          discussion,
+│ +          nextAction: "Synthetic realtime follow-up",
+│ +          nextActionAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+│ +        },
+│ +      });
+│ +      assert(
+│ +        response.status === 201,
+│ +        `call publication returned ${response.status} (code ${String(response.body.code ?? "unknown")})`,
+│ +      );
+│ +      const note = (response.body.note ?? {}) as Record<string, unknown>;
+│ +      const noteId = String(note.id ?? "");
+│ +      assert(noteId, "published call note has no id");
+│ +      trackedCallLogIds.push(noteId);
+│ +      const client = (response.body.client ?? {}) as Record<string, unknown>;
+│ +      const nextVersion = Number(client.version);
+│ +      assert(Number.isInteger(nextVersion), "call publication did not return client version");
+│ +      clientVersion = nextVersion;
+│ +      return { noteId, version: Number(note.version ?? 0) };
+│ +    };
+│ +
+│ +    const addComment = async (noteId: string, bodyText: string): Promise<string> => {
+│ +      const response = await api(`/api/calls/${encodeURIComponent(noteId)}/comments`, {
+│ +        method: "POST",
+│ +        cookie: cookieHeader,
+│ +        body: { body: bodyText },
+│ +      });
+│ +      assert(
+│ +        response.status === 201,
+│ +        `comment create returned ${response.status} (code ${String(response.body.code ?? "unknown")})`,
+│ +      );
+│ +      const comment = (response.body.comment ?? {}) as Record<string, unknown>;
+│ +      const commentId = String(comment.id ?? "");
+│ +      assert(commentId, "created comment has no id");
+│ +      trackedCommentIds.push(commentId);
+│ +      return commentId;
+│ +    };
+│ +
+│ +    const connectRealtime = async (
+│ … omitted 205 diff line(s) across 1 additional file(s)/section(s)
+│ scripts/smoke/local-workerd.ts
+│ @@ -1045,7 +1045,10 @@
+│      if (prisma) {
+│        try {
+│          assertSafeTestDatabaseUrl(testDbUrl);
+│ -        if (userId) {
+│ +        const syntheticUserIds = [userId, userIdB].filter(
+│ +          (value): value is string => Boolean(value),
+│ +        );
+│ +        if (syntheticUserIds.length > 0) {
+│            const db = prisma;
+│            const markerClients = await db.client.findMany({
+│              where: { OR: [{ id: { in: trackedClientIds } }, { brandName: { startsWith: marker } }] },
+│ @@ -1059,39 +1062,126 @@
+│                })
+│              : [];
+│            const contactIds = contacts.map((row) => row.id);
+│ -          if (clientIds.length) {
+│ +          const callLogs = await db.callLog.findMany({
+│ +            where: {
+│ +              OR: [
+│ +                { id: { in: trackedCallLogIds } },
+│ +                ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+│ +                { authorId: { in: syntheticUserIds } },
+│ +              ],
+│ +            },
+│ +            select: { id: true },
+│ +          });
+│ +          const callLogIds = [...new Set([...trackedCallLogIds, ...callLogs.map((row) => row.id)])];
+│ +          const comments = await db.comment.findMany({
+│ +            where: {
+│ +              OR: [
+│ +                { id: { in: trackedCommentIds } },
+│ +                ...(callLogIds.length ? [{ callLogId: { in: callLogIds } }] : []),
+│ +                { authorId: { in: syntheticUserIds } },
+│ +              ],
+│ +            },
+│ +            select: { id: true },
+│ +          });
+│ +          const commentIds = [...new Set([...trackedCommentIds, ...comments.map((row) => row.id)])];
+│ +
+│ +          // FK-safe cleanup: realtime call logs/comments/reads before contacts,
+│ +          // clients and users; exact synthetic IDs/filters only.
+│ +          if (commentIds.length > 0 || syntheticUserIds.length > 0) {
+│ +            await db.mention.deleteMany({
+│ +              where: {
+│ +                OR: [
+│ +                  ...(commentIds.length ? [{ commentId: { in: commentIds } }] : []),
+│ +                  { userId: { in: syntheticUserIds } },
+│ +                ],
+│ +              },
+│ +            });
+│ +          }
+│ +          if (commentIds.length > 0) {
+│ +            await db.comment.deleteMany({ where: { id: { in: commentIds } } });
+│ +          }
+│ +          if (callLogIds.length > 0 || syntheticUserIds.length > 0) {
+│ +            await db.noteRead.deleteMany({
+│ +              where: {
+│ +                OR: [
+│ +                  ...(callLogIds.length ? [{ callLogId: { in: callLogIds } }] : []),
+│ +                  { userId: { in: syntheticUserIds } },
+│ +                ],
+│ +              },
+│ +            });
+│ +          }
+│ +          if (callLogIds.length > 0) {
+│ +            await db.callLog.deleteMany({ where: { id: { in: callLogIds } } });
+│ +          }
+│ +          if (clientIds.length > 0 || syntheticUserIds.length > 0) {
+│ +            await db.callDraft.deleteMany({
+│ +              where: {
+│ +                OR: [
+│ +                  ...(clientIds.length ? [{ clientId: { in: clientIds } }] : []),
+│ +                  { authorId: { in: syntheticUserIds } },
+│ +                ],
+│ +              },
+│ +            });
+│ +          }
+│ +          if (clientIds.length > 0) {
+│ … omitted 86 diff line(s) across 1 additional file(s)/section(s)
+│ worker.ts
+│ @@ -66,7 +66,7 @@
+│    return stub.fetch(connectRequest);
+│  }
+│
+│ -export default {
+│ +const worker = {
+│    async fetch(request: Request, env: RealtimeEnv, ctx: unknown): Promise<Response> {
+│      const url = new URL(request.url);
+│      if (url.pathname === "/api/realtime") {
+│ @@ -78,3 +78,5 @@
+│      return handler.fetch(request, env, ctx);
+│    },
+│  };
+│ +
+│ +export default worker;
+│ scripts/smoke/local-workerd.ts
+│ @@ -1029,6 +1029,7 @@
+│      process.stdout.write("PASS sign-out revokes session (replayed cookie 401; stored session revoked)\n");
+│    } catch (error) {
+│      primaryError = error;
+│ +    if (serverOutput.trim()) process.stderr.write(`${tail(serverOutput)}\n`);
+│    } finally {
+│      try {
+│        await stopOwnServer();
+│ worker.ts
+│ @@ -59,6 +59,7 @@
+│    const connectRequest = new Request("https://call-realtime.internal/connect", {
+│      method: "GET",
+│      headers: {
+│ +      Upgrade: "websocket",
+│        "x-realtime-token": [REDACTED],
+│        "x-realtime-salt": cookie.salt,
+│      },
+│ src/server/realtime/durable-object.ts
+│ @@ -142,17 +142,6 @@
+│      return noStoreJson({ ok: true });
+│    }
+│
+│ -  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+│ -    // Clients only receive generic invalidations; ignore client payloads.
+│ -    if (typeof message === "string" && message === "ping") {
+│ -      try {
+│ -        socket.send("pong");
+│ -      } catch {
+│ -        // Ignore send failure; close handling cleans up.
+│ -      }
+│ -    }
+│ -  }
+│ -
+│    async webSocketClose(socket: WebSocket, code: number, reason: string): Promise<void> {
+│      if (code >= 1000 && code < 5000 && ![1004, 1005, 1006, 1015].includes(code)) {
+│        safeClose(socket, code, reason);
+Implemented authenticated Durable Object WebSocket realtime transport, post-commit call invalidation, client reconnect/refetch integration, and DNC call-link suppression.
+
+Changed/new files:
+- `worker.ts` — OpenNext custom worker entrypoint; intercepts same-origin `GET /api/realtime` WebSocket upgrades, validates session cookie + fresh hashed MySQL session / active ADMIN via JWT+DB, forwards only authorized upgrades to DO.
+- `wrangler.jsonc` — custom worker `main`, `CALL_REALTIME` Durable Object binding and SQLite-backed migration entry.
+- `src/server/realtime/protocol.ts` — strict generic invalidation payload (`{"type":"invalidate","scope":"calls"}`), parser, upgrade check, dual session-cookie reader.
+- `src/server/realtime/auth.ts` — short-lived Prisma client from Hyperdrive/DATABASE_URL and fresh session verification.
+- `src/server/realtime/durable-object.ts` — hibernatable WebSocket hub; stores session token only in server-side socket attachments; re-verifies JWT expiry, hashed session row, revocation, expiry and active ADMIN before every broadcast; closes unauthorized sockets with 4401.
+- `src/server/realtime/notify.ts` — best-effort post-commit notifier; no-op outside Worker.
+- `src/server/realtime/types.ts`, `cloudflare.d.ts` — Worker/DO typings.
+- Call routes (`/api/calls`, `/[id]/comments`, `/[id]/read`) and Trash routes (`soft-delete`, `restore`, `permanent-delete`) — post-commit invalidation for call relevant mutations.
+- `src/components/calls/usePolling.ts` — optional realtime socket subscription with generic-event refetch, reconnect backoff, refetch on open to recover missed updates, hidden-tab socket close/poll pause, 4401/4403 API check, existing 401/403 cache clearing and 404 handling preserved.
+- `CallsListClient.tsx`, `CallNotesPanel.tsx`, `CallNoteDetailClient.tsx` — enable realtime; `CallNotesPanel` now suppresses the `Log a call` link and shows blocked text when DNC; `ClientDetailClient.tsx` passes `client.doNotContact`.
+- `tests/unit/calls-realtime.test.ts` — protocol/cookie/upgrade unit tests.
+- `scripts/smoke/local-workerd.ts` — real local workerd WebSocket checks with two synthetic users, unauthorized upgrades, post-commit note/comment/read/trash invalidation, revocation, session expiry, inactive membership, reconnect/missed-update recovery, FK-safe exact cleanup.
+
+Verification actually run:
+- `vitest` unit `/calls-realtime.test.ts` + `/calls-format.test.ts` — 9 passed (4 realtime + 5 format).
+- Integration `tests/integration/calls.test.ts` + `trash.test.ts` — 27 passed.
+- `pnpm exec playwright test tests/e2e/calls.spec.ts` — 4 passed including two-user mobile polling fallback.
+- `pnpm exec tsx scripts/smoke/local-workerd.ts` with full OpenNext build and again `--skip-build` — all PASS through real local workerd, including two sockets, 401/403/426 unauthorized upgrade checks, revocation/expiry/inactive socket closure, missed-update reconnect, Trash route invalidation, sign-out revocation, and exact fixture cleanup (7 clients, 2 users, call logs/comments, sessions, rate keys).
+- `pnpm run typecheck` — passed.
+- Scoped ESLint — 0 errors, 1 pre-existing exhaustive-deps warning.
+
+LANE NOTES:
+- Endpoint is `/api/realtime`; wire messages are exclusively generic invalidation events, with no IDs, note content, user data, or cookies. DB remains authoritative; clients refetch on events, reconnect, visibility/focus/online, and polling fallback.
+- Revocation/expiry/inactive membership is revalidated before broadcasts, so unauthorized sockets close on the next broadcast; reconnect with revoked/invalid cookies is rejected at upgrade (401).
+- Smoke requires the documented guarded password-protected local `_test` DB URL; each run used a temporary local MySQL test user limited to `studiocanelle_test`, dropped on exit. No credentials logged or committed.
+- No commit/push/deploy, no external Cloudflare resources, no client/storage lane edits, `dream_build.md` unchanged.
+
+⚠️ File-mutation verifier: 1 file edit(s) FAILED this turn despite any wording above that may suggest otherwise. Run `git status` or `read_file` to confirm what actually landed.
+  • `/Users/rishitsingh/Coding/studiocanelle-crm/scripts/smoke/local-workerd.ts` — [patch] Failed to read file: `/Users/rishitsingh/Coding/studiocanelle-crm/scripts/smoke/local-workerd.ts`
+
+session_id: local-54f3da9b96d9f6b874f46cfc15fdc8c81817a3be605580626cd48c703170ca8a
+EXIT=0

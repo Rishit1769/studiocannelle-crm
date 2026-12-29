@@ -1,0 +1,1976 @@
+FORCE lane workspace fresh session (new lane)
+│ src/server/services/workspace/shared.ts
+│ @@ -0,0 +1,243 @@
+│ +import { z } from "zod";
+│ +import type { AuthDb } from "@/server/auth/session";
+│ +import { isValidTimeZone, resolveTimeZone } from "@/lib/validation/clients";
+│ +
+│ +// Runtime (Cloudflare) and Node runner Prisma clients share the schema but
+│ +// have nominally different generated types. Workspace services accept both,
+│ +// matching the other service boundaries.
+│ +export type WorkspaceDb = AuthDb;
+│ +
+│ +export type WorkspaceActor = { userId: string };
+│ +
+│ +export class WorkspaceServiceError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly details?: Record<string, unknown>;
+│ +  constructor(
+│ +    status: number,
+│ +    code: string,
+│ +    message: string,
+│ +    details?: Record<string, unknown>,
+│ +  ) {
+│ +    super(message);
+│ +    this.name = "WorkspaceServiceError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.details = details;
+│ +  }
+│ +}
+│ +
+│ +export const SEARCH_MIN_QUERY = 2;
+│ +export const SEARCH_MAX_QUERY = 100;
+│ +export const SEARCH_CLIENT_LIMIT = 10;
+│ +export const SEARCH_CALL_LIMIT = 10;
+│ +export const SEARCH_MAX_RESULTS = SEARCH_CLIENT_LIMIT + SEARCH_CALL_LIMIT;
+│ +export const SNIPPET_MAX_LENGTH = 140;
+│ +
+│ +export const searchQuerySchema = z.object({
+│ +  q: z
+│ +    .string()
+│ +    .trim()
+│ +    .min(SEARCH_MIN_QUERY, `Search needs at least ${SEARCH_MIN_QUERY} characters.`)
+│ +    .max(SEARCH_MAX_QUERY, `Search is limited to ${SEARCH_MAX_QUERY} characters.`),
+│ +});
+│ +
+│ +export type SearchQuery = z.infer<typeof searchQuerySchema>;
+│ +
+│ +export const WORKSPACE_PLAYBOOK_KEY = "workspace.call-playbook";
+│ +export const INTRO_SCRIPT_MAX_LENGTH = 8000;
+│ +export const CHECKLIST_MAX_ITEMS = 30;
+│ +export const CHECKLIST_ITEM_MAX_LENGTH = 300;
+│ +
+│ +export const DEFAULT_INTRO_CALL_SCRIPT = [
+│ +  "Thanks for taking the time to speak with Studio. Is now still a good moment?",
+│ +  "What prompted you to reach out, and what are you hoping to achieve?",
+│ +  "Who else is involved in shaping or approving this work?",
+│ +  "What timeline are you working towards, and what has been tried before?",
+│ +  "If we are a good fit, what would the next step look like for you?",
+│ +].join("\n");
+│ +
+│ +export const DEFAULT_DISCOVERY_CHECKLIST = [
+│ +  "Confirm the decision-makers and how approvals work.",
+│ +  "Understand the core business goal and success measures.",
+│ +  "Clarify scope, deliverables and any existing brand assets.",
+│ +  "Capture indicative budget range and timeline.",
+│ +  "Agree the next action, owner and date before ending the call.",
+│ +];
+│ +
+│ +export const discoveryChecklistItemSchema = z
+│ +  .string()
+│ +  .trim()
+│ +  .min(1, "Checklist items cannot be empty.")
+│ +  .max(CHECKLIST_ITEM_MAX_LENGTH, `Checklist items are limited to ${CHECKLIST_ITEM_MAX_LENGTH} characters.`);
+│ +
+│ +export const updateWorkspaceSettingsSchema = z
+│ +  .object({
+│ +    expectedVersion: z.number().int().min(0),
+│ +    introCallScript: z
+│ +      .string()
+│ … omitted 165 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/workspace/search.ts
+│ @@ -0,0 +1,228 @@
+│ +import { normalizeEmail, normalizePhone } from "@/lib/validation/clients";
+│ +import {
+│ +  SEARCH_CALL_LIMIT,
+│ +  SEARCH_CLIENT_LIMIT,
+│ +  SEARCH_MAX_RESULTS,
+│ +  buildSnippet,
+│ +  callOutcomeLabel,
+│ +  clientStageLabel,
+│ +  searchQuerySchema,
+│ +  toIso,
+│ +  type SearchQuery,
+│ +  type WorkspaceActor,
+│ +  type WorkspaceDb,
+│ +} from "./shared";
+│ +
+│ +export type WorkspaceSearchResult = {
+│ +  type: "client" | "call";
+│ +  id: string;
+│ +  title: string;
+│ +  subtitle: string | null;
+│ +  snippet: string | null;
+│ +  href: string;
+│ +};
+│ +
+│ +export type WorkspaceSearchResponse = {
+│ +  query: string;
+│ +  results: WorkspaceSearchResult[];
+│ +  counts: { clients: number; calls: number; total: number };
+│ +  truncated: boolean;
+│ +  limits: { clients: number; calls: number; total: number };
+│ +};
+│ +
+│ +type ClientSearchRow = {
+│ +  id: string;
+│ +  clientCode: string;
+│ +  brandName: string;
+│ +  stage: string;
+│ +  owner: { name: string };
+│ +  contacts: Array<{ name: string; email: string | null; phone: string | null }>;
+│ +};
+│ +
+│ +type CallSearchRow = {
+│ +  id: string;
+│ +  clientId: string;
+│ +  calledAt: Date;
+│ +  outcome: string;
+│ +  businessInfo: string | null;
+│ +  discussion: string | null;
+│ +  needs: string | null;
+│ +  budgetTimeline: string | null;
+│ +  objections: string | null;
+│ +  nextAction: string | null;
+│ +  client: { id: string; clientCode: string; brandName: string };
+│ +  contact: { name: string; deletedAt: Date | null } | null;
+│ +};
+│ +
+│ +function normalizeQuery(input: string | SearchQuery): SearchQuery {
+│ +  const raw = typeof input === "string" ? { q: input } : input;
+│ +  return searchQuerySchema.parse(raw);
+│ +}
+│ +
+│ +function contactMatchesQuery(
+│ +  contact: { name: string; email: string | null; phone: string | null },
+│ +  query: { lower: string; digits: string; email: string },
+│ +): boolean {
+│ +  const name = contact.name.toLowerCase();
+│ +  if (name.includes(query.lower)) return true;
+│ +  if (contact.email) {
+│ +    const email = contact.email.toLowerCase();
+│ +    if (email.includes(query.lower) || (query.email && email.includes(query.email))) return true;
+│ +  }
+│ +  if (contact.phone) {
+│ +    const phone = contact.phone.toLowerCase();
+│ +    const digits = normalizePhone(contact.phone);
+│ +    if (phone.includes(query.lower)) return true;
+│ +    if (query.digits.length >= 2 && digits.includes(query.digits)) return true;
+│ +  }
+│ +  return false;
+│ … omitted 150 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/workspace/home.ts
+│ @@ -0,0 +1,247 @@
+│ +import { CLIENT_STAGES, getCalendarDayBounds } from "@/lib/validation/clients";
+│ +import {
+│ +  canonicalTimeZone,
+│ +  clientFilterHref,
+│ +  clientStageLabel,
+│ +  toIso,
+│ +  type WorkspaceActor,
+│ +  type WorkspaceDb,
+│ +} from "./shared";
+│ +
+│ +export type HomeScope = "shared" | "mine";
+│ +
+│ +export type HomeFollowUpItem = {
+│ +  id: string;
+│ +  clientCode: string;
+│ +  brandName: string;
+│ +  stage: string;
+│ +  nextAction: string | null;
+│ +  nextActionAt: string | null;
+│ +  ownerName: string;
+│ +};
+│ +
+│ +export type HomeActivityItem = {
+│ +  id: string;
+│ +  action: string;
+│ +  entityType: string;
+│ +  entityId: string;
+│ +  actorName: string | null;
+│ +  createdAt: string;
+│ +  href: string | null;
+│ +};
+│ +
+│ +export type HomeOverview = {
+│ +  generatedAt: string;
+│ +  timeZone: string;
+│ +  scope: HomeScope;
+│ +  counts: {
+│ +    followUpsToday: number;
+│ +    overdue: number;
+│ +    openLeads: number;
+│ +    unreadCallNotes: number;
+│ +    needsTeamInput: number;
+│ +  };
+│ +  links: {
+│ +    today: string;
+│ +    overdue: string;
+│ +    openLeads: string;
+│ +    unreadCallNotes: string;
+│ +    needsTeamInput: string;
+│ +  };
+│ +  todayItems: HomeFollowUpItem[];
+│ +  overdueItems: HomeFollowUpItem[];
+│ +  stageSnapshot: Array<{
+│ +    stage: string;
+│ +    label: string;
+│ +    count: number;
+│ +    href: string;
+│ +  }>;
+│ +  recentActivity: HomeActivityItem[];
+│ +};
+│ +
+│ +const OPEN_STAGE_FILTER = { notIn: ["WON", "LOST"] };
+│ +
+│ +const ACTIVITY_ENTITY_TYPES = ["Client", "Contact", "CallLog", "Comment"];
+│ +
+│ +function mapFollowUp(row: {
+│ +  id: string;
+│ +  clientCode: string;
+│ +  brandName: string;
+│ +  stage: string;
+│ +  nextAction: string | null;
+│ +  nextActionAt: Date | null;
+│ +  owner: { name: string };
+│ +}): HomeFollowUpItem {
+│ +  return {
+│ +    id: row.id,
+│ +    clientCode: row.clientCode,
+│ +    brandName: row.brandName,
+│ … omitted 169 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/workspace/settings.ts
+│ @@ -0,0 +1,295 @@
+│ +import {
+│ +  WORKSPACE_PLAYBOOK_KEY,
+│ +  WorkspaceServiceError,
+│ +  defaultWorkspacePlaybook,
+│ +  normalizePlaybook,
+│ +  parseWorkspacePlaybook,
+│ +  toIso,
+│ +  type UpdateTimezoneInput,
+│ +  type UpdateWorkspaceSettingsInput,
+│ +  type WorkspaceActor,
+│ +  type WorkspaceDb,
+│ +  type WorkspacePlaybook,
+│ +} from "./shared";
+│ +
+│ +export type WorkspaceMemberSummary = {
+│ +  id: string;
+│ +  name: string;
+│ +  email: string;
+│ +  role: string;
+│ +  state: string;
+│ +  timezone: string;
+│ +};
+│ +
+│ +export type WorkspaceSettingsView = {
+│ +  user: {
+│ +    id: string;
+│ +    name: string;
+│ +    email: string;
+│ +    timezone: string;
+│ +    version: number;
+│ +  };
+│ +  workspace: {
+│ +    introCallScript: string;
+│ +    discoveryChecklist: string[];
+│ +    version: number;
+│ +    updatedAt: string | null;
+│ +    updatedBy: { id: string; name: string } | null;
+│ +  };
+│ +  members: WorkspaceMemberSummary[];
+│ +};
+│ +
+│ +export type UpdatedWorkspaceSettings = {
+│ +  workspace: WorkspaceSettingsView["workspace"];
+│ +};
+│ +
+│ +export type UpdatedTimezone = {
+│ +  timezone: string;
+│ +  version: number;
+│ +  changed: boolean;
+│ +};
+│ +
+│ +const STALE_MESSAGE = "These settings changed elsewhere. Reload and try again.";
+│ +
+│ +function staleError(currentVersion: number): WorkspaceServiceError {
+│ +  return new WorkspaceServiceError(409, "STALE_VERSION", STALE_MESSAGE, { currentVersion });
+│ +}
+│ +
+│ +function safePlaybookValue(value: unknown): WorkspacePlaybook {
+│ +  try {
+│ +    return parseWorkspacePlaybook(value);
+│ +  } catch {
+│ +    return defaultWorkspacePlaybook();
+│ +  }
+│ +}
+│ +
+│ +/**
+│ + * Reads the settings screen data with safe projections only: no password
+│ + * hashes, tokens, sessions or secret material are selected.
+│ + */
+│ +export async function getSettingsView(
+│ +  db: WorkspaceDb,
+│ +  actor: WorkspaceActor,
+│ +): Promise<WorkspaceSettingsView> {
+│ +  const [user, setting, members] = await Promise.all([
+│ +    db.user.findUnique({
+│ +      where: { id: actor.userId },
+│ +      select: { id: true, name: true, email: true, timezone: true, version: true },
+│ +    }),
+│ … omitted 217 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/workspace/index.ts
+│ @@ -0,0 +1,4 @@
+│ +export * from "./shared";
+│ +export * from "./search";
+│ +export * from "./home";
+│ +export * from "./settings";
+│ src/app/api/settings/_http.ts
+│ @@ -0,0 +1,48 @@
+│ +import { NextResponse } from "next/server";
+│ +import { ZodError } from "zod";
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import { WorkspaceServiceError } from "@/server/services/workspace";
+│ +
+│ +export function handleWorkspaceError(error: unknown): NextResponse {
+│ +  if (error instanceof PermissionError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: error.message,
+│ +        code: error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN",
+│ +      },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof WorkspaceServiceError) {
+│ +    return jsonNoStore(
+│ +      { error: error.message, code: error.code, ...(error.details ?? {}) },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof ZodError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: "Validation failed.",
+│ +        code: "INVALID_INPUT",
+│ +        issues: error.issues.map((issue) => ({
+│ +          path: issue.path.join("."),
+│ +          message: issue.message,
+│ +        })),
+│ +      },
+│ +      { status: 400 },
+│ +    );
+│ +  }
+│ +  return jsonNoStore(
+│ +    { error: "Unable to complete the request.", code: "INTERNAL_ERROR" },
+│ +    { status: 500 },
+│ +  );
+│ +}
+│ +
+│ +export async function readJsonBody(request: Request): Promise<unknown> {
+│ +  try {
+│ +    return await request.json();
+│ +  } catch {
+│ +    throw new WorkspaceServiceError(400, "INVALID_INPUT", "Invalid JSON request body.");
+│ +  }
+│ +}
+│ src/app/api/search/route.ts
+│ @@ -0,0 +1,18 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { searchQuerySchema, searchWorkspace } from "@/server/services/workspace";
+│ +import { handleWorkspaceError } from "../settings/_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const url = new URL(request.url);
+│ +    const query = searchQuerySchema.parse({ q: url.searchParams.get("q") ?? "" });
+│ +    const result = await searchWorkspace(prisma, { userId: session.userId }, query);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleWorkspaceError(error);
+│ +  }
+│ +}
+│ src/app/api/settings/route.ts
+│ @@ -0,0 +1,34 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import {
+│ +  getSettingsView,
+│ +  updateWorkspaceSettings,
+│ +  updateWorkspaceSettingsSchema,
+│ +} from "@/server/services/workspace";
+│ +import { handleWorkspaceError, readJsonBody } from "./_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const result = await getSettingsView(prisma, { userId: session.userId });
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleWorkspaceError(error);
+│ +  }
+│ +}
+│ +
+│ +export async function PATCH(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = updateWorkspaceSettingsSchema.parse(body);
+│ +    const result = await updateWorkspaceSettings(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleWorkspaceError(error);
+│ +  }
+│ +}
+│ src/app/api/settings/timezone/route.ts
+│ @@ -0,0 +1,20 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { updateTimezoneSchema, updateUserTimezone } from "@/server/services/workspace";
+│ +import { handleWorkspaceError, readJsonBody } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function PATCH(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = updateTimezoneSchema.parse(body);
+│ +    const result = await updateUserTimezone(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleWorkspaceError(error);
+│ +  }
+│ +}
+│ src/app/globals.css
+│ @@ -11,24 +11,41 @@
+│    --color-muted-foreground: var(--muted-foreground);
+│    --color-border: var(--border);
+│    --color-ring: var(--ring);
+│ -  --font-sans: var(--font-geist-sans);
+│ -  --font-mono: var(--font-geist-mono);
+│ +  --color-accent: var(--accent);
+│ +  --color-accent-foreground: var(--accent-foreground);
+│ +  --color-accent-soft: var(--accent-soft);
+│ +  --color-destructive: var(--destructive);
+│ +  --color-warning: var(--warning);
+│ +  --color-success: var(--success);
+│ +  --font-sans: var(--font-stack-sans);
+│ +  --font-mono: var(--font-stack-mono);
+│    --radius-md: calc(var(--radius) - 2px);
+│    --radius-lg: var(--radius);
+│  }
+│
+│  :root {
+│    --radius: 0.5rem;
+│ -  --background: oklch(1 0 0);
+│ -  --foreground: oklch(0.18 0 0);
+│ +  --font-stack-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
+│ +    "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+│ +  --font-stack-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+│ +    "Liberation Mono", monospace;
+│ +
+│ +  --background: oklch(0.985 0.003 75);
+│ +  --foreground: oklch(0.21 0.008 60);
+│    --card: oklch(1 0 0);
+│ -  --card-foreground: oklch(0.18 0 0);
+│ -  --primary: oklch(0.24 0 0);
+│ -  --primary-foreground: oklch(0.98 0 0);
+│ -  --muted: oklch(0.96 0 0);
+│ -  --muted-foreground: oklch(0.48 0 0);
+│ -  --border: oklch(0.9 0 0);
+│ -  --ring: oklch(0.55 0 0);
+│ +  --card-foreground: oklch(0.21 0.008 60);
+│ +  --primary: oklch(0.24 0.01 60);
+│ +  --primary-foreground: oklch(0.985 0 0);
+│ +  --muted: oklch(0.955 0.004 75);
+│ +  --muted-foreground: oklch(0.47 0.01 60);
+│ +  --border: oklch(0.9 0.005 75);
+│ +  --ring: oklch(0.52 0.09 245);
+│ +  --accent: oklch(0.45 0.09 245);
+│ +  --accent-foreground: oklch(0.99 0 0);
+│ +  --accent-soft: oklch(0.94 0.022 245);
+│ +  --destructive: oklch(0.55 0.18 25);
+│ +  --warning: oklch(0.62 0.14 70);
+│ +  --success: oklch(0.52 0.11 150);
+│  }
+│
+│  @media (prefers-color-scheme: dark) {
+│ @@ -42,7 +59,13 @@
+│      --muted: oklch(0.25 0 0);
+│      --muted-foreground: oklch(0.72 0 0);
+│      --border: oklch(0.3 0 0);
+│ -    --ring: oklch(0.7 0 0);
+│ +    --ring: oklch(0.72 0.1 245);
+│ +    --accent: oklch(0.72 0.1 245);
+│ +    --accent-foreground: oklch(0.14 0 0);
+│ +    --accent-soft: oklch(0.27 0.04 245);
+│ +    --destructive: oklch(0.7 0.16 25);
+│ +    --warning: oklch(0.76 0.13 70);
+│ +    --success: oklch(0.72 0.11 150);
+│    }
+│  }
+│
+│ @@ -51,8 +74,34 @@
+│      border-color: var(--border);
+│    }
+│
+│ +  html {
+│ +    -webkit-text-size-adjust: 100%;
+│ +  }
+│ +
+│    body {
+│      background-color: var(--background);
+│      color: var(--foreground);
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/layout.tsx
+│ @@ -1,10 +1,16 @@
+│ -import type { Metadata } from "next";
+│ +import type { Metadata, Viewport } from "next";
+│  import type { ReactNode } from "react";
+│  import "./globals.css";
+│
+│  export const metadata: Metadata = {
+│    title: "Studio CRM",
+│    description: "Private CRM for the studio.",
+│ +};
+│ +
+│ +export const viewport: Viewport = {
+│ +  width: "device-width",
+│ +  initialScale: 1,
+│ +  themeColor: "#faf9f6",
+│  };
+│
+│  export default function RootLayout({ children }: { children: ReactNode }) {
+│ src/components/layout/nav.ts
+│ @@ -0,0 +1,23 @@
+│ +export type NavItem = {
+│ +  href: string;
+│ +  label: string;
+│ +};
+│ +
+│ +/**
+│ + * Honest Phase 1 navigation only. Pipeline, Calendar, Tasks, Reports,
+│ + * Proposals and Projects are Phase 2 and stay hidden until implemented.
+│ + */
+│ +export const WORKSPACE_NAV: NavItem[] = [
+│ +  { href: "/", label: "Home" },
+│ +  { href: "/clients", label: "Clients" },
+│ +  { href: "/calls", label: "Call notes" },
+│ +  { href: "/trash", label: "Trash" },
+│ +];
+│ +
+│ +export const UTILITY_NAV: NavItem[] = [{ href: "/settings", label: "Settings" }];
+│ +
+│ +export function isNavActive(pathname: string | null, href: string): boolean {
+│ +  if (!pathname) return false;
+│ +  if (href === "/") return pathname === "/";
+│ +  return pathname === href || pathname.startsWith(`${href}/`);
+│ +}
+│ src/components/layout/sidebar-nav.tsx
+│ @@ -0,0 +1,72 @@
+│ +"use client";
+│ +
+│ +import Link from "next/link";
+│ +import { usePathname } from "next/navigation";
+│ +import { Home, Phone, Settings, Trash2, Users } from "lucide-react";
+│ +import { UTILITY_NAV, WORKSPACE_NAV, isNavActive, type NavItem } from "./nav";
+│ +
+│ +const ICONS: Record<string, typeof Home> = {
+│ +  "/": Home,
+│ +  "/clients": Users,
+│ +  "/calls": Phone,
+│ +  "/trash": Trash2,
+│ +  "/settings": Settings,
+│ +};
+│ +
+│ +function NavLink({
+│ +  item,
+│ +  pathname,
+│ +  onNavigate,
+│ +}: {
+│ +  item: NavItem;
+│ +  pathname: string | null;
+│ +  onNavigate?: () => void;
+│ +}) {
+│ +  const active = isNavActive(pathname, item.href);
+│ +  const Icon = ICONS[item.href] ?? Home;
+│ +  return (
+│ +    <li>
+│ +      <Link
+│ +        href={item.href}
+│ +        onClick={onNavigate}
+│ +        aria-current={active ? "page" : undefined}
+│ +        className={`flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+│ +          active
+│ +            ? "bg-accent-soft font-medium text-foreground"
+│ +            : "text-muted-foreground hover:bg-muted hover:text-foreground"
+│ +        }`}
+│ +      >
+│ +        <Icon aria-hidden="true" size={16} strokeWidth={1.75} className="shrink-0" />
+│ +        <span>{item.label}</span>
+│ +      </Link>
+│ +    </li>
+│ +  );
+│ +}
+│ +
+│ +export function SidebarNav({
+│ +  onNavigate,
+│ +  ariaLabel = "Main navigation",
+│ +}: {
+│ +  onNavigate?: () => void;
+│ +  ariaLabel?: string;
+│ +}) {
+│ +  const pathname = usePathname();
+│ +  return (
+│ +    <nav aria-label={ariaLabel} className="flex-1 overflow-y-auto px-3 py-4">
+│ +      <p className="px-2 pb-2 text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
+│ +        Workspace
+│ +      </p>
+│ +      <ul className="space-y-0.5">
+│ +        {WORKSPACE_NAV.map((item) => (
+│ +          <NavLink key={item.href} item={item} pathname={pathname} onNavigate={onNavigate} />
+│ +        ))}
+│ +      </ul>
+│ +      <div className="my-4 border-t border-border" />
+│ +      <ul className="space-y-0.5">
+│ +        {UTILITY_NAV.map((item) => (
+│ +          <NavLink key={item.href} item={item} pathname={pathname} onNavigate={onNavigate} />
+│ +        ))}
+│ +      </ul>
+│ +    </nav>
+│ +  );
+│ +}
+│ src/components/layout/quick-add.tsx
+│ @@ -0,0 +1,102 @@
+│ +"use client";
+│ +
+│ +import { useEffect, useRef, useState } from "react";
+│ +import Link from "next/link";
+│ +import { usePathname } from "next/navigation";
+│ +import { Plus } from "lucide-react";
+│ +
+│ +const QUICK_LINKS = [
+│ +  { href: "/clients/new", label: "New lead", hint: "Add a lead to Clients" },
+│ +  { href: "/calls/new", label: "Call note", hint: "Log a call" },
+│ +];
+│ +
+│ +export function QuickAdd() {
+│ +  const [open, setOpen] = useState(false);
+│ +  const containerRef = useRef<HTMLDivElement | null>(null);
+│ +  const triggerRef = useRef<HTMLButtonElement | null>(null);
+│ +  const menuRef = useRef<HTMLDivElement | null>(null);
+│ +  const pathname = usePathname();
+│ +
+│ +  useEffect(() => {
+│ +    setOpen(false);
+│ +  }, [pathname]);
+│ +
+│ +  useEffect(() => {
+│ +    if (!open) return;
+│ +    const first = menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]');
+│ +    first?.focus();
+│ +    function onPointerDown(event: MouseEvent) {
+│ +      if (!containerRef.current?.contains(event.target as Node)) {
+│ +        setOpen(false);
+│ +      }
+│ +    }
+│ +    function onKeyDown(event: KeyboardEvent) {
+│ +      if (event.key === "Escape") {
+│ +        event.preventDefault();
+│ +        setOpen(false);
+│ +        triggerRef.current?.focus();
+│ +      }
+│ +    }
+│ +    document.addEventListener("mousedown", onPointerDown);
+│ +    document.addEventListener("keydown", onKeyDown);
+│ +    return () => {
+│ +      document.removeEventListener("mousedown", onPointerDown);
+│ +      document.removeEventListener("keydown", onKeyDown);
+│ +    };
+│ +  }, [open]);
+│ +
+│ +  function onMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+│ +    const items = Array.from(
+│ +      menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+│ +    );
+│ +    if (items.length === 0) return;
+│ +    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+│ +    if (event.key === "ArrowDown") {
+│ +      event.preventDefault();
+│ +      items[(currentIndex + 1 + items.length) % items.length]?.focus();
+│ +    } else if (event.key === "ArrowUp") {
+│ +      event.preventDefault();
+│ +      items[(currentIndex - 1 + items.length) % items.length]?.focus();
+│ +    }
+│ +  }
+│ +
+│ +  return (
+│ +    <div ref={containerRef} className="relative">
+│ +      <button
+│ +        ref={triggerRef}
+│ +        type="button"
+│ +        onClick={() => setOpen((value) => !value)}
+│ +        aria-haspopup="menu"
+│ +        aria-expanded={open}
+│ +        aria-controls="quick-add-menu"
+│ +        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +      >
+│ +        <Plus aria-hidden="true" size={15} strokeWidth={2} />
+│ +        Quick add
+│ +      </button>
+│ +      {open ? (
+│ +        <div
+│ … omitted 24 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/layout/global-search.tsx
+│ @@ -0,0 +1,244 @@
+│ +"use client";
+│ +
+│ +import { useEffect, useId, useRef, useState } from "react";
+│ +import { usePathname, useRouter } from "next/navigation";
+│ +import { Search } from "lucide-react";
+│ +
+│ +type SearchResult = {
+│ +  type: "client" | "call";
+│ +  id: string;
+│ +  title: string;
+│ +  subtitle: string | null;
+│ +  snippet: string | null;
+│ +  href: string;
+│ +};
+│ +
+│ +const MIN_QUERY = 2;
+│ +
+│ +export function GlobalSearch() {
+│ +  const router = useRouter();
+│ +  const pathname = usePathname();
+│ +  const listboxId = useId();
+│ +  const inputId = useId();
+│ +  const containerRef = useRef<HTMLDivElement | null>(null);
+│ +  const inputRef = useRef<HTMLInputElement | null>(null);
+│ +  const [query, setQuery] = useState("");
+│ +  const [results, setResults] = useState<SearchResult[] | null>(null);
+│ +  const [open, setOpen] = useState(false);
+│ +  const [loading, setLoading] = useState(false);
+│ +  const [error, setError] = useState("");
+│ +  const [activeIndex, setActiveIndex] = useState(0);
+│ +
+│ +  const trimmed = query.trim();
+│ +  const canSearch = trimmed.length >= MIN_QUERY;
+│ +
+│ +  useEffect(() => {
+│ +    setOpen(false);
+│ +  }, [pathname]);
+│ +
+│ +  useEffect(() => {
+│ +    const handlePointerDown = (event: MouseEvent) => {
+│ +      if (!containerRef.current?.contains(event.target as Node)) {
+│ +        setOpen(false);
+│ +      }
+│ +    };
+│ +    document.addEventListener("mousedown", handlePointerDown);
+│ +    return () => document.removeEventListener("mousedown", handlePointerDown);
+│ +  }, []);
+│ +
+│ +  useEffect(() => {
+│ +    if (!canSearch) {
+│ +      setResults(null);
+│ +      setLoading(false);
+│ +      setError("");
+│ +      setOpen(false);
+│ +      return;
+│ +    }
+│ +    const controller = new AbortController();
+│ +    setLoading(true);
+│ +    setError("");
+│ +    const timer = window.setTimeout(async () => {
+│ +      try {
+│ +        const response = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+│ +          credentials: "same-origin",
+│ +          headers: { Accept: "application/json" },
+│ +          signal: controller.signal,
+│ +        });
+│ +        const data = (await response.json().catch(() => ({}))) as {
+│ +          results?: SearchResult[];
+│ +          error?: unknown;
+│ +        };
+│ +        if (!response.ok) {
+│ +          setResults([]);
+│ +          setError(
+│ +            typeof data.error === "string" ? data.error : "Search is unavailable right now.",
+│ +          );
+│ +          setOpen(true);
+│ +          setLoading(false);
+│ +          return;
+│ … omitted 166 diff line(s) across 1 additional file(s)/section(s)
+│ src/components/layout/app-shell.tsx
+│ @@ -0,0 +1,201 @@
+│ +"use client";
+│ +
+│ +import { useEffect, useRef, useState, type ReactNode } from "react";
+│ +import { usePathname } from "next/navigation";
+│ +import { Menu, X } from "lucide-react";
+│ +import { GlobalSearch } from "./global-search";
+│ +import { QuickAdd } from "./quick-add";
+│ +import { SidebarNav } from "./sidebar-nav";
+│ +import { SignOutButton } from "@/app/(workspace)/sign-out-button";
+│ +
+│ +function initials(name: string): string {
+│ +  const parts = name.trim().split(/\s+/).filter(Boolean);
+│ +  if (parts.length === 0) return "?";
+│ +  return parts
+│ +    .slice(0, 2)
+│ +    .map((part) => part[0]?.toUpperCase() ?? "")
+│ +    .join("");
+│ +}
+│ +
+│ +function BrandMark() {
+│ +  return (
+│ +    <div className="flex items-center gap-2.5">
+│ +      <span
+│ +        aria-hidden="true"
+│ +        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-[11px] font-semibold tracking-wide text-primary-foreground"
+│ +      >
+│ +        SC
+│ +      </span>
+│ +      <span className="text-sm font-semibold tracking-tight text-foreground">Studio CRM</span>
+│ +    </div>
+│ +  );
+│ +}
+│ +
+│ +export function AppShell({
+│ +  session,
+│ +  children,
+│ +}: {
+│ +  session: { name: string; email: string };
+│ +  children: ReactNode;
+│ +}) {
+│ +  const [mobileOpen, setMobileOpen] = useState(false);
+│ +  const pathname = usePathname();
+│ +  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+│ +  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+│ +
+│ +  useEffect(() => {
+│ +    setMobileOpen(false);
+│ +  }, [pathname]);
+│ +
+│ +  useEffect(() => {
+│ +    if (!mobileOpen) return;
+│ +    closeButtonRef.current?.focus();
+│ +    const previousOverflow = document.body.style.overflow;
+│ +    document.body.style.overflow = "hidden";
+│ +    function onKeyDown(event: KeyboardEvent) {
+│ +      if (event.key === "Escape") {
+│ +        event.preventDefault();
+│ +        setMobileOpen(false);
+│ +        menuButtonRef.current?.focus();
+│ +      }
+│ +    }
+│ +    document.addEventListener("keydown", onKeyDown);
+│ +    return () => {
+│ +      document.body.style.overflow = previousOverflow;
+│ +      document.removeEventListener("keydown", onKeyDown);
+│ +    };
+│ +  }, [mobileOpen]);
+│ +
+│ +  function closeMobile() {
+│ +    setMobileOpen(false);
+│ +    menuButtonRef.current?.focus();
+│ +  }
+│ +
+│ +  return (
+│ +    <div className="min-h-screen bg-background text-foreground">
+│ +      <a
+│ +        href="#main-content"
+│ +        className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-primary-foreground"
+│ … omitted 123 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(workspace)/sign-out-button.tsx
+│ @@ -35,12 +35,12 @@
+│    }
+│
+│    return (
+│ -    <div className="flex flex-col items-end gap-1">
+│ +    <div className="flex w-full flex-col items-stretch gap-1">
+│        <button
+│          type="button"
+│          onClick={handleSignOut}
+│          disabled={pending}
+│ -        className="rounded-md border px-3 py-1.5 text-sm font-medium disabled:opacity-60"
+│ +        className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-left text-sm font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+│        >
+│          {pending ? "Signing out…" : "Sign out"}
+│        </button>
+│ src/app/(workspace)/layout.tsx
+│ @@ -1,6 +1,6 @@
+│  import { redirect } from "next/navigation";
+│  import { getServerSession } from "@/server/auth/server";
+│ -import { SignOutButton } from "./sign-out-button";
+│ +import { AppShell } from "@/components/layout/app-shell";
+│  import type { ReactNode } from "react";
+│
+│  export const dynamic = "force-dynamic";
+│ @@ -10,21 +10,6 @@
+│    if (!session) redirect("/sign-in");
+│
+│    return (
+│ -    <div className="min-h-screen">
+│ -      <header className="border-b">
+│ -        <div className="mx-auto flex max-w-3xl items-center justify-between gap-4 px-6 py-4">
+│ -          <div>
+│ -            <p className="text-sm font-medium tracking-wide text-muted-foreground uppercase">
+│ -              Studio CRM
+│ -            </p>
+│ -            <p className="text-sm">
+│ -              {session.name} · {session.email}
+│ -            </p>
+│ -          </div>
+│ -          <SignOutButton />
+│ -        </div>
+│ -      </header>
+│ -      <main className="mx-auto max-w-3xl px-6 py-10">{children}</main>
+│ -    </div>
+│ +    <AppShell session={{ name: session.name, email: session.email }}>{children}</AppShell>
+│    );
+│  }
+│ src/app/(workspace)/page.tsx
+│ @@ -1,37 +1,347 @@
+│ +import Link from "next/link";
+│  import { redirect } from "next/navigation";
+│  import { getServerSession } from "@/server/auth/server";
+│  import { requireActiveAdmin } from "@/server/permissions";
+│ +import { getPrismaClient } from "@/server/db";
+│ +import {
+│ +  clientStageLabel,
+│ +  getHomeOverview,
+│ +  type HomeActivityItem,
+│ +  type HomeFollowUpItem,
+│ +} from "@/server/services/workspace";
+│
+│  export const dynamic = "force-dynamic";
+│
+│ -export default async function WorkspaceEntryPage() {
+│ +const ACTIVITY_LABELS: Record<string, string> = {
+│ +  "client.created": "created a client",
+│ +  "client.updated": "updated a client",
+│ +  "client.stage_changed": "moved a client stage",
+│ +  "client.primary_contact_changed": "changed a primary contact",
+│ +  "client.do_not_contact_changed": "updated do-not-contact",
+│ +  "client.call_note_applied": "applied call note follow-up",
+│ +  "client.last_contacted_changed": "updated last contacted",
+│ +  "client.deleted": "moved a client to Trash",
+│ +  "client.restored": "restored a client",
+│ +  "contact.created": "added a contact",
+│ +  "contact.updated": "updated a contact",
+│ +  "contact.deleted": "removed a contact",
+│ +  "contact.restored": "restored a contact",
+│ +  "call_log.created": "logged a call note",
+│ +  "call_log.deleted": "moved a call note to Trash",
+│ +  "call_log.restored": "restored a call note",
+│ +  "comment.created": "commented on a call note",
+│ +  "comment.deleted": "removed a comment",
+│ +  "comment.restored": "restored a comment",
+│ +};
+│ +
+│ +function formatDateTime(iso: string | null, timeZone: string): string {
+│ +  if (!iso) return "No date";
+│ +  const date = new Date(iso);
+│ +  if (Number.isNaN(date.getTime())) return "No date";
+│ +  return new Intl.DateTimeFormat("en-IN", {
+│ +    day: "numeric",
+│ +    month: "short",
+│ +    hour: "numeric",
+│ +    minute: "2-digit",
+│ +    timeZone,
+│ +  }).format(date);
+│ +}
+│ +
+│ +function activityLabel(item: HomeActivityItem): string {
+│ +  if (ACTIVITY_LABELS[item.action]) return ACTIVITY_LABELS[item.action];
+│ +  if (item.entityType === "Client") return item.action.replace(/[._]/g, " ");
+│ +  if (item.entityType === "CallLog") return item.action.replace(/[._]/g, " ");
+│ +  return item.action.replace(/[._]/g, " ");
+│ +}
+│ +
+│ +function FollowUpList({
+│ +  items,
+│ +  timeZone,
+│ +  emptyMessage,
+│ +}: {
+│ +  items: HomeFollowUpItem[];
+│ +  timeZone: string;
+│ +  emptyMessage: string;
+│ +}) {
+│ +  if (items.length === 0) {
+│ +    return <p className="text-sm text-muted-foreground">{emptyMessage}</p>;
+│ +  }
+│ +  return (
+│ +    <ul className="divide-y divide-border">
+│ +      {items.map((item) => (
+│ +        <li key={item.id} className="py-2.5 first:pt-0 last:pb-0">
+│ +          <Link
+│ +            href={`/clients/${item.id}`}
+│ +            className="group flex items-start justify-between gap-3 rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +          >
+│ +            <span className="min-w-0">
+│ … omitted 289 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(workspace)/settings/page.tsx
+│ @@ -0,0 +1,18 @@
+│ +import { redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { requireActiveAdmin } from "@/server/permissions";
+│ +import { getPrismaClient } from "@/server/db";
+│ +import { getSettingsView } from "@/server/services/workspace";
+│ +import { SettingsClient } from "./settings-client";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default async function SettingsPage() {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +  const admin = requireActiveAdmin(session);
+│ +  const prisma = await getPrismaClient();
+│ +  const initial = await getSettingsView(prisma, { userId: admin.userId });
+│ +
+│ +  return <SettingsClient initial={initial} />;
+│ +}
+│ src/app/(workspace)/settings/settings-client.tsx
+│ @@ -0,0 +1,333 @@
+│ +"use client";
+│ +
+│ +import { useMemo, useState, type FormEvent } from "react";
+│ +import type { WorkspaceSettingsView } from "@/server/services/workspace";
+│ +
+│ +const STATE_LABELS: Record<string, string> = {
+│ +  ACTIVE: "Active",
+│ +  PENDING: "Pending activation",
+│ +  INACTIVE: "Inactive",
+│ +};
+│ +
+│ +function timezoneOptions(current: string): string[] {
+│ +  const values = new Set<string>(["UTC", "Asia/Kolkata", current]);
+│ +  try {
+│ +    const supported = Intl.supportedValuesOf("timeZone");
+│ +    for (const zone of supported) values.add(zone);
+│ +  } catch {
+│ +    // Older runtimes may not expose the enumeration; the current value and
+│ +    // server-side validation remain authoritative.
+│ +  }
+│ +  return [...values].filter(Boolean).sort((a, b) => a.localeCompare(b));
+│ +}
+│ +
+│ +export function SettingsClient({ initial }: { initial: WorkspaceSettingsView }) {
+│ +  const [user, setUser] = useState(initial.user);
+│ +  const [timezoneDraft, setTimezoneDraft] = useState(initial.user.timezone);
+│ +  const [timezonePending, setTimezonePending] = useState(false);
+│ +  const [timezoneMessage, setTimezoneMessage] = useState("");
+│ +  const [timezoneError, setTimezoneError] = useState("");
+│ +
+│ +  const [workspace, setWorkspace] = useState(initial.workspace);
+│ +  const [scriptDraft, setScriptDraft] = useState(initial.workspace.introCallScript);
+│ +  const [checklistDraft, setChecklistDraft] = useState(
+│ +    initial.workspace.discoveryChecklist.join("\n"),
+│ +  );
+│ +  const [workspacePending, setWorkspacePending] = useState(false);
+│ +  const [workspaceMessage, setWorkspaceMessage] = useState("");
+│ +  const [workspaceError, setWorkspaceError] = useState("");
+│ +  const [workspaceStale, setWorkspaceStale] = useState(false);
+│ +
+│ +  const zones = useMemo(() => timezoneOptions(user.timezone), [user.timezone]);
+│ +
+│ +  async function handleTimezoneSubmit(event: FormEvent<HTMLFormElement>) {
+│ +    event.preventDefault();
+│ +    setTimezonePending(true);
+│ +    setTimezoneMessage("");
+│ +    setTimezoneError("");
+│ +    try {
+│ +      const response = await fetch("/api/settings/timezone", {
+│ +        method: "PATCH",
+│ +        headers: { "Content-Type": "application/json" },
+│ +        credentials: "same-origin",
+│ +        body: JSON.stringify({ timezone: timezoneDraft, expectedVersion: user.version }),
+│ +      });
+│ +      const data = (await response.json().catch(() => ({}))) as {
+│ +        error?: unknown;
+│ +        timezone?: string;
+│ +        version?: number;
+│ +        changed?: boolean;
+│ +      };
+│ +      if (!response.ok || typeof data.timezone !== "string" || typeof data.version !== "number") {
+│ +        setTimezoneError(
+│ +          typeof data.error === "string"
+│ +            ? data.error
+│ +            : "Unable to save your time zone. Please try again.",
+│ +        );
+│ +        return;
+│ +      }
+│ +      setUser((current) => ({
+│ +        ...current,
+│ +        timezone: data.timezone as string,
+│ +        version: data.version as number,
+│ +      }));
+│ +      setTimezoneDraft(data.timezone);
+│ +      setTimezoneMessage(data.changed ? "Time zone saved." : "Time zone is unchanged.");
+│ +    } catch {
+│ +      setTimezoneError("Unable to save your time zone right now.");
+│ +    } finally {
+│ … omitted 255 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(workspace)/loading.tsx
+│ @@ -0,0 +1,27 @@
+│ +export default function WorkspaceLoading() {
+│ +  return (
+│ +    <div className="space-y-6" role="status" aria-live="polite">
+│ +      <span className="sr-only">Loading workspace view…</span>
+│ +      <div className="space-y-2">
+│ +        <div className="h-7 w-32 animate-pulse rounded bg-muted motion-reduce:animate-none" />
+│ +        <div className="h-4 w-80 max-w-full animate-pulse rounded bg-muted motion-reduce:animate-none" />
+│ +      </div>
+│ +      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+│ +        {Array.from({ length: 5 }).map((_, index) => (
+│ +          <div
+│ +            key={index}
+│ +            className="h-24 animate-pulse rounded-lg border border-border bg-card motion-reduce:animate-none"
+│ +          />
+│ +        ))}
+│ +      </div>
+│ +      <div className="grid gap-6 lg:grid-cols-2">
+│ +        {Array.from({ length: 4 }).map((_, index) => (
+│ +          <div
+│ +            key={index}
+│ +            className="h-44 animate-pulse rounded-lg border border-border bg-card motion-reduce:animate-none"
+│ +          />
+│ +        ))}
+│ +      </div>
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(workspace)/error.tsx
+│ @@ -0,0 +1,44 @@
+│ +"use client";
+│ +
+│ +import { useEffect } from "react";
+│ +import Link from "next/link";
+│ +
+│ +export default function WorkspaceError({
+│ +  error,
+│ +  reset,
+│ +}: {
+│ +  error: Error & { digest?: string };
+│ +  reset: () => void;
+│ +}) {
+│ +  useEffect(() => {
+│ +    // Keep the console signal generic; no record data or credentials here.
+│ +    console.error("Workspace view failed to load.");
+│ +  }, [error]);
+│ +
+│ +  return (
+│ +    <div className="rounded-lg border border-border bg-card p-6">
+│ +      <h1 className="text-lg font-semibold tracking-tight text-foreground">
+│ +        This view could not load
+│ +      </h1>
+│ +      <p className="mt-1 text-sm text-muted-foreground">
+│ +        The workspace data could not be reached. Your session is still active; try again or return
+│ +        to Home.
+│ +      </p>
+│ +      <div className="mt-4 flex flex-wrap items-center gap-3">
+│ +        <button
+│ +          type="button"
+│ +          onClick={reset}
+│ +          className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        >
+│ +          Try again
+│ +        </button>
+│ +        <Link
+│ +          href="/"
+│ +          className="text-sm font-medium text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+│ +        >
+│ +          Back to Home
+│ +        </Link>
+│ +      </div>
+│ +    </div>
+│ +  );
+│ +}
+│ src/components/layout/quick-add.tsx
+│ @@ -1,6 +1,6 @@
+│  "use client";
+│
+│ -import { useEffect, useRef, useState } from "react";
+│ +import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+│  import Link from "next/link";
+│  import { usePathname } from "next/navigation";
+│  import { Plus } from "lucide-react";
+│ src/components/layout/quick-add.tsx
+│ @@ -45,7 +45,7 @@
+│      };
+│    }, [open]);
+│
+│ -  function onMenuKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+│ +  function onMenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+│      const items = Array.from(
+│        menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+│      );
+│ src/components/layout/global-search.tsx
+│ @@ -1,6 +1,12 @@
+│  "use client";
+│
+│ -import { useEffect, useId, useRef, useState } from "react";
+│ +import {
+│ +  useEffect,
+│ +  useId,
+│ +  useRef,
+│ +  useState,
+│ +  type KeyboardEvent as ReactKeyboardEvent,
+│ +} from "react";
+│  import { usePathname, useRouter } from "next/navigation";
+│  import { Search } from "lucide-react";
+│
+│ src/components/layout/global-search.tsx
+│ @@ -28,6 +28,7 @@
+│    const inputId = useId();
+│    const containerRef = useRef<HTMLDivElement | null>(null);
+│    const inputRef = useRef<HTMLInputElement | null>(null);
+│ +  const dismissedRef = useRef(false);
+│    const [query, setQuery] = useState("");
+│    const [results, setResults] = useState<SearchResult[] | null>(null);
+│    const [open, setOpen] = useState(false);
+│ src/components/layout/global-search.tsx
+│ @@ -80,20 +80,20 @@
+│            setError(
+│              typeof data.error === "string" ? data.error : "Search is unavailable right now.",
+│            );
+│ -          setOpen(true);
+│ +          if (!dismissedRef.current) setOpen(true);
+│            setLoading(false);
+│            return;
+│          }
+│          const nextResults = Array.isArray(data.results) ? data.results : [];
+│          setResults(nextResults);
+│          setActiveIndex(0);
+│ -        setOpen(true);
+│ +        if (!dismissedRef.current) setOpen(true);
+│          setLoading(false);
+│        } catch (fetchError) {
+│          if ((fetchError as { name?: string }).name === "AbortError") return;
+│          setResults([]);
+│          setError("Search is unavailable right now.");
+│ -        setOpen(true);
+│ +        if (!dismissedRef.current) setOpen(true);
+│          setLoading(false);
+│        }
+│      }, 180);
+│ src/components/layout/global-search.tsx
+│ @@ -109,8 +109,9 @@
+│        ? `${listboxId}-option-${Math.min(activeIndex, results.length - 1)}`
+│        : undefined;
+│
+│ -  function handleKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+│ +  function handleKeyDown(event: ReactKeyboardEvent<HTMLInputElement>) {
+│      if (event.key === "Escape") {
+│ +      dismissedRef.current = true;
+│        if (showPanel) {
+│          event.preventDefault();
+│          setOpen(false);
+│ src/components/layout/global-search.tsx
+│ @@ -165,6 +165,7 @@
+│          spellCheck={false}
+│          value={query}
+│          onChange={(event) => {
+│ +          dismissedRef.current = false;
+│            setQuery(event.target.value);
+│            setOpen(true);
+│          }}
+│ tests/e2e/auth.spec.ts
+│ @@ -173,7 +173,7 @@
+│      await page.getByRole("button", { name: "Sign in" }).click();
+│
+│      await expect(page).toHaveURL(/\/$/);
+│ -    await expect(page.getByRole("heading", { name: "Workspace ready" })).toBeVisible();
+│ +    await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
+│      await expect(page.getByText(active.email)).toBeVisible();
+│
+│      const cookies = await context.cookies(baseURL);
+│ src/components/layout/app-shell.tsx
+│ @@ -39,16 +39,14 @@
+│    children: ReactNode;
+│  }) {
+│    const [mobileOpen, setMobileOpen] = useState(false);
+│ +  const [openPath, setOpenPath] = useState<string | null>(null);
+│    const pathname = usePathname();
+│    const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+│    const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+│ +  const drawerVisible = mobileOpen && openPath === pathname;
+│
+│    useEffect(() => {
+│ -    setMobileOpen(false);
+│ -  }, [pathname]);
+│ -
+│ -  useEffect(() => {
+│ -    if (!mobileOpen) return;
+│ +    if (!drawerVisible) return;
+│      closeButtonRef.current?.focus();
+│      const previousOverflow = document.body.style.overflow;
+│      document.body.style.overflow = "hidden";
+│ @@ -64,7 +62,12 @@
+│        document.body.style.overflow = previousOverflow;
+│        document.removeEventListener("keydown", onKeyDown);
+│      };
+│ -  }, [mobileOpen]);
+│ +  }, [drawerVisible]);
+│ +
+│ +  function openMobile() {
+│ +    setOpenPath(pathname);
+│ +    setMobileOpen(true);
+│ +  }
+│
+│    function closeMobile() {
+│      setMobileOpen(false);
+│ src/components/layout/app-shell.tsx
+│ @@ -114,9 +114,9 @@
+│                <button
+│                  ref={menuButtonRef}
+│                  type="button"
+│ -                onClick={() => setMobileOpen(true)}
+│ +                onClick={openMobile}
+│                  aria-label="Open navigation"
+│ -                aria-expanded={mobileOpen}
+│ +                aria-expanded={drawerVisible}
+│                  aria-controls="mobile-navigation"
+│                  className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-border bg-card text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:hidden"
+│                >
+│ src/components/layout/app-shell.tsx
+│ @@ -152,7 +152,7 @@
+│          </div>
+│        </div>
+│
+│ -      {mobileOpen ? (
+│ +      {drawerVisible ? (
+│          <div className="fixed inset-0 z-50 lg:hidden">
+│            <div
+│              aria-hidden="true"
+│ src/components/layout/quick-add.tsx
+│ @@ -11,15 +11,12 @@
+│  ];
+│
+│  export function QuickAdd() {
+│ -  const [open, setOpen] = useState(false);
+│ +  const [openPath, setOpenPath] = useState<string | null>(null);
+│    const containerRef = useRef<HTMLDivElement | null>(null);
+│    const triggerRef = useRef<HTMLButtonElement | null>(null);
+│    const menuRef = useRef<HTMLDivElement | null>(null);
+│    const pathname = usePathname();
+│ -
+│ -  useEffect(() => {
+│ -    setOpen(false);
+│ -  }, [pathname]);
+│ +  const open = openPath === pathname;
+│
+│    useEffect(() => {
+│      if (!open) return;
+│ src/components/layout/quick-add.tsx
+│ @@ -24,13 +24,13 @@
+│      first?.focus();
+│      function onPointerDown(event: MouseEvent) {
+│        if (!containerRef.current?.contains(event.target as Node)) {
+│ -        setOpen(false);
+│ +        setOpenPath(null);
+│        }
+│      }
+│      function onKeyDown(event: KeyboardEvent) {
+│        if (event.key === "Escape") {
+│          event.preventDefault();
+│ -        setOpen(false);
+│ +        setOpenPath(null);
+│          triggerRef.current?.focus();
+│        }
+│      }
+│ src/components/layout/quick-add.tsx
+│ @@ -62,7 +62,7 @@
+│        <button
+│          ref={triggerRef}
+│          type="button"
+│ -        onClick={() => setOpen((value) => !value)}
+│ +        onClick={() => setOpenPath(open ? null : pathname)}
+│          aria-haspopup="menu"
+│          aria-expanded={open}
+│          aria-controls="quick-add-menu"
+│ src/components/layout/quick-add.tsx
+│ @@ -85,7 +85,7 @@
+│                key={link.href}
+│                href={link.href}
+│                role="menuitem"
+│ -              onClick={() => setOpen(false)}
+│ +              onClick={() => setOpenPath(null)}
+│                className="block rounded-md px-2.5 py-2 text-sm text-foreground outline-none hover:bg-muted focus-visible:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+│              >
+│                <span className="block font-medium">{link.label}</span>
+│ src/components/layout/global-search.tsx
+│ @@ -7,7 +7,7 @@
+│    useState,
+│    type KeyboardEvent as ReactKeyboardEvent,
+│  } from "react";
+│ -import { usePathname, useRouter } from "next/navigation";
+│ +import { useRouter } from "next/navigation";
+│  import { Search } from "lucide-react";
+│
+│  type SearchResult = {
+│ src/components/layout/global-search.tsx
+│ @@ -23,7 +23,6 @@
+│
+│  export function GlobalSearch() {
+│    const router = useRouter();
+│ -  const pathname = usePathname();
+│    const listboxId = useId();
+│    const inputId = useId();
+│    const containerRef = useRef<HTMLDivElement | null>(null);
+│ src/components/layout/global-search.tsx
+│ @@ -37,10 +37,6 @@
+│
+│    const trimmed = query.trim();
+│    const canSearch = trimmed.length >= MIN_QUERY;
+│ -
+│ -  useEffect(() => {
+│ -    setOpen(false);
+│ -  }, [pathname]);
+│
+│    useEffect(() => {
+│      const handlePointerDown = (event: MouseEvent) => {
+│ src/components/layout/global-search.tsx
+│ @@ -49,17 +49,11 @@
+│    }, []);
+│
+│    useEffect(() => {
+│ -    if (!canSearch) {
+│ -      setResults(null);
+│ -      setLoading(false);
+│ +    if (!canSearch) return;
+│ +    const controller = new AbortController();
+│ +    const timer = window.setTimeout(async () => {
+│ +      setLoading(true);
+│        setError("");
+│ -      setOpen(false);
+│ -      return;
+│ -    }
+│ -    const controller = new AbortController();
+│ -    setLoading(true);
+│ -    setError("");
+│ -    const timer = window.setTimeout(async () => {
+│        try {
+│          const response = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+│            credentials: "same-origin",
+│ src/components/layout/global-search.tsx
+│ @@ -107,6 +107,8 @@
+│        } else if (query) {
+│          setQuery("");
+│          setResults(null);
+│ +        setLoading(false);
+│ +        setError("");
+│        }
+│        return;
+│      }
+│ src/components/layout/global-search.tsx
+│ @@ -156,9 +156,17 @@
+│          spellCheck={false}
+│          value={query}
+│          onChange={(event) => {
+│ +          const next = event.target.value;
+│            dismissedRef.current = false;
+│ -          setQuery(event.target.value);
+│ -          setOpen(true);
+│ +          setQuery(next);
+│ +          if (next.trim().length < MIN_QUERY) {
+│ +            setResults(null);
+│ +            setLoading(false);
+│ +            setError("");
+│ +            setOpen(false);
+│ +          } else {
+│ +            setOpen(true);
+│ +          }
+│          }}
+│          onFocus={() => {
+│            if (canSearch && results) setOpen(true);
+│ tests/unit/workspace-validation.test.ts
+│ @@ -0,0 +1,165 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  DEFAULT_DISCOVERY_CHECKLIST,
+│ +  DEFAULT_INTRO_CALL_SCRIPT,
+│ +  SNIPPET_MAX_LENGTH,
+│ +  WORKSPACE_PLAYBOOK_KEY,
+│ +  buildSnippet,
+│ +  clientFilterHref,
+│ +  defaultWorkspacePlaybook,
+│ +  parseWorkspacePlaybook,
+│ +  searchQuerySchema,
+│ +  updateTimezoneSchema,
+│ +  updateWorkspaceSettingsSchema,
+│ +} from "@/server/services/workspace";
+│ +
+│ +describe("workspace search query validation", () => {
+│ +  it("trims and accepts queries within 2 to 100 characters", () => {
+│ +    expect(searchQuerySchema.parse({ q: "  ab  " })).toEqual({ q: "ab" });
+│ +    expect(searchQuerySchema.parse({ q: "x".repeat(100) }).q).toHaveLength(100);
+│ +  });
+│ +
+│ +  it("rejects empty, too-short and overlong queries", () => {
+│ +    expect(() => searchQuerySchema.parse({ q: "" })).toThrow();
+│ +    expect(() => searchQuerySchema.parse({ q: " a " })).toThrow();
+│ +    expect(() => searchQuerySchema.parse({ q: "x".repeat(101) })).toThrow();
+│ +  });
+│ +});
+│ +
+│ +describe("buildSnippet", () => {
+│ +  it("returns null for empty or non-string input", () => {
+│ +    expect(buildSnippet(null, "abc")).toBeNull();
+│ +    expect(buildSnippet(undefined, "abc")).toBeNull();
+│ +    expect(buildSnippet("   ", "abc")).toBeNull();
+│ +    expect(buildSnippet(123 as unknown as string, "abc")).toBeNull();
+│ +  });
+│ +
+│ +  it("strips markup and control characters and collapses whitespace", () => {
+│ +    const snippet = buildSnippet("Discussed <script>alert(1)</script>\nlaunch\u0000 plan", "launch");
+│ +    expect(snippet).toBe("Discussed alert(1) launch plan");
+│ +    expect(snippet).not.toContain("<");
+│ +    expect(snippet).not.toContain("\u0000");
+│ +  });
+│ +
+│ +  it("bounds long text around the match with ellipses", () => {
+│ +    const raw = `${"a ".repeat(120)}needle${" b".repeat(120)}`;
+│ +    const snippet = buildSnippet(raw, "needle", 80);
+│ +    expect(snippet).not.toBeNull();
+│ +    expect(snippet!.length).toBeLessThanOrEqual(82);
+│ +    expect(snippet).toContain("needle");
+│ +    expect(snippet!.startsWith("…")).toBe(true);
+│ +    expect(snippet!.endsWith("…")).toBe(true);
+│ +    expect(snippet!.length).toBeLessThan(raw.length);
+│ +  });
+│ +
+│ +  it("keeps short text unchanged and respects the default cap", () => {
+│ +    expect(buildSnippet("Meera Kapoor", "meera")).toBe("Meera Kapoor");
+│ +    const longText = "word ".repeat(100);
+│ +    const snippet = buildSnippet(longText, "missing");
+│ +    expect(snippet).not.toBeNull();
+│ +    expect(snippet!.length).toBeLessThanOrEqual(SNIPPET_MAX_LENGTH + 2);
+│ +  });
+│ +});
+│ +
+│ +describe("timezone schema", () => {
+│ +  it("accepts valid IANA identifiers", () => {
+│ +    for (const timezone of ["Asia/Kolkata", "UTC", "America/New_York", "Europe/London"]) {
+│ +      const parsed = updateTimezoneSchema.parse({ timezone, expectedVersion: 0 });
+│ +      expect(parsed.timezone).toBe(timezone);
+│ +    }
+│ +  });
+│ +
+│ +  it("rejects invalid identifiers and bad versions", () => {
+│ +    expect(() => updateTimezoneSchema.parse({ timezone: "Mars/Phobos", expectedVersion: 0 })).toThrow();
+│ +    expect(() => updateTimezoneSchema.parse({ timezone: "", expectedVersion: 0 })).toThrow();
+│ +    expect(() =>
+│ +      updateTimezoneSchema.parse({ timezone: "Asia/Kolkata", expectedVersion: -1 }),
+│ +    ).toThrow();
+│ +    expect(() =>
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/workspace-validation.test.ts
+│ @@ -1,165 +1,28 @@
+│  import { describe, expect, it } from "vitest";
+│ -import {
+│ -  DEFAULT_DISCOVERY_CHECKLIST,
+│ -  DEFAULT_INTRO_CALL_SCRIPT,
+│ -  SNIPPET_MAX_LENGTH,
+│ -  WORKSPACE_PLAYBOOK_KEY,
+│ -  buildSnippet,
+│ -  clientFilterHref,
+│ -  defaultWorkspacePlaybook,
+│ -  parseWorkspacePlaybook,
+│ -  searchQuerySchema,
+│ -  updateTimezoneSchema,
+│ -  updateWorkspaceSettingsSchema,
+│ -} from "@/server/services/workspace";
+│ +import { UTILITY_NAV, WORKSPACE_NAV, isNavActive } from "@/components/layout/nav";
+│
+│ -describe("workspace search query validation", () => {
+│ -  it("trims and accepts queries within 2 to 100 characters", () => {
+│ -    expect(searchQuerySchema.parse({ q: "  ab  " })).toEqual({ q: "ab" });
+│ -    expect(searchQuerySchema.parse({ q: "x".repeat(100) }).q).toHaveLength(100);
+│ -  });
+│ -
+│ -  it("rejects empty, too-short and overlong queries", () => {
+│ -    expect(() => searchQuerySchema.parse({ q: "" })).toThrow();
+│ -    expect(() => searchQuerySchema.parse({ q: " a " })).toThrow();
+│ -    expect(() => searchQuerySchema.parse({ q: "x".repeat(101) })).toThrow();
+│ -  });
+│ -});
+│ -
+│ -describe("buildSnippet", () => {
+│ -  it("returns null for empty or non-string input", () => {
+│ -    expect(buildSnippet(null, "abc")).toBeNull();
+│ -    expect(buildSnippet(undefined, "abc")).toBeNull();
+│ -    expect(buildSnippet("   ", "abc")).toBeNull();
+│ -    expect(buildSnippet(123 as unknown as string, "abc")).toBeNull();
+│ -  });
+│ -
+│ -  it("strips markup and control characters and collapses whitespace", () => {
+│ -    const snippet = buildSnippet("Discussed <script>alert(1)</script>\nlaunch\u0000 plan", "launch");
+│ -    expect(snippet).toBe("Discussed alert(1) launch plan");
+│ -    expect(snippet).not.toContain("<");
+│ -    expect(snippet).not.toContain("\u0000");
+│ -  });
+│ -
+│ -  it("bounds long text around the match with ellipses", () => {
+│ -    const raw = `${"a ".repeat(120)}needle${" b".repeat(120)}`;
+│ -    const snippet = buildSnippet(raw, "needle", 80);
+│ -    expect(snippet).not.toBeNull();
+│ -    expect(snippet!.length).toBeLessThanOrEqual(82);
+│ -    expect(snippet).toContain("needle");
+│ -    expect(snippet!.startsWith("…")).toBe(true);
+│ -    expect(snippet!.endsWith("…")).toBe(true);
+│ -    expect(snippet!.length).toBeLessThan(raw.length);
+│ -  });
+│ -
+│ -  it("keeps short text unchanged and respects the default cap", () => {
+│ -    expect(buildSnippet("Meera Kapoor", "meera")).toBe("Meera Kapoor");
+│ -    const longText = "word ".repeat(100);
+│ -    const snippet = buildSnippet(longText, "missing");
+│ -    expect(snippet).not.toBeNull();
+│ -    expect(snippet!.length).toBeLessThanOrEqual(SNIPPET_MAX_LENGTH + 2);
+│ -  });
+│ -});
+│ -
+│ -describe("timezone schema", () => {
+│ -  it("accepts valid IANA identifiers", () => {
+│ -    for (const timezone of ["Asia/Kolkata", "UTC", "America/New_York", "Europe/London"]) {
+│ -      const parsed = updateTimezoneSchema.parse({ timezone, expectedVersion: 0 });
+│ -      expect(parsed.timezone).toBe(timezone);
+│ +describe("workspace navigation", () => {
+│ +  it("exposes only honest Phase 1 destinations", () => {
+│ +    expect(WORKSPACE_NAV).toEqual([
+│ +      { href: "/", label: "Home" },
+│ +      { href: "/clients", label: "Clients" },
+│ +      { href: "/calls", label: "Call notes" },
+│ +      { href: "/trash", label: "Trash" },
+│ +    ]);
+│ +    expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);
+│ … omitted 108 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/workspace-validation.test.ts
+│ @@ -1,28 +1,165 @@
+│  import { describe, expect, it } from "vitest";
+│ -import { UTILITY_NAV, WORKSPACE_NAV, isNavActive } from "@/components/layout/nav";
+│ +import {
+│ +  DEFAULT_DISCOVERY_CHECKLIST,
+│ +  DEFAULT_INTRO_CALL_SCRIPT,
+│ +  SNIPPET_MAX_LENGTH,
+│ +  WORKSPACE_PLAYBOOK_KEY,
+│ +  buildSnippet,
+│ +  clientFilterHref,
+│ +  defaultWorkspacePlaybook,
+│ +  parseWorkspacePlaybook,
+│ +  searchQuerySchema,
+│ +  updateTimezoneSchema,
+│ +  updateWorkspaceSettingsSchema,
+│ +} from "@/server/services/workspace";
+│
+│ -describe("workspace navigation", () => {
+│ -  it("exposes only honest Phase 1 destinations", () => {
+│ -    expect(WORKSPACE_NAV).toEqual([
+│ -      { href: "/", label: "Home" },
+│ -      { href: "/clients", label: "Clients" },
+│ -      { href: "/calls", label: "Call notes" },
+│ -      { href: "/trash", label: "Trash" },
+│ -    ]);
+│ -    expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);
+│ -    const hrefs = [...WORKSPACE_NAV, ...UTILITY_NAV].map((item) => item.href);
+│ -    for (const phase2 of ["/pipeline", "/calendar", "/tasks", "/reports", "/proposals", "/projects"]) {
+│ -      expect(hrefs).not.toContain(phase2);
+│ +describe("workspace search query validation", () => {
+│ +  it("trims and accepts queries within 2 to 100 characters", () => {
+│ +    expect(searchQuerySchema.parse({ q: "  ab  " })).toEqual({ q: "ab" });
+│ +    expect(searchQuerySchema.parse({ q: "x".repeat(100) }).q).toHaveLength(100);
+│ +  });
+│ +
+│ +  it("rejects empty, too-short and overlong queries", () => {
+│ +    expect(() => searchQuerySchema.parse({ q: "" })).toThrow();
+│ +    expect(() => searchQuerySchema.parse({ q: " a " })).toThrow();
+│ +    expect(() => searchQuerySchema.parse({ q: "x".repeat(101) })).toThrow();
+│ +  });
+│ +});
+│ +
+│ +describe("buildSnippet", () => {
+│ +  it("returns null for empty or non-string input", () => {
+│ +    expect(buildSnippet(null, "abc")).toBeNull();
+│ +    expect(buildSnippet(undefined, "abc")).toBeNull();
+│ +    expect(buildSnippet("   ", "abc")).toBeNull();
+│ +    expect(buildSnippet(123 as unknown as string, "abc")).toBeNull();
+│ +  });
+│ +
+│ +  it("strips markup and control characters and collapses whitespace", () => {
+│ +    const snippet = buildSnippet("Discussed <script>alert(1)</script>\nlaunch\u0000 plan", "launch");
+│ +    expect(snippet).toBe("Discussed alert(1) launch plan");
+│ +    expect(snippet).not.toContain("<");
+│ +    expect(snippet).not.toContain("\u0000");
+│ +  });
+│ +
+│ +  it("bounds long text around the match with ellipses", () => {
+│ +    const raw = `${"a ".repeat(120)}needle${" b".repeat(120)}`;
+│ +    const snippet = buildSnippet(raw, "needle", 80);
+│ +    expect(snippet).not.toBeNull();
+│ +    expect(snippet!.length).toBeLessThanOrEqual(82);
+│ +    expect(snippet).toContain("needle");
+│ +    expect(snippet!.startsWith("…")).toBe(true);
+│ +    expect(snippet!.endsWith("…")).toBe(true);
+│ +    expect(snippet!.length).toBeLessThan(raw.length);
+│ +  });
+│ +
+│ +  it("keeps short text unchanged and respects the default cap", () => {
+│ +    expect(buildSnippet("Meera Kapoor", "meera")).toBe("Meera Kapoor");
+│ +    const longText = "word ".repeat(100);
+│ +    const snippet = buildSnippet(longText, "missing");
+│ +    expect(snippet).not.toBeNull();
+│ +    expect(snippet!.length).toBeLessThanOrEqual(SNIPPET_MAX_LENGTH + 2);
+│ +  });
+│ +});
+│ +
+│ +describe("timezone schema", () => {
+│ +  it("accepts valid IANA identifiers", () => {
+│ … omitted 108 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/workspace-nav.test.ts
+│ @@ -0,0 +1,28 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import { UTILITY_NAV, WORKSPACE_NAV, isNavActive } from "@/components/layout/nav";
+│ +
+│ +describe("workspace navigation", () => {
+│ +  it("exposes only honest Phase 1 destinations", () => {
+│ +    expect(WORKSPACE_NAV).toEqual([
+│ +      { href: "/", label: "Home" },
+│ +      { href: "/clients", label: "Clients" },
+│ +      { href: "/calls", label: "Call notes" },
+│ +      { href: "/trash", label: "Trash" },
+│ +    ]);
+│ +    expect(UTILITY_NAV).toEqual([{ href: "/settings", label: "Settings" }]);
+│ +    const hrefs = [...WORKSPACE_NAV, ...UTILITY_NAV].map((item) => item.href);
+│ +    for (const phase2 of ["/pipeline", "/calendar", "/tasks", "/reports", "/proposals", "/projects"]) {
+│ +      expect(hrefs).not.toContain(phase2);
+│ +    }
+│ +  });
+│ +
+│ +  it("marks active routes without matching sibling prefixes", () => {
+│ +    expect(isNavActive("/", "/")).toBe(true);
+│ +    expect(isNavActive("/settings", "/")).toBe(false);
+│ +    expect(isNavActive("/clients", "/clients")).toBe(true);
+│ +    expect(isNavActive("/clients/new", "/clients")).toBe(true);
+│ +    expect(isNavActive("/clients-archive", "/clients")).toBe(false);
+│ +    expect(isNavActive("/calls/abc", "/calls")).toBe(true);
+│ +    expect(isNavActive(null, "/")).toBe(false);
+│ +  });
+│ +});
+│ tests/integration/workspace.test.ts
+│ @@ -0,0 +1,858 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import { issueSession } from "@/server/auth/session";
+│ +import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import {
+│ +  WORKSPACE_PLAYBOOK_KEY,
+│ +  getHomeOverview,
+│ +  updateUserTimezone,
+│ +} from "@/server/services/workspace";
+│ +import { GET as searchGet } from "@/app/api/search/route";
+│ +import {
+│ +  GET as settingsGet,
+│ +  PATCH as settingsPatch,
+│ +} from "@/app/api/settings/route";
+│ +import { PATCH as timezonePatch } from "@/app/api/settings/timezone/route";
+│ +
+│ +vi.mock("@/server/db", () => ({
+│ +  getPrismaClient: async () =>
+│ +    (globalThis as { __workspaceTestPrisma?: unknown }).__workspaceTestPrisma,
+│ +  resolveRuntimeDatabaseUrl: async () => "",
+│ +  createPrismaClient: () => {
+│ +    throw new Error("Runtime Prisma client is not used in integration tests.");
+│ +  },
+│ +}));
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +
+│ +let databaseUrl: string;
+│ +let prisma: NodePrismaClient;
+│ +let existingPlaybook: {
+│ +  value: unknown;
+│ +  version: number;
+│ +  updatedById: string | null;
+│ +} | null = null;
+│ +
+│ +const userIds = new Set<string>();
+│ +const clientIds = new Set<string>();
+│ +const contactIds = new Set<string>();
+│ +const callLogIds = new Set<string>();
+│ +const draftIds = new Set<string>();
+│ +
+│ +async function makeUser(
+│ +  label: string,
+│ +  overrides: {
+│ +    state?: "ACTIVE" | "PENDING" | "INACTIVE";
+│ +    timezone?: string;
+│ +    passwordHash?: string | null;
+│ +  } = {},
+│ +) {
+│ +  const user = await prisma.user.create({
+│ +    data: {
+│ +      email: `it-workspace-${label}-${randomUUID()}@example.test`,
+│ +      name: `Synthetic Workspace ${label}`,
+│ +      role: "ADMIN",
+│ +      state: overrides.state ?? "ACTIVE",
+│ +      timezone: overrides.timezone ?? "Asia/Kolkata",
+│ +      passwordHash: overrides.passwordHash ?? null,
+│ +    },
+│ +  });
+│ +  userIds.add(user.id);
+│ +  return user;
+│ +}
+│ +
+│ +async function makeClient(
+│ +  ownerId: string,
+│ +  brandName: string,
+│ +  overrides: Record<string, unknown> = {},
+│ +) {
+│ +  const client = await prisma.client.create({
+│ +    data: {
+│ +      clientCode: `WL-${randomUUID().slice(0, 8).toUpperCase()}`,
+│ +      brandName,
+│ +      normalizedBrandName: brandName.trim().toLowerCase(),
+│ +      ownerId,
+│ +      stage: "NEW",
+│ +      priority: "WARM",
+│ … omitted 780 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/workspace.test.ts
+│ @@ -308,12 +308,14 @@
+│        const response = await searchGet(searchRequest(query, cookie));
+│        expect(response.status).toBe(200);
+│        const body = (await response.json()) as {
+│ -        results: Array<{ id: string; type: string; snippet: string | null }>;
+│ +        results: Array<{ id: string; type: string; title: string; snippet: string | null }>;
+│        };
+│        expect(body.results.some((result) => result.id === client.id && result.type === "client")).toBe(
+│          true,
+│        );
+│ -      expect(body.results.some((result) => result.id === hiddenContact.id || result.title?.includes?.("Ghost"))).toBe(false);
+│ +      expect(
+│ +        body.results.some((result) => result.id === hiddenContact.id || result.title.includes("Ghost")),
+│ +      ).toBe(false);
+│      }
+│
+│      const contactResponse = await searchGet(searchRequest("meera", cookie));
+│ tests/integration/workspace.test.ts
+│ @@ -430,15 +430,22 @@
+│      const deletedContact = await makeContact(deleted.id, "Deleted Contact");
+│      const noteUnread = await makeCallLog(today1.id, contact.id, other.id);
+│      const noteRead = await makeCallLog(today1.id, contact.id, user.id);
+│ -    await makeCallLog(teamInput.id, contact.id, user.id, { needsTeamInput: true });
+│ -    await makeCallLog(teamInputOther.id, contact.id, other.id, { needsTeamInput: true });
+│ +    const teamInputNote = await makeCallLog(teamInput.id, contact.id, user.id, {
+│ +      needsTeamInput: true,
+│ +    });
+│ +    const teamInputOtherNote = await makeCallLog(teamInputOther.id, contact.id, other.id, {
+│ +      needsTeamInput: true,
+│ +    });
+│      await makeCallLog(today1.id, contact.id, other.id, {
+│        deletedAt: new Date("2026-12-27T11:00:00.000Z"),
+│      });
+│      await makeCallLog(deleted.id, deletedContact.id, other.id);
+│ -    await makeCallLog(future.id, contact.id, other.id);
+│      await prisma.noteRead.create({ data: { callLogId: noteRead.id, userId: user.id } });
+│ +    await prisma.noteRead.create({
+│ +      data: { callLogId: teamInputOtherNote.id, userId: user.id },
+│ +    });
+│      void noteUnread;
+│ +    void teamInputNote;
+│
+│      await prisma.activityLog.create({
+│        data: {
+│ tests/integration/workspace.test.ts
+│ @@ -408,7 +408,7 @@
+│        stage: "INTERESTED",
+│        nextActionAt: new Date("2026-12-27T18:00:00.000Z"),
+│      });
+│ -    const future = await makeClient(user.id, "Future Client", {
+│ +    await makeClient(user.id, "Future Client", {
+│        nextActionAt: new Date("2026-12-29T10:00:00.000Z"),
+│      });
+│      await makeClient(user.id, "Won Client", {
+│ src/components/layout/global-search.tsx
+│ @@ -169,7 +169,7 @@
+│            }
+│          }}
+│          onFocus={() => {
+│ -          if (canSearch && results) setOpen(true);
+│ +          if (canSearch && results && !dismissedRef.current) setOpen(true);
+│          }}
+│          onKeyDown={handleKeyDown}
+│          placeholder="Search clients, contacts, call notes…"
+Implemented the responsive workspace shell, global search, basic Home, and Settings, with focused unit/integration tests.
+
+Changed files (mine only)
+- src/app/(workspace)/layout.tsx
+- src/app/(workspace)/page.tsx
+- src/app/(workspace)/sign-out-button.tsx
+- src/app/(workspace)/loading.tsx
+- src/app/(workspace)/error.tsx
+- src/app/(workspace)/settings/page.tsx
+- src/app/(workspace)/settings/settings-client.tsx
+- src/app/globals.css
+- src/app/layout.tsx
+- src/components/layout/app-shell.tsx
+- src/components/layout/sidebar-nav.tsx
+- src/components/layout/global-search.tsx
+- src/components/layout/quick-add.tsx
+- src/components/layout/nav.ts
+- src/app/api/search/route.ts
+- src/app/api/settings/route.ts
+- src/app/api/settings/timezone/route.ts
+- src/app/api/settings/_http.ts
+- src/server/services/workspace/{index,shared,search,home,settings}.ts
+- tests/unit/workspace-validation.test.ts
+- tests/unit/workspace-nav.test.ts
+- tests/integration/workspace.test.ts
+- tests/e2e/auth.spec.ts (heading assertion only: `Home`, level 1)
+
+Routes / API map
+- Pages: `/` (Home with `?scope=mine`), `/settings`
+- Nav links: `/`, `/clients`, `/calls`, `/trash`, `/settings`; Quick add: `/clients/new`, `/calls/new` (no Phase 2 links)
+- `GET /api/search?q=` — authenticated, no-store; nondeleted clients/contacts/call notes; 2–100 chars; capped 10 per category (20 total); safe plain-text snippets; links `/clients/[id]` and `/calls/[id]`; excludes drafts and soft-deleted rows
+- `GET /api/settings` — authenticated, no-store; safe user/workspace/member projections
+- `PATCH /api/settings` — workspace intro script + discovery checklist in WorkspaceSetting key `workspace.call-playbook`, optimistic version check, audit `workspace.settings_updated`
+- `PATCH /api/settings/timezone` — user IANA timezone, optimistic User.version check, audit `user.timezone_changed`
+- Mutations require same-origin JSON (`rejectUnsafeMutation`) and `requireRequestAdmin`
+
+Verification actually run
+- Unit: `pnpm vitest run --config vitest.config.ts tests/unit/workspace-validation.test.ts tests/unit/workspace-nav.test.ts` → 2 files, 14 tests passed.
+- Integration: `pnpm vitest run --config vitest.integration.config.ts tests/integration/workspace.test.ts` → 1 file, 6 tests passed (search auth/scopes/redaction/caps, Home timezone/scope/unread/team-input/stage/activity, settings safe select/guards/version/audit/any-admin, timezone semantics).
+- Lint: `pnpm run lint` → passed (0 errors).
+- Build: `pnpm run build` → passed; routes include `/`, `/settings`, `/api/search`, `/api/settings`, `/api/settings/timezone`.
+- E2E: `pnpm exec playwright test tests/e2e/auth.spec.ts` → 5 passed, including new Home heading assertion and sign-out.
+- Typecheck: passed after implementation; final rerun hit unrelated in-progress concurrent worker files (`src/components/calls/NewCallNoteClient.tsx`, `src/server/services/clients/index.ts`) with errors outside my scope. I did not edit those.
+
+LANE NOTES
+- Assumption: Settings checklist stored as a JSON string array under a single WorkspaceSetting key `workspace.call-playbook`; default script/checklist used until first save. Version starts at 0 (no row) and increments on save; timezone no-ops when unchanged (no version bump/audit).
+- Home unread count is always scoped to the signed-in reader; the Shared / Assigned to me toggle applies to client-oriented counts, stage snapshot, and follow-up links (`ownerId`).
+- Search snippets strip markup/control characters and are rendered as text; no HTML injection path.
+- Nav links to `/clients`, `/calls`, `/clients/new`, `/calls/new` currently await the concurrently owned client/calls pages by phase closure, per brief.
+- `dream_build.md` untouched; no commits/pushes/deploys; no credentials inspected or logged.
+
+session_id: local-fb9fc07f4256125c273eef5880135938e2a690cc21f9fdfb458f626289d88786
+EXIT=0

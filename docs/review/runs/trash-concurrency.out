@@ -1,0 +1,427 @@
+FORCE lane lifecycle fresh session (context limit)
+│ src/server/services/trash/index.ts
+│ @@ -1,6 +1,8 @@
+│  import type { AuthDb } from "@/server/auth/session";
+│ +import { PASSWORD_MAX_LENGTH } from "@/server/auth/constants";
+│  import { verifyPassword } from "@/server/auth/password";
+│  import { consumeRateLimit } from "@/server/auth/rate-limit";
+│ +import { PermissionError } from "@/server/permissions";
+│  import {
+│    ATTACHMENT_PERMANENT_DELETE_WARNING,
+│    CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ src/server/services/trash/index.ts
+│ @@ -233,6 +233,74 @@
+│        metadata: input.metadata,
+│      },
+│    });
+│ +}
+│ +
+│ +async function assertActiveActor(db: TrashDb, actor: TrashActor): Promise<void> {
+│ +  const user = (await db.user.findUnique({
+│ +    where: { id: actor.userId },
+│ +    select: { state: true, role: true },
+│ +  })) as { state: string; role: string } | null;
+│ +  if (!user) throw new PermissionError("Authentication required.", 401);
+│ +  if (user.state !== "ACTIVE" || user.role !== "ADMIN") {
+│ +    throw new PermissionError("Access denied.", 403);
+│ +  }
+│ +}
+│ +
+│ +/**
+│ + * Resolves the immutable root Client relation before the transaction so the
+│ + * transaction can lock the parent Client row first, matching the lock order
+│ + * used by client and call services.
+│ + */
+│ +async function resolveRootClientId(
+│ +  db: TrashDb,
+│ +  input: { entityType: TrashEntityType; entityId: string },
+│ +): Promise<string> {
+│ +  let clientId: string | null = null;
+│ +  switch (input.entityType) {
+│ +    case "Client":
+│ +      return input.entityId;
+│ +    case "Contact": {
+│ +      const row = (await db.contact.findUnique({
+│ +        where: { id: input.entityId },
+│ +        select: { clientId: true },
+│ +      })) as { clientId: string } | null;
+│ +      clientId = row?.clientId ?? null;
+│ +      break;
+│ +    }
+│ +    case "CallLog": {
+│ +      const row = (await db.callLog.findUnique({
+│ +        where: { id: input.entityId },
+│ +        select: { clientId: true },
+│ +      })) as { clientId: string } | null;
+│ +      clientId = row?.clientId ?? null;
+│ +      break;
+│ +    }
+│ +    case "Comment": {
+│ +      const row = (await db.comment.findUnique({
+│ +        where: { id: input.entityId },
+│ +        select: { callLog: { select: { clientId: true } } },
+│ +      })) as { callLog: { clientId: string } } | null;
+│ +      clientId = row?.callLog.clientId ?? null;
+│ +      break;
+│ +    }
+│ +    case "Attachment": {
+│ +      const row = (await db.attachment.findUnique({
+│ +        where: { id: input.entityId },
+│ +        select: { clientId: true },
+│ +      })) as { clientId: string } | null;
+│ +      clientId = row?.clientId ?? null;
+│ +      break;
+│ +    }
+│ +  }
+│ +  if (!clientId) throw notFound();
+│ +  return clientId;
+│ +}
+│ +
+│ +async function lockClientRow(tx: TrashDb, clientId: string): Promise<void> {
+│ +  const rows = await tx.$queryRaw`
+│ +    SELECT id FROM Client WHERE id = ${clientId} FOR UPDATE
+│ +  `;
+│ +  if (!Array.isArray(rows) || rows.length === 0) throw notFound();
+│  }
+│
+│  async function ensurePrimaryContact(
+│ src/server/services/trash/index.ts
+│ @@ -403,7 +403,7 @@
+│    query: ListTrashQuery,
+│    options: { now?: Date } = {},
+│  ): Promise<TrashListResponse> {
+│ -  void actor;
+│ +  await assertActiveActor(db, actor);
+│    const now = options.now ?? new Date();
+│    const page = Math.max(1, query.page ?? 1);
+│    const pageSize = Math.min(
+│ src/server/services/trash/index.ts
+│ @@ -780,10 +780,13 @@
+│    input: TrashTargetInput,
+│    options: { now?: Date } = {},
+│  ): Promise<TrashMutationResponse> {
+│ +  await assertActiveActor(db, actor);
+│    const now = options.now ?? new Date();
+│ +  const rootClientId = await resolveRootClientId(db, input);
+│    let newVersion = 0;
+│
+│    await db.$transaction(async (tx: TrashDb) => {
+│ +    await lockClientRow(tx, rootClientId);
+│      switch (input.entityType) {
+│        case "Client": {
+│          const row = (await tx.client.findUnique({
+│ src/server/services/trash/index.ts
+│ @@ -948,10 +948,13 @@
+│    input: TrashTargetInput,
+│    options: { now?: Date } = {},
+│  ): Promise<TrashMutationResponse> {
+│ +  await assertActiveActor(db, actor);
+│    const now = options.now ?? new Date();
+│ +  const rootClientId = await resolveRootClientId(db, input);
+│    let newVersion = 0;
+│
+│    await db.$transaction(async (tx: TrashDb) => {
+│ +    await lockClientRow(tx, rootClientId);
+│      switch (input.entityType) {
+│        case "Client": {
+│          const row = (await tx.client.findUnique({
+│ src/server/services/trash/index.ts
+│ @@ -972,9 +972,13 @@
+│            },
+│          });
+│          if (updated.count !== 1) throw staleError();
+│ -        newVersion = Number(row.version) + 1;
+│          await ensurePrimaryContact(tx, row.id, actor.userId, "client_restored");
+│          await recalculateLastContactedAt(tx, row.id, actor.userId, "client_restored");
+│ +        const finalClient = (await tx.client.findUnique({
+│ +          where: { id: row.id },
+│ +          select: { version: true },
+│ +        })) as { version: number } | null;
+│ +        newVersion = Number(finalClient?.version ?? row.version + 1);
+│          await writeAudit(tx, {
+│            actorId: actor.userId,
+│            entityType: "Client",
+│ src/server/services/trash/index.ts
+│ @@ -1173,6 +1173,7 @@
+│    input: PermanentDeleteInput,
+│    options: { now?: Date } = {},
+│  ): Promise<TrashMutationResponse> {
+│ +  await assertActiveActor(db, actor);
+│    const now = options.now ?? new Date();
+│    const expectedConfirmation = permanentDeleteConfirmationFor(
+│      input.entityType,
+│ src/server/services/trash/index.ts
+│ @@ -1203,24 +1203,60 @@
+│
+│    const user = (await db.user.findUnique({
+│      where: { id: actor.userId },
+│ -    select: { id: true, role: true, state: true, passwordHash: true },
+│ +    select: { id: true, role: true, state: true, passwordHash: true, version: true },
+│    })) as {
+│      id: string;
+│      role: string;
+│      state: string;
+│      passwordHash: string | null;
+│ +    version: number;
+│    } | null;
+│    if (!user || user.role !== "ADMIN" || user.state !== "ACTIVE" || !user.passwordHash) {
+│      throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│    }
+│ -  const passwordOk = await verifyPassword(input.password, user.passwordHash);
+│ +  const verifiedPasswordHash = user.passwordHash;
+│ +  const verifiedUserVersion = Number(user.version);
+│ +  let passwordOk = false;
+│ +  if (input.password.length <= PASSWORD_MAX_LENGTH) {
+│ +    passwordOk = await verifyPassword(input.password, verifiedPasswordHash);
+│ +  }
+│    if (!passwordOk) {
+│      throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│    }
+│ +  const rootClientId = await resolveRootClientId(db, input);
+│
+│    let counts: Record<string, number> = {};
+│
+│    await db.$transaction(async (tx: TrashDb) => {
+│ +    // Lock the root Client first (same order as client/call services), then
+│ +    // re-check the actor credential under a User row lock before irreversible
+│ +    // deletion so a concurrent deactivation/password change cannot race the
+│ +    // out-of-transaction PBKDF2 proof.
+│ +    await lockClientRow(tx, rootClientId);
+│ +    const actorRows = await tx.$queryRaw`
+│ +      SELECT id FROM \`User\` WHERE id = ${actor.userId} FOR UPDATE
+│ +    `;
+│ +    if (!Array.isArray(actorRows) || actorRows.length === 0) {
+│ +      throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│ +    }
+│ +    const currentActor = (await tx.user.findUnique({
+│ +      where: { id: actor.userId },
+│ +      select: { role: true, state: true, passwordHash: true, version: true },
+│ +    })) as {
+│ +      role: string;
+│ +      state: string;
+│ +      passwordHash: string | null;
+│ +      version: number;
+│ +    } | null;
+│ +    if (
+│ +      !currentActor ||
+│ +      currentActor.role !== "ADMIN" ||
+│ +      currentActor.state !== "ACTIVE" ||
+│ +      currentActor.passwordHash !== verifiedPasswordHash ||
+│ +      Number(currentActor.version) !== verifiedUserVersion
+│ +    ) {
+│ +      throw new TrashServiceError(403, "INVALID_PASSWORD", "Password verification failed.");
+│ +    }
+│      switch (input.entityType) {
+│        case "Client": {
+│          const row = (await tx.client.findUnique({
+│ tests/integration/trash.test.ts
+│ @@ -2,6 +2,10 @@
+│  import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+│  import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│  import { ClientServiceError, type ClientsDb } from "@/server/services/clients";
+│ +import { publishCallNote } from "@/server/services/calls";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import { PASSWORD_MAX_LENGTH } from "@/server/auth/constants";
+│ +import { publishCallNoteSchema } from "@/lib/validation/calls";
+│  import {
+│    TrashServiceError,
+│    listTrash,
+│ tests/integration/trash.test.ts
+│ @@ -310,6 +310,36 @@
+│    };
+│  }
+│
+│ +function deferred() {
+│ +  let resolve!: () => void;
+│ +  let reject!: (reason?: unknown) => void;
+│ +  const promise = new Promise<void>((res, rej) => {
+│ +    resolve = res;
+│ +    reject = rej;
+│ +  });
+│ +  return { promise, resolve, reject };
+│ +}
+│ +
+│ +function publishInput(
+│ +  clientId: string,
+│ +  contactId: string,
+│ +  expectedClientVersion: number,
+│ +  calledAt: Date,
+│ +) {
+│ +  return publishCallNoteSchema.parse({
+│ +    clientId,
+│ +    contactId,
+│ +    expectedClientVersion,
+│ +    calledAt: calledAt.toISOString(),
+│ +    outcome: "INTERESTED",
+│ +    discussion: "Concurrency marker discussion",
+│ +    needs: "Concurrency marker needs",
+│ +    objections: "Concurrency marker objections",
+│ +    nextAction: "Concurrency follow-up",
+│ +    nextActionAt: new Date(calledAt.getTime() + 3_600_000).toISOString(),
+│ +  });
+│ +}
+│ +
+│  describe("trash provenance, parent tombstones and restore", () => {
+│    it("masks descendants by parent, preserves independent deletions and restores only non-deleted children", async () => {
+│      const actor = await makeUser("provenance");
+│ tests/integration/trash.test.ts
+│ @@ -1092,6 +1092,254 @@
+│    });
+│  });
+│
+│ +describe("trash concurrency locking and direct-service authorization", () => {
+│ +  it("returns the actual post-recalculation client version after a multi-increment restore", async () => {
+│ +    const actor = await makeUser("restore-version");
+│ +    const client = await makeClient(actor.id, "Restore Version");
+│ +    const contact = await makeContact(actor.id, client.id, "Primary", { primary: true });
+│ +    const call = await makeCall(actor.id, client.id, contact.id, FIXED_NOW);
+│ +    // Simulate stale derived fields that restore must repair, forcing the
+│ +    // restore to increment the client version more than once.
+│ +    await prisma.client.update({
+│ +      where: { id: client.id },
+│ +      data: { primaryContactId: null, lastContactedAt: null },
+│ +    });
+│ +
+│ +    await softDeleteRecord(
+│ +      db(),
+│ +      { userId: actor.id },
+│ +      { entityType: "Client", entityId: client.id, expectedVersion: 0 },
+│ +      { now: FIXED_NOW },
+│ +    );
+│ +    const deleted = await prisma.client.findUniqueOrThrow({ where: { id: client.id } });
+│ +
+│ +    const restored = await restoreRecord(
+│ +      db(),
+│ +      { userId: actor.id },
+│ +      { entityType: "Client", entityId: client.id, expectedVersion: deleted.version },
+│ +      { now: FIXED_NOW },
+│ +    );
+│ +    const finalClient = await prisma.client.findUniqueOrThrow({ where: { id: client.id } });
+│ +    expect(finalClient.primaryContactId).toBe(contact.id);
+│ +    expect(finalClient.lastContactedAt?.toISOString()).toBe(call.calledAt.toISOString());
+│ +    expect(finalClient.version).toBeGreaterThan(deleted.version + 1);
+│ +    expect(restored.version).toBe(finalClient.version);
+│ +  });
+│ +
+│ +  it("locks the parent client before child reads so a concurrent child edit yields a clean stale conflict", async () => {
+│ +    const actor = await makeUser("lock-stale");
+│ +    const client = await makeClient(actor.id, "Lock Stale");
+│ +    const contact = await makeContact(actor.id, client.id, "Primary", { primary: true });
+│ +
+│ +    const acquired = deferred();
+│ +    const release = deferred();
+│ +    const blocker = prisma.$transaction(async (tx) => {
+│ +      await tx.$queryRaw`SELECT id FROM Client WHERE id = ${client.id} FOR UPDATE`;
+│ +      acquired.resolve();
+│ +      await release.promise;
+│ +    });
+│ +    await acquired.promise;
+│ +    let soft: Promise<unknown> | null = null;
+│ +    try {
+│ +      soft = softDeleteRecord(
+│ +        db(),
+│ +        { userId: actor.id },
+│ +        { entityType: "Contact", entityId: contact.id, expectedVersion: 0 },
+│ +        { now: FIXED_NOW },
+│ +      ).then(
+│ +        (value) => ({ ok: true as const, value }),
+│ +        (error) => ({ ok: false as const, error }),
+│ +      );
+│ +
+│ +      await new Promise((resolve) => setTimeout(resolve, 150));
+│ +      const untouched = await prisma.contact.findUniqueOrThrow({ where: { id: contact.id } });
+│ +      expect(untouched.deletedAt).toBeNull();
+│ +      expect(untouched.version).toBe(0);
+│ +
+│ +      // Another writer commits a child edit while the trash transaction is
+│ +      // waiting on the parent client row lock.
+│ +      await prisma.contact.update({
+│ +        where: { id: contact.id },
+│ +        data: { name: "Concurrent Edit", version: { increment: 1 } },
+│ +      });
+│ +      release.resolve();
+│ +      await blocker;
+│ +      const outcome = (await soft) as
+│ +        | { ok: true; value: unknown }
+│ +        | { ok: false; error: unknown };
+│ … omitted 176 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/trash.md
+│ @@ -41,6 +41,16 @@
+│  ## Lifecycle invariants
+│
+│  Every mutation runs in a single database transaction with its audit entry.
+│ +Before starting the transaction, the service resolves the immutable root
+│ +`Client` id for the target (directly for `Client`, or via the child/parent
+│ +foreign key for descendants). The transaction then locks that `Client` row
+│ +with a parameterized `SELECT id FROM Client WHERE id = ? FOR UPDATE` before
+│ +any consistent reads of child or parent rows, matching the lock order used by
+│ +`createContact`/`publishCallNote`. Child existence, state and version are
+│ +re-read while the lock is held, so concurrent child edits or call publication
+│ +either serialize or fail cleanly with `409 STALE_VERSION`. Direct service
+│ +calls also re-check that the actor is an active `ADMIN` (`PermissionError`
+│ +`401`/`403`), alongside the existing route guard.
+│
+│  - Soft delete / restore use `expectedVersion` compare-and-swap
+│    (`where version = expectedVersion`), increment `version`, and write
+│ docs/runbooks/trash.md
+│ @@ -67,7 +67,8 @@
+│    `Client.lastContactedAt` as the newest `calledAt` among non-deleted calls for
+│    the client. A change updates the client (version increment) and audits
+│    `client.last_contacted_changed`. Restoring a client also re-checks primary
+│ -  contact and `lastContactedAt`.
+│ +  contact and `lastContactedAt`, and the restore response returns the actual
+│ +  post-recalculation `Client` version even when it incremented more than once.
+│  - Deleting a contact or call while its client is tombstoned is allowed so
+│    provenance can be recorded; restore still requires the parent visible.
+│
+│ docs/runbooks/trash.md
+│ @@ -83,11 +83,15 @@
+│  - the active administrator's current password.
+│
+│  Fresh password proof checks the actor row is `ACTIVE` and `ADMIN`, verifies
+│ -the PBKDF2 hash with the existing password verifier, and is rate-limited via
+│ -the existing `consumeRateLimit` store under scope `trash.permanent-delete`
+│ -(5 attempts per 15 minutes per actor, hashed bucket keys). Wrong password ->
+│ -`403 INVALID_PASSWORD`; exceeded limit -> `429 RATE_LIMITED`. Passwords are
+│ -never logged, audited or returned.
+│ +the PBKDF2 hash with the existing password verifier (capped at the existing
+│ +`PASSWORD_MAX_LENGTH`), and is rate-limited via the existing
+│ +`consumeRateLimit` store under scope `trash.permanent-delete` (5 attempts per
+│ +15 minutes per actor, hashed bucket keys). After PBKDF2 succeeds, the
+│ +transaction locks the root `Client` row first and then locks the actor `User`
+│ +row, re-checking that the actor is still an active `ADMIN` with the same
+│ +password hash and version before any irreversible deletion. Wrong password or
+│ +a credential/state change in that window -> `403 INVALID_PASSWORD`; exceeded
+│ +limit -> `429 RATE_LIMITED`. Passwords are never logged, audited or returned.
+│
+│  Eligibility and dependency handling:
+│
+Implemented the Trash concurrency correction.
+
+Changed files:
+- src/server/services/trash/index.ts
+  - Resolves immutable root Client id outside the transaction for child targets.
+  - Locks Client row first with parameterized `SELECT id FROM Client WHERE id = ? FOR UPDATE` in soft-delete, restore and permanent-delete transactions.
+  - Re-reads child/parent state and version after acquiring the lock.
+  - Restore response now returns the actual final Client version after primary-contact and lastContactedAt recalculations.
+  - Permanent delete caps PBKDF2 input at `PASSWORD_MAX_LENGTH`, locks Client then actor User row, and re-checks active ADMIN, password hash and actor version before irreversible deletion.
+  - Added active-admin direct-service checks to list/soft-delete/restore/permanent-delete.
+- tests/integration/trash.test.ts
+  - Added MySQL tests for multi-increment restore version, blocked child mutation with clean stale conflict, concurrent call delete/publication invariant, locked credential recheck, password-length cap and inactive-admin direct service rejection.
+- docs/runbooks/trash.md
+  - Documented lock order, direct-service authorization, final restore version and credential recheck behavior.
+
+Verification actually run:
+- `pnpm exec tsc --noEmit` — passed
+- `pnpm exec eslint src/server/services/trash src/app/api/trash src/lib/validation/trash "src/app/(workspace)/trash" tests/unit/trash-validation.test.ts tests/integration/trash.test.ts` — passed
+- `pnpm exec eslint src/server/services/trash tests/integration/trash.test.ts` — passed after doc edit
+- `pnpm exec vitest run --config vitest.config.ts tests/unit/trash-validation.test.ts` — 6 passed
+- `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/trash.test.ts` — 14 passed
+
+LANE NOTES:
+- Assumption: direct-service active-admin verification uses `PermissionError` (401/403), matching `calls` service conventions; existing route guard remains unchanged.
+- Permanent delete transaction lock order is root Client first, then actor User row, to avoid deadlock with other client mutations that later insert ActivityLog rows referencing the actor.
+- Other domains' modified/untracked workspace files were not touched. No commit/push/deploy performed; `dream_build.md` unchanged.
+
+session_id: local-6729a1fd8f671bbae6d75baa6c67a746552c1ce71bcccc84cd11b3af5c939583
+EXIT=0

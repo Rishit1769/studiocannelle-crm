@@ -1,0 +1,644 @@
+FORCE lane identity resuming local-79eba591054fe863e1110800aefe45fb3fda0ee72e536aff2007cc9c578c8486
+↻ Resumed session local-79eba591054fe863e1110800aefe45fb3fda0ee72e536aff2007cc9c578c8486 (1 user message, 76 total messages)
+│ src/server/auth/service.ts
+│ @@ -2,6 +2,7 @@
+│  import {
+│    ALLOWED_ADMIN_IDENTITIES,
+│    INVITE_TOKEN_TTL_MS,
+│ +  PASSWORD_MAX_LENGTH,
+│    RECOVERY_TOKEN_TTL_MS,
+│    SESSION_TTL_MS,
+│    isValidEmail,
+│ src/server/auth/service.ts
+│ @@ -126,11 +126,13 @@
+│
+│    const password = [REDACTED] input.password === "string" ? input.password : "";
+│    let passwordOk = false;
+│ -  if (user?.passwordHash) {
+│ -    passwordOk = await verifyPassword(password, user.passwordHash);
+│ -  } else {
+│ -    // Equalize timing for unknown/pending accounts without a stored hash.
+│ -    await verifyPassword(password, DUMMY_PASSWORD_HASH);
+│ +  if (password.length <= PASSWORD_MAX_LENGTH) {
+│ +    if (user?.passwordHash) {
+│ +      passwordOk = await verifyPassword(password, user.passwordHash);
+│ +    } else {
+│ +      // Equalize timing for unknown/pending accounts without a stored hash.
+│ +      await verifyPassword(password, DUMMY_PASSWORD_HASH);
+│ +    }
+│    }
+│
+│    if (!user || !passwordOk || user.state !== "ACTIVE" || user.role !== "ADMIN") {
+│ src/app/api/auth/sign-out/route.ts
+│ @@ -21,25 +21,21 @@
+│    );
+│    const token = [REDACTED]
+│    if (token) {
+│ -    const prisma = await getPrismaClient();
+│ -    const secure = shouldUseSecureCookie();
+│ -    let session: Awaited<ReturnType<typeof verifySession>>;
+│      try {
+│ -      session = await verifySession(prisma, {
+│ +      const prisma = await getPrismaClient();
+│ +      const secure = shouldUseSecureCookie();
+│ +      const session = await verifySession(prisma, {
+│          token,
+│          secret: [REDACTED],
+│          salt: sessionCookieName(secure),
+│        });
+│ +      if (session) {
+│ +        await signOut(prisma, { sessionId: session.sessionId, userId: session.userId });
+│ +      }
+│      } catch {
+│ -      // The session could not be verified, so we cannot confirm revocation.
+│ +      // The session could not be verified or revoked, so do not clear the
+│ +      // cookie or report success; the client may retry.
+│        return failure;
+│ -    }
+│ -    if (session) {
+│ -      try {
+│ -        await signOut(prisma, { sessionId: session.sessionId, userId: session.userId });
+│ -      } catch {
+│ -        return failure;
+│ -      }
+│      }
+│    }
+│
+│ next.config.ts
+│ @@ -1,8 +1,22 @@
+│  import type { NextConfig } from "next";
+│ +
+│ +const tokenPageHeaders = [
+│ +  { key: "Cache-Control", value: "no-store, max-age=0" },
+│ +  { key: "Pragma", value: "no-cache" },
+│ +  { key: "Referrer-Policy", value: "no-referrer" },
+│ +];
+│
+│  const nextConfig: NextConfig = {
+│    poweredByHeader: false,
+│    reactStrictMode: true,
+│ +  async headers() {
+│ +    return [
+│ +      { source: "/activate", headers: tokenPageHeaders },
+│ +      { source: "/activate/:path*", headers: tokenPageHeaders },
+│ +      { source: "/recover", headers: tokenPageHeaders },
+│ +      { source: "/recover/:path*", headers: tokenPageHeaders },
+│ +    ];
+│ +  },
+│  };
+│
+│  export default nextConfig;
+│ tests/e2e/global-setup.ts
+│ @@ -0,0 +1,5 @@
+│ +import { getTestDatabaseUrl, runTestMigrations } from "../integration/helpers/test-db";
+│ +
+│ +export default async function globalSetup(): Promise<void> {
+│ +  runTestMigrations(getTestDatabaseUrl());
+│ +}
+│ tests/e2e/helpers/db.ts
+│ @@ -0,0 +1,12 @@
+│ +import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+│ +import { PrismaClient } from "../../../src/generated/prisma-node/client";
+│ +import { normalizeMariaDbUrl } from "../../../src/server/db/url";
+│ +import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
+│ +
+│ +/** Node Prisma client bound only to the guarded isolated test database. */
+│ +export function createE2ePrisma(): PrismaClient {
+│ +  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(getTestDatabaseUrl()), {
+│ +    useTextProtocol: true,
+│ +  });
+│ +  return new PrismaClient({ adapter });
+│ +}
+│ playwright.config.ts
+│ @@ -1,13 +1,30 @@
+│ +import { randomBytes } from "node:crypto";
+│  import { defineConfig, devices } from "@playwright/test";
+│ +import { getTestDatabaseUrl } from "./tests/integration/helpers/test-db";
+│ +
+│ +// Guarded isolated test database only: refuses anything that is not a
+│ +// loopback `_test` database. No real credentials or environment files are used.
+│ +const testDatabaseUrl = getTestDatabaseUrl();
+│ +// Generated per run, test-only; never logged or committed.
+│ +const testAuthSecret = [REDACTED]"hex");
+│ +const baseURL = "http://127.0.0.1:3000";
+│ +
+│ +const inheritedEnv = Object.fromEntries(
+│ +  Object.entries(process.env).filter(
+│ +    (entry): entry is [string, string] => typeof entry[1] === "string",
+│ +  ),
+│ +);
+│
+│  export default defineConfig({
+│    testDir: "./tests/e2e",
+│ +  globalSetup: "./tests/e2e/global-setup.ts",
+│    fullyParallel: false,
+│ +  workers: 1,
+│    forbidOnly: Boolean(process.env.CI),
+│    retries: process.env.CI ? 1 : 0,
+│    reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
+│    use: {
+│ -    baseURL: "http://127.0.0.1:3000",
+│ +    baseURL,
+│      trace: "retain-on-failure",
+│    },
+│    projects: [
+│ @@ -18,8 +35,15 @@
+│    ],
+│    webServer: {
+│      command: "pnpm build && pnpm exec next start -H 127.0.0.1 -p 3000",
+│ -    url: "http://127.0.0.1:3000/api/health",
+│ -    reuseExistingServer: !process.env.CI,
+│ +    url: `${baseURL}/api/health`,
+│ +    reuseExistingServer: false,
+│      timeout: 180_000,
+│ +    env: {
+│ +      ...inheritedEnv,
+│ +      DATABASE_URL: testDatabaseUrl,
+│ +      AUTH_SECRET: [REDACTED],
+│ +      APP_BASE_URL: baseURL,
+│ +      NODE_ENV: "production",
+│ +    },
+│    },
+│  });
+│ tests/e2e/auth.spec.ts
+│ @@ -0,0 +1,297 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { test, expect, type BrowserContext } from "@playwright/test";
+│ +import { createE2ePrisma } from "./helpers/db";
+│ +import { generateOpaqueToken, hashAuthToken } from "../../src/server/auth/tokens";
+│ +import { hashPassword } from "../../src/server/auth/password";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ +
+│ +const prisma = createE2ePrisma();
+│ +
+│ +type Fixture = {
+│ +  userIds: Set<string>;
+│ +  emails: Set<string>;
+│ +  rateKeys: Set<string>;
+│ +};
+│ +
+│ +function newFixture(): Fixture {
+│ +  return { userIds: new Set(), emails: new Set(), rateKeys: new Set() };
+│ +}
+│ +
+│ +async function trackRate(f: Fixture, scope: string, identifier: string): Promise<void> {
+│ +  f.rateKeys.add(await hashRateLimitKey(scope, identifier));
+│ +}
+│ +
+│ +async function cleanup(f: Fixture): Promise<void> {
+│ +  const userIds = [...f.userIds];
+│ +  const emails = [...f.emails];
+│ +  const rateKeys = [...f.rateKeys];
+│ +  if (userIds.length) {
+│ +    await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
+│ +    await prisma.activityLog.deleteMany({
+│ +      where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: userIds } }] },
+│ +    });
+│ +  }
+│ +  if (emails.length) {
+│ +    await prisma.verificationToken.deleteMany({ where: { identifier: { in: emails } } });
+│ +    await prisma.activityLog.deleteMany({ where: { entityId: { in: emails } } });
+│ +  }
+│ +  if (rateKeys.length) {
+│ +    await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
+│ +  }
+│ +  if (userIds.length) {
+│ +    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+│ +  }
+│ +}
+│ +
+│ +function uniqueEmail(label: string): string {
+│ +  return `e2e-auth-${label}-${randomUUID()}@example.test`;
+│ +}
+│ +
+│ +function uniqueIp(): string {
+│ +  return `e2e-ip-${randomUUID()}`;
+│ +}
+│ +
+│ +async function createPendingUser(f: Fixture, label: string) {
+│ +  const email = uniqueEmail(label);
+│ +  const user = await prisma.user.create({
+│ +    data: { email, name: "Synthetic E2E Pending", role: "ADMIN", state: "PENDING" },
+│ +  });
+│ +  f.userIds.add(user.id);
+│ +  f.emails.add(email);
+│ +  return { user, email };
+│ +}
+│ +
+│ +async function createActiveUser(f: Fixture, label: string, password = "[REDACTED]") {
+│ +  const email = uniqueEmail(label);
+│ +  const user = await prisma.user.create({
+│ +    data: {
+│ +      email,
+│ +      name: "Synthetic E2E Active",
+│ +      role: "ADMIN",
+│ +      state: "ACTIVE",
+│ +      passwordHash: await hashPassword(password),
+│ +      activatedAt: new Date(),
+│ +    },
+│ +  });
+│ +  f.userIds.add(user.id);
+│ +  f.emails.add(email);
+│ +  return { user, email, password };
+│ … omitted 219 diff line(s) across 1 additional file(s)/section(s)
+│ docs/runbooks/auth-setup.md
+│ @@ -144,6 +144,32 @@
+│  - Audit entries record action, entity and minimal metadata only — never
+│    password hashes, tokens or secrets.
+│
+│ +## Browser verification (production build, isolated test database)
+│ +
+│ +`pnpm test:e2e` starts a production `next build`/`next start` server on
+│ +`127.0.0.1:3000` with `reuseExistingServer: false`. The Playwright config
+│ +requires the guarded loopback `TEST_DATABASE_URL` (loaded from `.env.test` or
+│ +the process environment), maps it to the server's `DATABASE_URL`, and
+│ +generates a per-run test-only `AUTH_SECRET` in memory. No real `.env`
+│ +credentials are loaded, the URL/secret are never logged, and the test server
+│ +never attaches to an existing server. `tests/e2e/global-setup.ts` applies
+│ +migrations to the guarded `_test` database before browser tests run.
+│ +
+│ +Browser tests create synthetic pending/active/inactive members with unique
+│ +emails and clean up their exact User, Session, VerificationToken,
+│ +ActivityLog and hashed AuthRateLimit rows afterwards. They exercise real
+│ +activation, sign-in, protected workspace access, secure session cookie flags
+│ +(`__Secure-authjs.session-token`, HttpOnly, Secure, SameSite=Lax, Path=/,
+│ +~8 hour expiry), generic denial for unknown/inactive accounts and oversized
+│ +passwords, sign-out revocation with replay rejection, and token-page headers.
+│ +`/activate` and `/recover` responses send `Referrer-Policy: no-referrer` and
+│ +`Cache-Control: no-store`.
+│ +
+│ +Sign-in rejects passwords longer than 128 characters with the same generic
+│ +denial before any PBKDF2 work. Sign-out acquires the database client inside
+│ +its error handling and reports failure (retaining the cookie for retry) if a
+│ +valid session cannot be verified or revoked.
+│ +
+│  ## Verification commands
+│
+│  ```bash
+│ @@ -157,5 +183,5 @@
+│  pnpm cf:build
+│  ```
+│
+│ -Integration tests use synthetic identities and clean up exact records from
+│ -the isolated `_test` database.
+│ +Integration and browser tests use synthetic identities and clean up exact
+│ +records from the isolated `_test` database.
+│ playwright.config.ts
+│ @@ -7,7 +7,7 @@
+│  const testDatabaseUrl = getTestDatabaseUrl();
+│  // Generated per run, test-only; never logged or committed.
+│  const testAuthSecret = [REDACTED]"hex");
+│ -const baseURL = "http://127.0.0.1:3000";
+│ +const baseURL = "http://127.0.0.1:3100";
+│
+│  const inheritedEnv = Object.fromEntries(
+│    Object.entries(process.env).filter(
+│ playwright.config.ts
+│ @@ -34,7 +34,7 @@
+│      },
+│    ],
+│    webServer: {
+│ -    command: "pnpm build && pnpm exec next start -H 127.0.0.1 -p 3000",
+│ +    command: "pnpm build && pnpm exec next start -H 127.0.0.1 -p 3100",
+│      url: `${baseURL}/api/health`,
+│      reuseExistingServer: false,
+│      timeout: 180_000,
+│ docs/runbooks/auth-setup.md
+│ @@ -147,7 +147,7 @@
+│  ## Browser verification (production build, isolated test database)
+│
+│  `pnpm test:e2e` starts a production `next build`/`next start` server on
+│ -`127.0.0.1:3000` with `reuseExistingServer: false`. The Playwright config
+│ +`127.0.0.1:3100` with `reuseExistingServer: false`. The Playwright config
+│  requires the guarded loopback `TEST_DATABASE_URL` (loaded from `.env.test` or
+│  the process environment), maps it to the server's `DATABASE_URL`, and
+│  generates a per-run test-only `AUTH_SECRET` in memory. No real `.env`
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -0,0 +1,130 @@
+│ +import { createNodePrismaClient } from "../../src/server/db/node-client";
+│ +import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
+│ +import { generateOpaqueToken, hashAuthToken } from "../../src/server/auth/tokens";
+│ +import { hashPassword } from "../../src/server/auth/password";
+│ +
+│ +/**
+│ + * Small controlled fixture runner for isolated browser tests. Runs under tsx so
+│ + * the generated Node Prisma client can load as ESM. Only touches the guarded
+│ + * `_test` database via getTestDatabaseUrl(); never prints credentials or tokens.
+│ + */
+│ +
+│ +type Payload = Record<string, unknown>;
+│ +
+│ +function requireString(payload: Payload, key: string): string {
+│ +  const value = payload[key];
+│ +  if (typeof value !== "string" || !value) throw new Error(`Missing ${key}`);
+│ +  return value;
+│ +}
+│ +
+│ +async function main(): Promise<unknown> {
+│ +  const command = process.argv[2];
+│ +  const payload = JSON.parse(process.argv[3] ?? "{}") as Payload;
+│ +  const prisma = createNodePrismaClient(getTestDatabaseUrl());
+│ +  try {
+│ +    switch (command) {
+│ +      case "create-user": {
+│ +        const state = requireString(payload, "state");
+│ +        const password = [REDACTED] payload.password === "string" ? payload.password : [REDACTED]
+│ +        const user = await prisma.user.create({
+│ +          data: {
+│ +            email: requireString(payload, "email"),
+│ +            name: requireString(payload, "name"),
+│ +            role: "ADMIN",
+│ +            state: state as "PENDING" | "ACTIVE" | "INACTIVE",
+│ +            ...(password
+│ +              ? { passwordHash: await hashPassword(password), activatedAt: new Date() }
+│ +              : {}),
+│ +          },
+│ +        });
+│ +        return { id: user.id, email: user.email };
+│ +      }
+│ +      case "create-invite": {
+│ +        const email = requireString(payload, "email");
+│ +        const token = [REDACTED]
+│ +        const tokenHash = await hashAuthToken(token);
+│ +        await prisma.verificationToken.create({
+│ +          data: {
+│ +            identifier: email,
+│ +            purpose: "INVITE",
+│ +            tokenHash,
+│ +            expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+│ +          },
+│ +        });
+│ +        return { token, tokenHash };
+│ +      }
+│ +      case "get-user": {
+│ +        const user = await prisma.user.findUniqueOrThrow({
+│ +          where: { id: requireString(payload, "id") },
+│ +        });
+│ +        return {
+│ +          state: user.state,
+│ +          activated: user.activatedAt !== null,
+│ +          hasPasswordHash: user.passwordHash !== null,
+│ +        };
+│ +      }
+│ +      case "token-summary": {
+│ +        const tokens = await prisma.verificationToken.findMany({
+│ +          where: {
+│ +            identifier: requireString(payload, "identifier"),
+│ +            purpose: requireString(payload, "purpose") as "INVITE" | "RECOVERY",
+│ +          },
+│ +          select: { consumedAt: true },
+│ +        });
+│ +        return {
+│ +          total: tokens.length,
+│ +          unconsumed: tokens.filter((t) => t.consumedAt === null).length,
+│ +        };
+│ +      }
+│ … omitted 52 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/helpers/db.ts
+│ @@ -1,12 +1,16 @@
+│ -import { PrismaMariaDb } from "@prisma/adapter-mariadb";
+│ -import { PrismaClient } from "../../../src/generated/prisma-node/client";
+│ -import { normalizeMariaDbUrl } from "../../../src/server/db/url";
+│ -import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
+│ +import { execFileSync } from "node:child_process";
+│
+│ -/** Node Prisma client bound only to the guarded isolated test database. */
+│ -export function createE2ePrisma(): PrismaClient {
+│ -  const adapter = new PrismaMariaDb(normalizeMariaDbUrl(getTestDatabaseUrl()), {
+│ -    useTextProtocol: true,
+│ -  });
+│ -  return new PrismaClient({ adapter });
+│ +/**
+│ + * Run the isolated fixture CLI under tsx (so the generated Node Prisma client
+│ + * loads correctly) against the guarded `_test` database. Output is captured,
+│ + * never logged, and contains only synthetic fixture metadata.
+│ + */
+│ +export function fixture<T>(command: string, payload: unknown): T {
+│ +  const raw = execFileSync(
+│ +    "pnpm",
+│ +    ["exec", "tsx", "tests/e2e/helpers/fixture-cli.ts", command, JSON.stringify(payload)],
+│ +    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+│ +  );
+│ +  const line = raw.trim().split("\n").pop() ?? "";
+│ +  return JSON.parse(line) as T;
+│  }
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -1,7 +1,7 @@
+│ -import { createNodePrismaClient } from "../../src/server/db/node-client";
+│ +import { createNodePrismaClient } from "../../../src/server/db/node-client";
+│  import { getTestDatabaseUrl } from "../../integration/helpers/test-db";
+│ -import { generateOpaqueToken, hashAuthToken } from "../../src/server/auth/tokens";
+│ -import { hashPassword } from "../../src/server/auth/password";
+│ +import { generateOpaqueToken, hashAuthToken } from "../../../src/server/auth/tokens";
+│ +import { hashPassword } from "../../../src/server/auth/password";
+│
+│  /**
+│   * Small controlled fixture runner for isolated browser tests. Runs under tsx so
+│ tests/e2e/auth.spec.ts
+│ @@ -1,46 +1,32 @@
+│  import { randomUUID } from "node:crypto";
+│  import { test, expect, type BrowserContext } from "@playwright/test";
+│ -import { createE2ePrisma } from "./helpers/db";
+│ -import { generateOpaqueToken, hashAuthToken } from "../../src/server/auth/tokens";
+│ -import { hashPassword } from "../../src/server/auth/password";
+│ +import { fixture } from "./helpers/db";
+│ +import { hashAuthToken } from "../../src/server/auth/tokens";
+│  import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│
+│ -const prisma = createE2ePrisma();
+│ -
+│  type Fixture = {
+│ -  userIds: Set<string>;
+│ -  emails: Set<string>;
+│ +  userIds: string[];
+│ +  emails: string[];
+│    rateKeys: Set<string>;
+│  };
+│
+│  function newFixture(): Fixture {
+│ -  return { userIds: new Set(), emails: new Set(), rateKeys: new Set() };
+│ +  return { userIds: [], emails: [], rateKeys: new Set() };
+│  }
+│
+│  async function trackRate(f: Fixture, scope: string, identifier: string): Promise<void> {
+│    f.rateKeys.add(await hashRateLimitKey(scope, identifier));
+│  }
+│
+│ -async function cleanup(f: Fixture): Promise<void> {
+│ -  const userIds = [...f.userIds];
+│ -  const emails = [...f.emails];
+│ -  const rateKeys = [...f.rateKeys];
+│ -  if (userIds.length) {
+│ -    await prisma.session.deleteMany({ where: { userId: { in: userIds } } });
+│ -    await prisma.activityLog.deleteMany({
+│ -      where: { OR: [{ actorId: { in: userIds } }, { entityId: { in: userIds } }] },
+│ -    });
+│ -  }
+│ -  if (emails.length) {
+│ -    await prisma.verificationToken.deleteMany({ where: { identifier: { in: emails } } });
+│ -    await prisma.activityLog.deleteMany({ where: { entityId: { in: emails } } });
+│ -  }
+│ -  if (rateKeys.length) {
+│ -    await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
+│ -  }
+│ -  if (userIds.length) {
+│ -    await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+│ -  }
+│ +function cleanup(f: Fixture): number {
+│ +  const result = fixture<{ ok: boolean; remainingRateKeys: number }>("cleanup", {
+│ +    userIds: f.userIds,
+│ +    emails: f.emails,
+│ +    rateKeys: [...f.rateKeys],
+│ +  });
+│ +  expect(result.ok).toBe(true);
+│ +  expect(result.remainingRateKeys).toBe(0);
+│ +  return result.remainingRateKeys;
+│  }
+│
+│  function uniqueEmail(label: string): string {
+│ @@ -51,69 +37,68 @@
+│    return `e2e-ip-${randomUUID()}`;
+│  }
+│
+│ -async function createPendingUser(f: Fixture, label: string) {
+│ -  const email = uniqueEmail(label);
+│ -  const user = await prisma.user.create({
+│ -    data: { email, name: "Synthetic E2E Pending", role: "ADMIN", state: "PENDING" },
+│ -  });
+│ -  f.userIds.add(user.id);
+│ -  f.emails.add(email);
+│ -  return { user, email };
+│ -}
+│ -
+│ -async function createActiveUser(f: Fixture, label: string, password = "[REDACTED]") {
+│ -  const email = uniqueEmail(label);
+│ -  const user = await prisma.user.create({
+│ -    data: {
+│ … omitted 258 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/auth.spec.ts
+│ @@ -1,7 +1,6 @@
+│  import { randomUUID } from "node:crypto";
+│  import { test, expect, type BrowserContext } from "@playwright/test";
+│  import { fixture } from "./helpers/db";
+│ -import { hashAuthToken } from "../../src/server/auth/tokens";
+│  import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│
+│  type Fixture = {
+│ tests/e2e/auth.spec.ts
+│ @@ -91,6 +91,9 @@
+│        return fixture<{ total: number; revoked: number; active: number }>("session-summary", {
+│          userId,
+│        });
+│ +    },
+│ +    rateKeys(keys: string[]) {
+│ +      return fixture<{ count: number }>("rate-key-count", { keys });
+│      },
+│    };
+│  }
+│ tests/e2e/auth.spec.ts
+│ @@ -232,19 +232,32 @@
+│      await page.goto("/sign-in");
+│      await page.getByLabel("Email").fill(inactive.email);
+│      await page.getByLabel("Password").fill(inactive.password);
+│ -    await page.getByRole("button", { name: "Sign in" }).click();
+│ -    await expect(page.getByRole("alert")).toHaveText("Invalid email or password.");
+│ +    const [inactiveResponse] = await Promise.all([
+│ +      page.waitForResponse(
+│ +        (r) => r.url().endsWith("/api/auth/sign-in") && r.request().method() === "POST",
+│ +      ),
+│ +      page.getByRole("button", { name: "Sign in" }).click(),
+│ +    ]);
+│ +    expect(inactiveResponse.status()).toBe(401);
+│ +    await expect(page.locator("form p[role='alert']")).toHaveText("Invalid email or password.");
+│      await expect(page).toHaveURL(/\/sign-in$/);
+│
+│      await page.getByLabel("Email").fill(unknownEmail);
+│      await page.getByLabel("Password").fill("Unknown-Password-42!");
+│ -    await page.getByRole("button", { name: "Sign in" }).click();
+│ -    await expect(page.getByRole("alert")).toHaveText("Invalid email or password.");
+│ +    const [unknownResponse] = await Promise.all([
+│ +      page.waitForResponse(
+│ +        (r) => r.url().endsWith("/api/auth/sign-in") && r.request().method() === "POST",
+│ +      ),
+│ +      page.getByRole("button", { name: "Sign in" }).click(),
+│ +    ]);
+│ +    expect(unknownResponse.status()).toBe(401);
+│ +    await expect(page.locator("form p[role='alert']")).toHaveText("Invalid email or password.");
+│      await expect(page).toHaveURL(/\/sign-in$/);
+│
+│      const cookies = await context.cookies(baseURL);
+│      expect(cookies.some((c) => c.name === "__Secure-authjs.session-token")).toBe(false);
+│      expect(helpers.sessions(inactive.id).total).toBe(0);
+│ +    expect(helpers.rateKeys([...f.rateKeys]).count).toBe(3);
+│    } finally {
+│      cleanup(f);
+│    }
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -87,6 +87,13 @@
+│            active: sessions.filter((s) => s.revokedAt === null).length,
+│          };
+│        }
+│ +      case "rate-key-count": {
+│ +        const keys = Array.isArray(payload.keys) ? (payload.keys as string[]) : [];
+│ +        const count = keys.length
+│ +          ? await prisma.authRateLimit.count({ where: { key: { in: keys } } })
+│ +          : 0;
+│ +        return { count };
+│ +      }
+│        case "cleanup": {
+│          const userIds = Array.isArray(payload.userIds) ? (payload.userIds as string[]) : [];
+│          const emails = Array.isArray(payload.emails) ? (payload.emails as string[]) : [];
+│ tests/e2e/auth.spec.ts
+│ @@ -148,6 +148,7 @@
+│        total: 1,
+│        unconsumed: 0,
+│      });
+│ +    expect(helpers.rateKeys([...f.rateKeys]).count).toBe(2);
+│    } finally {
+│      cleanup(f);
+│    }
+│ tests/e2e/auth.spec.ts
+│ @@ -193,6 +193,7 @@
+│      // HttpOnly cookie is not readable from page script.
+│      const pageCookies = await page.evaluate(() => document.cookie);
+│      expect(pageCookies).not.toContain("__Secure-authjs.session-token");
+│ +    expect(helpers.rateKeys([...f.rateKeys]).count).toBe(2);
+│
+│      await page.getByRole("button", { name: "Sign out" }).click();
+│      await expect(page).toHaveURL(/\/sign-in$/);
+│ tests/e2e/auth.spec.ts
+│ @@ -293,6 +293,7 @@
+│      }
+│      expect(helpers.sessions(active.id).total).toBe(0);
+│      expect(helpers.user(active.id).state).toBe("ACTIVE");
+│ +    expect(helpers.rateKeys([...f.rateKeys]).count).toBe(3);
+│    } finally {
+│      cleanup(f);
+│    }
+Implemented browser-level auth verification and related hardening. dream_build.md untouched; no commits, deployments, real accounts, or secrets exposed.
+
+Changed files
+- playwright.config.ts: requires guarded loopback TEST_DATABASE_URL, maps it to server DATABASE_URL, generates per-run test-only AUTH_SECRET, sets APP_BASE_URL, disables server reuse, runs production build/start on 127.0.0.1:3100, adds global setup.
+- tests/e2e/global-setup.ts: applies migrations to the guarded `_test` database.
+- tests/e2e/helpers/db.ts, tests/e2e/helpers/fixture-cli.ts: controlled tsx fixture runner for synthetic users/tokens/session/rate-key inspection and exact cleanup; no credentials or tokens printed.
+- tests/e2e/auth.spec.ts: browser tests for token-page headers, pending-member activation, secure session cookie flags, workspace access, sign-out revocation plus old-cookie replay rejection, generic unknown/inactive denial, oversized password denial, and exact cleanup of users/tokens/sessions/audit/rate-limit rows.
+- src/server/auth/service.ts: sign-in rejects passwords over 128 chars with generic 401 before PBKDF2.
+- src/app/api/auth/sign-out/route.ts: database acquisition and verification/revocation are inside error handling; failures return 500 without clearing cookie.
+- next.config.ts: `/activate` and `/recover` (and subpaths) send `Referrer-Policy: no-referrer`, `Cache-Control: no-store, max-age=0`, `Pragma: no-cache`.
+- docs/runbooks/auth-setup.md: documented browser verification setup, headers, password cap, sign-out behavior, cleanup.
+
+Verification run
+- pnpm prisma validate — passed
+- pnpm lint — passed
+- pnpm typecheck — passed
+- pnpm test:e2e — 11 passed (5 new auth tests + 6 existing smoke)
+- pnpm test:unit — 23 passed
+- pnpm test:integration — 26 passed
+
+LANE NOTES
+- E2E uses port 3100 because an existing process was listening on 3000; `reuseExistingServer: false` is enforced and the pre-existing server was not touched.
+- Playwright cannot directly import the generated Node Prisma client (ESM `import.meta` under its TS loader), so DB fixture setup/verification/cleanup runs through tests/e2e/helpers/fixture-cli.ts under tsx against the guarded test DB.
+- No CI workflow edit was needed: existing job env supplies guarded TEST_DATABASE_URL and the Playwright config handles generated AUTH_SECRET, test DB mapping and production server env.
+
+session_id: local-79eba591054fe863e1110800aefe45fb3fda0ee72e536aff2007cc9c578c8486
+EXIT=0

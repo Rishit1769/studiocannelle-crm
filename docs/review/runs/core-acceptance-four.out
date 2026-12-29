@@ -1,0 +1,210 @@
+FORCE lane release-validation resuming local-38e523009b7a96d2beb4b7991aa17257e46a7d32b52846b8ef5dd3b6063122a4
+↻ Resumed session local-38e523009b7a96d2beb4b7991aa17257e46a7d32b52846b8ef5dd3b6063122a4 (1 user message, 43 total messages)
+│ tests/integration/phase1-acceptance.test.ts
+│ @@ -0,0 +1,498 @@
+│ +import { spawnSync } from "node:child_process";
+│ +import { randomBytes, randomUUID } from "node:crypto";
+│ +import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import { ALLOWED_ADMIN_IDENTITIES } from "@/server/auth/constants";
+│ +import {
+│ +  bootstrapAdmins,
+│ +  issueInviteToken,
+│ +} from "@/server/auth/service";
+│ +import { generateOpaqueToken, hashAuthToken } from "@/server/auth/tokens";
+│ +import { hashPassword } from "@/server/auth/password";
+│ +import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import { POST as activateRoute } from "@/app/api/auth/activate/route";
+│ +import { POST as signInRoute } from "@/app/api/auth/sign-in/route";
+│ +import { GET as clientsListRoute, POST as clientsCreateRoute } from "@/app/api/clients/route";
+│ +import { GET as clientDetailRoute, PATCH as clientPatchRoute } from "@/app/api/clients/[id]/route";
+│ +
+│ +vi.mock("@/server/db", () => ({
+│ +  getPrismaClient: async () =>
+│ +    (globalThis as { __phase1AcceptancePrisma?: unknown }).__phase1AcceptancePrisma,
+│ +  resolveRuntimeDatabaseUrl: async () => "",
+│ +  createPrismaClient: () => {
+│ +    throw new Error("Runtime Prisma client is not used in integration tests.");
+│ +  },
+│ +}));
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +const FIXED_ORIGIN = "http://localhost:3000";
+│ +const FRESH_DB_PATTERN = /^studiocanelle_p1acc_[0-9a-f]{8}_test$/;
+│ +
+│ +type BaseConnection = {
+│ +  host: string;
+│ +  port: string;
+│ +  user: string;
+│ +  password: [REDACTED]
+│ +};
+│ +
+│ +type FreshTestDatabase = {
+│ +  name: string;
+│ +  url: string;
+│ +  base: BaseConnection;
+│ +};
+│ +
+│ +let freshDb: FreshTestDatabase;
+│ +let freshDbCreated = false;
+│ +let prisma: NodePrismaClient;
+│ +
+│ +function parseBaseConnection(rawTestDatabaseUrl: string): BaseConnection {
+│ +  const url = new URL(rawTestDatabaseUrl.replace(/^mysql:\/\//i, "mariadb://"));
+│ +  return {
+│ +    host: url.hostname,
+│ +    port: url.port || "3306",
+│ +    user: decodeURIComponent(url.username),
+│ +    password: [REDACTED],
+│ +  };
+│ +}
+│ +
+│ +function mysqlArgs(base: BaseConnection, extra: string[] = []): string[] {
+│ +  return [
+│ +    "--protocol=TCP",
+│ +    "-h",
+│ +    base.host,
+│ +    "-P",
+│ +    base.port,
+│ +    "-u",
+│ +    base.user,
+│ +    "--default-character-set=utf8mb4",
+│ +    ...extra,
+│ +  ];
+│ +}
+│ +
+│ +function mysqlEnv(base: BaseConnection): NodeJS.ProcessEnv & { MYSQL_PWD?: string } {
+│ +  const env: NodeJS.ProcessEnv & { MYSQL_PWD?: string } = {
+│ +    ...process.env,
+│ +    WRANGLER_SEND_METRICS: "false",
+│ +  };
+│ +  if (base.password) env.MYSQL_PWD = base.password;
+│ … omitted 420 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/workspace-acceptance.spec.ts
+│ @@ -0,0 +1,165 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { test, expect, type Page, type Locator } from "@playwright/test";
+│ +import { fixture } from "./helpers/db";
+│ +import { hashRateLimitKey } from "../../src/server/auth/rate-limit";
+│ +
+│ +async function tabTo(page: Page, target: Locator, maxTabs = 100): Promise<void> {
+│ +  for (let index = 0; index < maxTabs; index += 1) {
+│ +    await page.keyboard.press("Tab");
+│ +    if (await target.evaluate((element) => element === document.activeElement)) return;
+│ +  }
+│ +  throw new Error("Could not reach the target element using Tab alone.");
+│ +}
+│ +
+│ +test("keyboard-only accessible skip/navigation, global search and quick-add flows", async ({
+│ +  browser,
+│ +  baseURL,
+│ +}) => {
+│ +  const origin = baseURL ?? "http://127.0.0.1:3100";
+│ +  const tag = randomUUID().slice(0, 8);
+│ +  const email = `e2e-keyboard-${tag}@example.test`;
+│ +  const ip = `e2e-keyboard-ip-${tag}`;
+│ +  const password = "[REDACTED]";
+│ +  const rateKeys = [
+│ +    await hashRateLimitKey("sign-in-email", email),
+│ +    await hashRateLimitKey("sign-in-ip", ip),
+│ +  ];
+│ +  const createdUser = fixture<{ id: string }>("create-user", {
+│ +    email,
+│ +    name: `Synthetic Keyboard Admin ${tag}`,
+│ +    state: "ACTIVE",
+│ +    password,
+│ +  });
+│ +  const leadA = fixture<{ clientId: string; brandName: string }>("create-client", {
+│ +    ownerId: createdUser.id,
+│ +    brandName: `Keyboard Search Lead ${tag} Alpha`,
+│ +    contactName: `Keyboard Contact ${tag}`,
+│ +  });
+│ +  const leadB = fixture<{ clientId: string; brandName: string }>("create-client", {
+│ +    ownerId: createdUser.id,
+│ +    brandName: `Keyboard Search Lead ${tag} Beta`,
+│ +    contactName: `Keyboard Contact Beta ${tag}`,
+│ +  });
+│ +  const clientIds = [leadA.clientId, leadB.clientId];
+│ +  let context: Awaited<ReturnType<typeof browser.newContext>> | null = null;
+│ +
+│ +  try {
+│ +    context = await browser.newContext({
+│ +      baseURL: origin,
+│ +      viewport: { width: 1280, height: 900 },
+│ +    });
+│ +    await context.setExtraHTTPHeaders({ "x-forwarded-for": ip });
+│ +    const page = await context.newPage();
+│ +
+│ +    // Keyboard-only sign-in: Tab reaches Email, Password and Sign in.
+│ +    await page.goto(`${origin}/sign-in`);
+│ +    await expect(page.getByRole("heading", { name: "Sign in", level: 1 })).toBeVisible();
+│ +    await page.keyboard.press("Tab");
+│ +    await expect(page.getByLabel("Email")).toBeFocused();
+│ +    await page.keyboard.type(email);
+│ +    await page.keyboard.press("Tab");
+│ +    await expect(page.getByLabel("Password")).toBeFocused();
+│ +    await page.keyboard.type(password);
+│ +    await page.keyboard.press("Tab");
+│ +    await expect(page.getByRole("button", { name: "Sign in" })).toBeFocused();
+│ +    await page.keyboard.press("Enter");
+│ +    await expect(page).not.toHaveURL(/\/sign-in$/);
+│ +    await expect(page.getByRole("heading", { name: "Home", level: 1 })).toBeVisible();
+│ +
+│ +    // Skip link is the first tab stop and moves focus to main content.
+│ +    await page.keyboard.press("Tab");
+│ +    const skipLink = page.getByRole("link", { name: "Skip to main content" });
+│ +    await expect(skipLink).toBeFocused();
+│ +    await page.keyboard.press("Enter");
+│ +    await expect(page).toHaveURL(/#main-content$/);
+│ +    await expect
+│ +      .poll(() => page.evaluate(() => document.activeElement?.id ?? ""))
+│ +      .toBe("main-content");
+│ +
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/workspace-acceptance.spec.ts
+│ @@ -113,12 +113,17 @@
+│      expect(selectedId).toBeTruthy();
+│      const selectedOption = page.locator(`[id="${selectedId}"]`);
+│      const selectedHref = await selectedOption.getAttribute("href");
+│ -    const selectedTitle = (await selectedOption.locator("span").first().textContent())?.trim() ?? "";
+│      expect(selectedHref).toMatch(/^\/clients\/.+/);
+│ -    expect(selectedTitle).toContain(tag);
+│ +    const expectedTitle =
+│ +      selectedHref === `/clients/${leadA.clientId}`
+│ +        ? leadA.brandName
+│ +        : selectedHref === `/clients/${leadB.clientId}`
+│ +          ? leadB.brandName
+│ +          : "";
+│ +    expect(expectedTitle).not.toBe("");
+│      await page.keyboard.press("Enter");
+│      await expect(page).toHaveURL(new RegExp(`${selectedHref!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`));
+│ -    await expect(page.getByRole("heading", { name: selectedTitle, level: 1 })).toBeVisible();
+│ +    await expect(page.getByRole("heading", { name: expectedTitle, level: 1 })).toBeVisible();
+│
+│      // Keyboard-only quick-add menu: Enter opens, arrows move, Escape restores
+│      // focus to the trigger, then Enter opens and activates "New lead".
+Added Phase 1 local acceptance coverage within scope.
+
+Changed files
+- `tests/integration/phase1-acceptance.test.ts` — creates and drops a fresh guarded `studiocanelle_p1acc_<run>_test` database via loopback MySQL, applies reviewed migrations, asserts the actual four `ALLOWED_ADMIN_IDENTITIES`, bootstraps them idempotently, activates each through `/api/auth/activate` with unique random synthetic passwords, signs each in through `/api/auth/sign-in`, and proves all four can read/update/list the same synthetic lead through authenticated `/api/clients` routes regardless of owner. Also verifies unknown/inactive/pending/expired-invite/expired-session/unauth denial, generic sign-in error, no session cookie on denial, and no password hashes in responses.
+- `tests/e2e/workspace-acceptance.spec.ts` — targeted keyboard-only browser flow: Tab-only sign-in, skip link to main focus, Tab to Clients navigation, global search type/ArrowDown/ArrowUp/Enter to open a lead, and Quick add menu Enter/Arrow navigation/Escape focus restore/Enter to reach New lead form; exact fixture cleanup.
+
+Verification actually run
+- `pnpm exec vitest run --config vitest.integration.config.ts tests/integration/phase1-acceptance.test.ts` — passed.
+- `pnpm exec playwright test tests/e2e/workspace-acceptance.spec.ts` — passed.
+- `pnpm typecheck` — passed.
+- `pnpm exec eslint tests/integration/phase1-acceptance.test.ts tests/e2e/workspace-acceptance.spec.ts` — passed.
+- `pnpm test:unit` — 19 files / 117 tests passed.
+- `pnpm test:integration` — 9 files / 86 tests passed.
+- `pnpm test:e2e` — 21 Chromium tests passed.
+- Confirmed no leftover `studiocanelle_p1acc_%` databases.
+- `dream_build.md` SHA-256 unchanged (`2886963b...e1cec51`).
+
+LANE NOTES
+- No existing fixture helper changes were needed.
+- Integration test uses the real pinned identities only inside an isolated fresh `_test` database with per-run random passwords; no real credentials, mail or production/staging actions. Fresh database is dropped in `afterAll` only after re-validating its run-generated guarded name.
+- No spec edits, commits, push or deploy. Untracked `docs/review/` was pre-existing and untouched.
+
+session_id: local-38e523009b7a96d2beb4b7991aa17257e46a7d32b52846b8ef5dd3b6063122a4
+EXIT=0

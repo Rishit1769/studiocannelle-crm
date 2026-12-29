@@ -1,0 +1,956 @@
+FORCE lane lifecycle fresh session (new lane)
+│ src/lib/validation/trash/constants.ts
+│ @@ -0,0 +1,64 @@
+│ +export const TRASH_ENTITY_TYPES = [
+│ +  "Client",
+│ +  "Contact",
+│ +  "CallLog",
+│ +  "Comment",
+│ +  "Attachment",
+│ +] as const;
+│ +export type TrashEntityType = (typeof TRASH_ENTITY_TYPES)[number];
+│ +
+│ +export const TRASH_RETENTION_DAYS = 30;
+│ +export const TRASH_RETENTION_DAYS_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+│ +
+│ +export const DEFAULT_TRASH_PAGE_SIZE = 20;
+│ +export const MAX_TRASH_PAGE_SIZE = 100;
+│ +
+│ +export const PERMANENT_DELETE_RATE_LIMIT = {
+│ +  limit: 5,
+│ +  windowMs: 15 * 60 * 1000,
+│ +} as const;
+│ +export const PERMANENT_DELETE_RATE_LIMIT_SCOPE = "trash.permanent-delete";
+│ +
+│ +export const PERMANENT_DELETE_WARNING =
+│ +  "Permanent deletion cannot be undone. The record and any cascaded dependencies are removed from the database; only minimal audit metadata (type, id and counts) is kept.";
+│ +
+│ +export const ATTACHMENT_PERMANENT_DELETE_WARNING =
+│ +  "Attachments cannot be permanently deleted yet because private-object deletion is not implemented. Soft deletion remains available until the 30-day window ends.";
+│ +
+│ +export const CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING =
+│ +  "This client has attachment records. Permanent deletion is blocked until private-object deletion is implemented.";
+│ +
+│ +export const CONTACT_CALL_DEPENDENCY_WARNING =
+│ +  "This contact has dependent call logs. Remove or resolve those dependencies before permanent deletion.";
+│ +
+│ +export const EXPIRED_RESTORE_WARNING =
+│ +  "The 30-day restore window has ended. This record can no longer be restored but may still be permanently deleted.";
+│ +
+│ +export const PARENT_DELETED_RESTORE_WARNING =
+│ +  "This child record is hidden by a deleted parent. Restore the parent before restoring this record.";
+│ +
+│ +export function isTrashEntityType(value: unknown): value is TrashEntityType {
+│ +  return (
+│ +    typeof value === "string" &&
+│ +    (TRASH_ENTITY_TYPES as readonly string[]).includes(value)
+│ +  );
+│ +}
+│ +
+│ +export function permanentDeleteConfirmationFor(
+│ +  entityType: TrashEntityType,
+│ +  entityId: string,
+│ +): string {
+│ +  return `${entityType}:${entityId}`;
+│ +}
+│ +
+│ +export function trashRestorableUntil(deletedAt: Date): Date {
+│ +  return new Date(deletedAt.getTime() + TRASH_RETENTION_DAYS_MS);
+│ +}
+│ +
+│ +/**
+│ + * A record is restorable while `now` is at or before the end of its 30-day
+│ + * window. Anything strictly after the boundary is expired.
+│ + */
+│ +export function isWithinTrashRetention(deletedAt: Date, now: Date): boolean {
+│ +  return now.getTime() <= trashRestorableUntil(deletedAt).getTime();
+│ +}
+│ src/lib/validation/trash/schemas.ts
+│ @@ -0,0 +1,42 @@
+│ +import { z } from "zod";
+│ +import {
+│ +  DEFAULT_TRASH_PAGE_SIZE,
+│ +  MAX_TRASH_PAGE_SIZE,
+│ +  TRASH_ENTITY_TYPES,
+│ +} from "./constants";
+│ +
+│ +const entityIdSchema = z.string().trim().min(1).max(191);
+│ +const entityTypeSchema = z.enum(TRASH_ENTITY_TYPES);
+│ +const expectedVersionSchema = z.number().int().min(0);
+│ +
+│ +export const listTrashQuerySchema = z.object({
+│ +  type: entityTypeSchema.optional(),
+│ +  page: z.coerce.number().int().min(1).default(1),
+│ +  pageSize: z.coerce
+│ +    .number()
+│ +    .int()
+│ +    .min(1)
+│ +    .max(MAX_TRASH_PAGE_SIZE)
+│ +    .default(DEFAULT_TRASH_PAGE_SIZE),
+│ +});
+│ +export type ListTrashQuery = z.infer<typeof listTrashQuerySchema>;
+│ +
+│ +export const trashTargetSchema = z
+│ +  .object({
+│ +    entityType: entityTypeSchema,
+│ +    entityId: entityIdSchema,
+│ +    expectedVersion: expectedVersionSchema,
+│ +  })
+│ +  .strict();
+│ +export type TrashTargetInput = z.infer<typeof trashTargetSchema>;
+│ +
+│ +export const permanentDeleteSchema = z
+│ +  .object({
+│ +    entityType: entityTypeSchema,
+│ +    entityId: entityIdSchema,
+│ +    expectedVersion: expectedVersionSchema,
+│ +    confirmation: z.string().trim().min(1).max(320),
+│ +    password: [REDACTED],
+│ +  })
+│ +  .strict();
+│ +export type PermanentDeleteInput = z.infer<typeof permanentDeleteSchema>;
+│ src/lib/validation/trash/index.ts
+│ @@ -0,0 +1,2 @@
+│ +export * from "./constants";
+│ +export * from "./schemas";
+│ src/server/services/trash/index.ts
+│ @@ -0,0 +1,1381 @@
+│ +import type { AuthDb } from "@/server/auth/session";
+│ +import { verifyPassword } from "@/server/auth/password";
+│ +import { consumeRateLimit } from "@/server/auth/rate-limit";
+│ +import {
+│ +  ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ +  CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ +  CONTACT_CALL_DEPENDENCY_WARNING,
+│ +  DEFAULT_TRASH_PAGE_SIZE,
+│ +  EXPIRED_RESTORE_WARNING,
+│ +  MAX_TRASH_PAGE_SIZE,
+│ +  PARENT_DELETED_RESTORE_WARNING,
+│ +  PERMANENT_DELETE_RATE_LIMIT,
+│ +  PERMANENT_DELETE_RATE_LIMIT_SCOPE,
+│ +  PERMANENT_DELETE_WARNING,
+│ +  isWithinTrashRetention,
+│ +  permanentDeleteConfirmationFor,
+│ +  trashRestorableUntil,
+│ +  type ListTrashQuery,
+│ +  type PermanentDeleteInput,
+│ +  type TrashEntityType,
+│ +  type TrashTargetInput,
+│ +} from "@/lib/validation/trash";
+│ +
+│ +// Runtime (Cloudflare) and Node runner Prisma clients share the schema but
+│ +// have nominally different generated types. Services accept both, just like
+│ +// the auth and client service boundaries.
+│ +export type TrashDb = AuthDb;
+│ +
+│ +export type TrashActor = { userId: string };
+│ +
+│ +export class TrashServiceError extends Error {
+│ +  readonly status: number;
+│ +  readonly code: string;
+│ +  readonly details?: Record<string, unknown>;
+│ +  constructor(
+│ +    status: number,
+│ +    code: string,
+│ +    message: string,
+│ +    details?: Record<string, unknown>,
+│ +  ) {
+│ +    super(message);
+│ +    this.name = "TrashServiceError";
+│ +    this.status = status;
+│ +    this.code = code;
+│ +    this.details = details;
+│ +  }
+│ +}
+│ +
+│ +type DeletedBySummary = { id: string; name: string } | null;
+│ +
+│ +export type TrashRestoreBlockedReason = "EXPIRED" | "PARENT_DELETED" | null;
+│ +
+│ +export type TrashPermanentBlockedReason =
+│ +  | "ATTACHMENT_DELETION_UNAVAILABLE"
+│ +  | "CLIENT_HAS_ATTACHMENTS"
+│ +  | "DEPENDENT_CALL_LOGS"
+│ +  | null;
+│ +
+│ +export type TrashListItem = {
+│ +  entityType: TrashEntityType;
+│ +  id: string;
+│ +  label: string;
+│ +  deletedAt: string;
+│ +  deletedBy: DeletedBySummary;
+│ +  version: number;
+│ +  restorableUntil: string;
+│ +  expired: boolean;
+│ +  withinRetentionWindow: boolean;
+│ +  parentDeleted: boolean;
+│ +  restorable: boolean;
+│ +  restoreBlockedReason: TrashRestoreBlockedReason;
+│ +  restoreWarning: string | null;
+│ +  permanentDeletion: {
+│ +    eligible: boolean;
+│ +    blockedReason: TrashPermanentBlockedReason;
+│ +    warning: string;
+│ +    confirmation: string;
+│ +  };
+│ … omitted 1303 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/trash/index.ts
+│ @@ -343,28 +343,36 @@
+│    const offset = (page - 1) * pageSize;
+│    const type = query.type ?? null;
+│
+│ -  const unionSql = `
+│ -    SELECT id, 'Client' AS entityType, deletedAt, deletedById, version FROM \`Client\` WHERE deletedAt IS NOT NULL
+│ -    UNION ALL
+│ -    SELECT id, 'Contact' AS entityType, deletedAt, deletedById, version FROM \`Contact\` WHERE deletedAt IS NOT NULL
+│ -    UNION ALL
+│ -    SELECT id, 'CallLog' AS entityType, deletedAt, deletedById, version FROM \`CallLog\` WHERE deletedAt IS NOT NULL
+│ -    UNION ALL
+│ -    SELECT id, 'Comment' AS entityType, deletedAt, deletedById, version FROM \`Comment\` WHERE deletedAt IS NOT NULL
+│ -    UNION ALL
+│ -    SELECT id, 'Attachment' AS entityType, deletedAt, deletedById, version FROM \`Attachment\` WHERE deletedAt IS NOT NULL
+│ -  `;
+│ -
+│    const totalRows = (await db.$queryRaw`
+│      SELECT COUNT(*) AS total
+│ -    FROM (${unionSql}) AS t
+│ +    FROM (
+│ +      SELECT id, 'Client' AS entityType, deletedAt FROM \`Client\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Contact' AS entityType, deletedAt FROM \`Contact\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'CallLog' AS entityType, deletedAt FROM \`CallLog\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Comment' AS entityType, deletedAt FROM \`Comment\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Attachment' AS entityType, deletedAt FROM \`Attachment\` WHERE deletedAt IS NOT NULL
+│ +    ) AS t
+│      WHERE (${type} IS NULL OR t.entityType = ${type})
+│    `) as Array<{ total: number | bigint | string }>;
+│    const total = Number(totalRows[0]?.total ?? 0);
+│
+│    const rawRows = (await db.$queryRaw`
+│      SELECT t.id, t.entityType
+│ -    FROM (${unionSql}) AS t
+│ +    FROM (
+│ +      SELECT id, 'Client' AS entityType, deletedAt FROM \`Client\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Contact' AS entityType, deletedAt FROM \`Contact\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'CallLog' AS entityType, deletedAt FROM \`CallLog\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Comment' AS entityType, deletedAt FROM \`Comment\` WHERE deletedAt IS NOT NULL
+│ +      UNION ALL
+│ +      SELECT id, 'Attachment' AS entityType, deletedAt FROM \`Attachment\` WHERE deletedAt IS NOT NULL
+│ +    ) AS t
+│      WHERE (${type} IS NULL OR t.entityType = ${type})
+│      ORDER BY t.deletedAt DESC, t.entityType ASC, t.id ASC
+│      LIMIT ${pageSize} OFFSET ${offset}
+│ src/app/api/trash/_http.ts
+│ @@ -0,0 +1,52 @@
+│ +import { NextResponse } from "next/server";
+│ +import { ZodError } from "zod";
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { PermissionError } from "@/server/permissions";
+│ +import { TrashServiceError } from "@/server/services/trash";
+│ +
+│ +export function handleTrashError(error: unknown): NextResponse {
+│ +  if (error instanceof PermissionError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: error.message,
+│ +        code: error.status === 401 ? "UNAUTHENTICATED" : "FORBIDDEN",
+│ +      },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof TrashServiceError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: error.message,
+│ +        code: error.code,
+│ +        ...(error.details ?? {}),
+│ +      },
+│ +      { status: error.status },
+│ +    );
+│ +  }
+│ +  if (error instanceof ZodError) {
+│ +    return jsonNoStore(
+│ +      {
+│ +        error: "Validation failed.",
+│ +        code: "INVALID_INPUT",
+│ +        issues: error.issues.map((issue) => ({
+│ +          path: issue.path.join("."),
+│ +          message: issue.message,
+│ +        })),
+│ +      },
+│ +      { status: 400 },
+│ +    );
+│ +  }
+│ +  return jsonNoStore(
+│ +    { error: "Unable to complete the request.", code: "INTERNAL_ERROR" },
+│ +    { status: 500 },
+│ +  );
+│ +}
+│ +
+│ +export async function readJsonBody(request: Request): Promise<unknown> {
+│ +  try {
+│ +    return await request.json();
+│ +  } catch {
+│ +    throw new TrashServiceError(400, "INVALID_INPUT", "Invalid JSON request body.");
+│ +  }
+│ +}
+│ src/app/api/trash/route.ts
+│ @@ -0,0 +1,23 @@
+│ +import { jsonNoStore } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { listTrash } from "@/server/services/trash";
+│ +import { listTrashQuerySchema } from "@/lib/validation/trash";
+│ +import { handleTrashError } from "./_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function GET(request: Request) {
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const url = new URL(request.url);
+│ +    const queryParams: Record<string, string> = {};
+│ +    for (const [key, value] of url.searchParams.entries()) {
+│ +      queryParams[key] = value;
+│ +    }
+│ +    const query = listTrashQuerySchema.parse(queryParams);
+│ +    const result = await listTrash(prisma, { userId: session.userId }, query);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleTrashError(error);
+│ +  }
+│ +}
+│ src/app/api/trash/soft-delete/route.ts
+│ @@ -0,0 +1,21 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { softDeleteRecord } from "@/server/services/trash";
+│ +import { trashTargetSchema } from "@/lib/validation/trash";
+│ +import { handleTrashError, readJsonBody } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = trashTargetSchema.parse(body);
+│ +    const result = await softDeleteRecord(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleTrashError(error);
+│ +  }
+│ +}
+│ src/app/api/trash/restore/route.ts
+│ @@ -0,0 +1,21 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { restoreRecord } from "@/server/services/trash";
+│ +import { trashTargetSchema } from "@/lib/validation/trash";
+│ +import { handleTrashError, readJsonBody } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = trashTargetSchema.parse(body);
+│ +    const result = await restoreRecord(prisma, { userId: session.userId }, input);
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleTrashError(error);
+│ +  }
+│ +}
+│ src/app/api/trash/permanent-delete/route.ts
+│ @@ -0,0 +1,25 @@
+│ +import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│ +import { requireRequestAdmin } from "@/server/permissions";
+│ +import { permanentlyDeleteRecord } from "@/server/services/trash";
+│ +import { permanentDeleteSchema } from "@/lib/validation/trash";
+│ +import { handleTrashError, readJsonBody } from "../_http";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export async function POST(request: Request) {
+│ +  const rejected = rejectUnsafeMutation(request);
+│ +  if (rejected) return rejected;
+│ +  try {
+│ +    const { session, prisma } = await requireRequestAdmin(request);
+│ +    const body = await readJsonBody(request);
+│ +    const input = permanentDeleteSchema.parse(body);
+│ +    const result = await permanentlyDeleteRecord(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      input,
+│ +    );
+│ +    return jsonNoStore(result);
+│ +  } catch (error) {
+│ +    return handleTrashError(error);
+│ +  }
+│ +}
+│ src/app/(workspace)/trash/page.tsx
+│ @@ -0,0 +1,26 @@
+│ +import { redirect } from "next/navigation";
+│ +import { getServerSession } from "@/server/auth/server";
+│ +import { requireActiveAdmin } from "@/server/permissions";
+│ +import { TrashClient } from "./trash-client";
+│ +
+│ +export const dynamic = "force-dynamic";
+│ +
+│ +export default async function TrashPage() {
+│ +  const session = await getServerSession();
+│ +  if (!session) redirect("/sign-in");
+│ +  const admin = requireActiveAdmin(session);
+│ +
+│ +  return (
+│ +    <div className="space-y-6">
+│ +      <div className="space-y-2">
+│ +        <h1 className="text-3xl font-semibold tracking-tight">Trash</h1>
+│ +        <p className="text-muted-foreground text-sm">
+│ +          Signed in as {admin.name}. Soft-deleted records stay here for 30 days and can be
+│ +          restored while their parent record is visible. Permanent deletion requires explicit
+│ +          confirmation and your password.
+│ +        </p>
+│ +      </div>
+│ +      <TrashClient />
+│ +    </div>
+│ +  );
+│ +}
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -0,0 +1,397 @@
+│ +"use client";
+│ +
+│ +import { useCallback, useEffect, useState } from "react";
+│ +
+│ +type TrashEntityType = "Client" | "Contact" | "CallLog" | "Comment" | "Attachment";
+│ +
+│ +type TrashItem = {
+│ +  entityType: TrashEntityType;
+│ +  id: string;
+│ +  label: string;
+│ +  deletedAt: string;
+│ +  deletedBy: { id: string; name: string } | null;
+│ +  version: number;
+│ +  restorableUntil: string;
+│ +  expired: boolean;
+│ +  parentDeleted: boolean;
+│ +  restorable: boolean;
+│ +  restoreBlockedReason: "EXPIRED" | "PARENT_DELETED" | null;
+│ +  restoreWarning: string | null;
+│ +  permanentDeletion: {
+│ +    eligible: boolean;
+│ +    blockedReason: string | null;
+│ +    warning: string;
+│ +    confirmation: string;
+│ +  };
+│ +};
+│ +
+│ +type TrashListResponse = {
+│ +  items: TrashItem[];
+│ +  page: number;
+│ +  pageSize: number;
+│ +  total: number;
+│ +  totalPages: number;
+│ +};
+│ +
+│ +type ApiError = { error?: unknown; code?: unknown };
+│ +
+│ +const ENTITY_TYPES: TrashEntityType[] = [
+│ +  "Client",
+│ +  "Contact",
+│ +  "CallLog",
+│ +  "Comment",
+│ +  "Attachment",
+│ +];
+│ +
+│ +function formatDate(value: string): string {
+│ +  const date = new Date(value);
+│ +  if (Number.isNaN(date.getTime())) return value;
+│ +  return date.toLocaleString();
+│ +}
+│ +
+│ +function errorMessage(data: ApiError, fallback: string): string {
+│ +  return typeof data.error === "string" ? data.error : fallback;
+│ +}
+│ +
+│ +export function TrashClient() {
+│ +  const [items, setItems] = useState<TrashItem[]>([]);
+│ +  const [page, setPage] = useState(1);
+│ +  const [pageSize] = useState(20);
+│ +  const [typeFilter, setTypeFilter] = useState<"" | TrashEntityType>("");
+│ +  const [totalPages, setTotalPages] = useState(0);
+│ +  const [total, setTotal] = useState(0);
+│ +  const [loading, setLoading] = useState(true);
+│ +  const [listError, setListError] = useState("");
+│ +  const [actionError, setActionError] = useState("");
+│ +  const [actionNotice, setActionNotice] = useState("");
+│ +  const [pendingKey, setPendingKey] = useState<string | null>(null);
+│ +  const [restoreConfirmKey, setRestoreConfirmKey] = useState<string | null>(null);
+│ +  const [purgeKey, setPurgeKey] = useState<string | null>(null);
+│ +  const [confirmationText, setConfirmationText] = useState("");
+│ +  const [password, setPassword] = useState("");
+│ +
+│ +  const load = useCallback(async () => {
+│ +    setLoading(true);
+│ +    setListError("");
+│ +    try {
+│ +      const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
+│ +      if (typeFilter) params.set("type", typeFilter);
+│ … omitted 319 diff line(s) across 1 additional file(s)/section(s)
+│ tests/unit/trash-validation.test.ts
+│ @@ -0,0 +1,123 @@
+│ +import { describe, expect, it } from "vitest";
+│ +import {
+│ +  ATTACHMENT_PERMANENT_DELETE_WARNING,
+│ +  DEFAULT_TRASH_PAGE_SIZE,
+│ +  EXPIRED_RESTORE_WARNING,
+│ +  MAX_TRASH_PAGE_SIZE,
+│ +  PERMANENT_DELETE_RATE_LIMIT,
+│ +  PERMANENT_DELETE_WARNING,
+│ +  TRASH_ENTITY_TYPES,
+│ +  TRASH_RETENTION_DAYS,
+│ +  isTrashEntityType,
+│ +  isWithinTrashRetention,
+│ +  listTrashQuerySchema,
+│ +  permanentDeleteConfirmationFor,
+│ +  permanentDeleteSchema,
+│ +  trashRestorableUntil,
+│ +  trashTargetSchema,
+│ +} from "@/lib/validation/trash";
+│ +
+│ +describe("trash validation", () => {
+│ +  it("exposes the approved lifecycle entity types and retention", () => {
+│ +    expect(TRASH_ENTITY_TYPES).toEqual([
+│ +      "Client",
+│ +      "Contact",
+│ +      "CallLog",
+│ +      "Comment",
+│ +      "Attachment",
+│ +    ]);
+│ +    expect(TRASH_RETENTION_DAYS).toBe(30);
+│ +    expect(isTrashEntityType("Client")).toBe(true);
+│ +    expect(isTrashEntityType("User")).toBe(false);
+│ +    expect(isTrashEntityType(null)).toBe(false);
+│ +  });
+│ +
+│ +  it("computes the 30-day restore window with an inclusive boundary", () => {
+│ +    const deletedAt = new Date("2026-12-01T10:00:00.000Z");
+│ +    const until = trashRestorableUntil(deletedAt);
+│ +    expect(until.toISOString()).toBe("2026-12-31T10:00:00.000Z");
+│ +    expect(isWithinTrashRetention(deletedAt, new Date("2026-12-31T10:00:00.000Z"))).toBe(
+│ +      true,
+│ +    );
+│ +    expect(isWithinTrashRetention(deletedAt, new Date("2026-12-31T10:00:00.001Z"))).toBe(
+│ +      false,
+│ +    );
+│ +  });
+│ +
+│ +  it("builds exact permanent-delete confirmation strings", () => {
+│ +    expect(permanentDeleteConfirmationFor("Client", "abc123")).toBe("Client:abc123");
+│ +    expect(permanentDeleteConfirmationFor("Comment", "cmt")).toBe("Comment:cmt");
+│ +  });
+│ +
+│ +  it("validates paginated list queries with a bounded page size", () => {
+│ +    const defaults = listTrashQuerySchema.parse({});
+│ +    expect(defaults).toEqual({ page: 1, pageSize: DEFAULT_TRASH_PAGE_SIZE });
+│ +    expect(listTrashQuerySchema.parse({ type: "CallLog", page: "2", pageSize: "5" })).toEqual(
+│ +      { type: "CallLog", page: 2, pageSize: 5 },
+│ +    );
+│ +    expect(
+│ +      listTrashQuerySchema.safeParse({ pageSize: String(MAX_TRASH_PAGE_SIZE + 1) }).success,
+│ +    ).toBe(false);
+│ +    expect(listTrashQuerySchema.safeParse({ page: "0" }).success).toBe(false);
+│ +    expect(listTrashQuerySchema.safeParse({ type: "User" }).success).toBe(false);
+│ +  });
+│ +
+│ +  it("validates strict target and permanent-delete payloads", () => {
+│ +    expect(
+│ +      trashTargetSchema.parse({
+│ +        entityType: "Contact",
+│ +        entityId: " contact-1 ",
+│ +        expectedVersion: 2,
+│ +      }),
+│ +    ).toEqual({ entityType: "Contact", entityId: "contact-1", expectedVersion: 2 });
+│ +    expect(
+│ +      trashTargetSchema.safeParse({
+│ +        entityType: "Contact",
+│ +        entityId: "contact-1",
+│ +        expectedVersion: -1,
+│ +      }).success,
+│ … omitted 45 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/trash.test.ts
+│ @@ -0,0 +1,1235 @@
+│ +import { randomUUID } from "node:crypto";
+│ +import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+│ +import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ +import {
+│ +  ClientServiceError,
+│ +  ensureServiceCatalog,
+│ +  type ClientsDb,
+│ +} from "@/server/services/clients";
+│ +import {
+│ +  TrashServiceError,
+│ +  listTrash,
+│ +  permanentlyDeleteRecord,
+│ +  restoreRecord,
+│ +  softDeleteRecord,
+│ +} from "@/server/services/trash";
+│ +import {
+│ +  EXPIRED_RESTORE_WARNING,
+│ +  PERMANENT_DELETE_RATE_LIMIT_SCOPE,
+│ +  PERMANENT_DELETE_WARNING,
+│ +  permanentDeleteConfirmationFor,
+│ +} from "@/lib/validation/trash";
+│ +import { hashPassword } from "@/server/auth/password";
+│ +import { hashRateLimitKey } from "@/server/auth/rate-limit";
+│ +import { issueSession } from "@/server/auth/session";
+│ +import { sessionCookieName, shouldUseSecureCookie } from "@/server/auth/config";
+│ +import { getTestDatabaseUrl, runTestMigrations } from "./helpers/test-db";
+│ +import { GET as listTrashRoute } from "@/app/api/trash/route";
+│ +import { POST as softDeleteRoute } from "@/app/api/trash/soft-delete/route";
+│ +import { POST as restoreRoute } from "@/app/api/trash/restore/route";
+│ +import { POST as permanentDeleteRoute } from "@/app/api/trash/permanent-delete/route";
+│ +
+│ +vi.mock("@/server/db", () => ({
+│ +  getPrismaClient: async () =>
+│ +    (globalThis as { __trashTestPrisma?: unknown }).__trashTestPrisma,
+│ +  resolveRuntimeDatabaseUrl: async () => "",
+│ +  createPrismaClient: () => {
+│ +    throw new Error("Runtime Prisma client is not used in integration tests.");
+│ +  },
+│ +}));
+│ +
+│ +const TEST_SECRET = "[REDACTED]";
+│ +const TEST_PASSWORD = "[REDACTED]";
+│ +const FIXED_NOW = new Date("2026-12-27T10:00:00.000Z");
+│ +const DAY_MS = 24 * 60 * 60 * 1000;
+│ +
+│ +let databaseUrl: string;
+│ +let prisma: NodePrismaClient;
+│ +const createdUserIds = new Set<string>();
+│ +const createdClientIds = new Set<string>();
+│ +const createdServiceIds = new Set<string>();
+│ +const usedRateLimitUserIds = new Set<string>();
+│ +
+│ +function db(): ClientsDb {
+│ +  return prisma;
+│ +}
+│ +
+│ +async function makeUser(
+│ +  label: string,
+│ +  options: { passwordHash?: string; state?: "ACTIVE" | "PENDING" | "INACTIVE" } = {},
+│ +) {
+│ +  const user = await prisma.user.create({
+│ +    data: {
+│ +      email: `it-trash-${label}-${randomUUID()}@example.test`,
+│ +      name: "Synthetic Trash Admin",
+│ +      role: "ADMIN",
+│ +      state: options.state ?? "ACTIVE",
+│ +      timezone: "Asia/Kolkata",
+│ +      passwordHash: options.passwordHash ?? null,
+│ +    },
+│ +  });
+│ +  createdUserIds.add(user.id);
+│ +  return user;
+│ +}
+│ +
+│ +async function makeClient(actorId: string, label: string, overrides: Record<string, unknown> = {}) {
+│ +  const brandName = overrides.brandName ?? `Trash Brand ${label} ${randomUUID()}`;
+│ +  const client = await prisma.client.create({
+│ +    data: {
+│ … omitted 1157 diff line(s) across 1 additional file(s)/section(s)
+│ tests/integration/trash.test.ts
+│ @@ -1,11 +1,7 @@
+│  import { randomUUID } from "node:crypto";
+│  import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+│  import { createNodePrismaClient, type NodePrismaClient } from "@/server/db/node-client";
+│ -import {
+│ -  ClientServiceError,
+│ -  ensureServiceCatalog,
+│ -  type ClientsDb,
+│ -} from "@/server/services/clients";
+│ +import { ClientServiceError, type ClientsDb } from "@/server/services/clients";
+│  import {
+│    TrashServiceError,
+│    listTrash,
+│ @@ -16,7 +12,6 @@
+│  import {
+│    EXPIRED_RESTORE_WARNING,
+│    PERMANENT_DELETE_RATE_LIMIT_SCOPE,
+│ -  PERMANENT_DELETE_WARNING,
+│    permanentDeleteConfirmationFor,
+│  } from "@/lib/validation/trash";
+│  import { hashPassword } from "@/server/auth/password";
+│ tests/integration/trash.test.ts
+│ @@ -67,13 +67,13 @@
+│    return user;
+│  }
+│
+│ -async function makeClient(actorId: string, label: string, overrides: Record<string, unknown> = {}) {
+│ -  const brandName = overrides.brandName ?? `Trash Brand ${label} ${randomUUID()}`;
+│ +async function makeClient(actorId: string, label: string) {
+│ +  const brandName = `Trash Brand ${label} ${randomUUID()}`;
+│    const client = await prisma.client.create({
+│      data: {
+│        clientCode: `IT-${randomUUID().slice(0, 8)}`,
+│ -      brandName: String(brandName),
+│ -      normalizedBrandName: String(brandName).toLowerCase(),
+│ +      brandName,
+│ +      normalizedBrandName: brandName.toLowerCase(),
+│        ownerId: actorId,
+│        stage: "NEW",
+│        priority: "WARM",
+│ @@ -82,7 +82,6 @@
+│        nextActionAt: new Date("2027-01-05T10:00:00.000Z"),
+│        createdById: actorId,
+│        updatedById: actorId,
+│ -      ...overrides,
+│      },
+│    });
+│    createdClientIds.add(client.id);
+│ tests/integration/trash.test.ts
+│ @@ -317,7 +317,6 @@
+│      const attachment = await makeAttachment(client.id, actor.id);
+│
+│      // Independently delete a child first, then delete the call and the parent client.
+│ -    waitCheck(secondary.id);
+│      const secondaryDeleted = await softDeleteRecord(
+│        db(),
+│        { userId: actor.id },
+│ tests/integration/trash.test.ts
+│ @@ -505,10 +505,6 @@
+│    });
+│  });
+│
+│ -function waitCheck(value: string) {
+│ -  expect(value).toBeTruthy();
+│ -}
+│ -
+│  describe("soft delete invariants, stale versions and lead preservation", () => {
+│    it("enforces CAS, reselects primary contacts, recalculates lastContactedAt and preserves lead fields", async () => {
+│      const actor = await makeUser("invariants");
+│ tests/integration/trash.test.ts
+│ @@ -1216,9 +1216,7 @@
+│      const clientRow = await prisma.client.findUniqueOrThrow({ where: { id: client.id } });
+│      expect(clientRow.primaryContactId).toBeNull();
+│
+│ -    // Keep imported helpers intentionally referenced for diagnostics parity.
+│ +    // Keep the client service error import exercised for diagnostics parity.
+│      void ClientServiceError;
+│ -    void ensureServiceCatalog;
+│ -    void PERMANENT_DELETE_WARNING;
+│    });
+│  });
+│ docs/runbooks/trash.md
+│ @@ -0,0 +1,165 @@
+│ +# Trash and restoration runbook (Phase 1)
+│ +
+│ +## Model
+│ +
+│ +Soft deletion is tracked per record with each table's existing `deletedAt`,
+│ +`deletedById` and `version` columns (no schema changes in this slice).
+│ +Supported types: `Client`, `Contact`, `CallLog`, `Comment` and `Attachment`
+│ +metadata.
+│ +
+│ +- `Client` is the root parent; `Contact`, `CallLog` and `Attachment` belong to
+│ +  a client; `Comment` belongs to a call log.
+│ +- A parent tombstone masks every descendant from normal application queries
+│ +  while leaving each descendant's own `deletedAt` untouched. That independent
+│ +  deletion provenance is preserved across restores.
+│ +- Deleting a child records its own `deletedAt`. Restoring a parent re-exposes
+│ +  only children whose own `deletedAt` is still `null`; independently deleted
+│ +  children remain in Trash with their original deletion timestamp.
+│ +- Trash lists a record only when its own `deletedAt` is set. Children hidden
+│ +  only by a deleted parent are excluded unless they were independently deleted
+│ +  too. Such independent children appear with `parentDeleted: true` and cannot
+│ +  be restored until the parent is visible again.
+│ +- Child restore also enforces parent visibility and contact integrity:
+│ +  - `Contact`, `Attachment` -> parent `Client` must be visible.
+│ +  - `CallLog` -> parent `Client` must be visible and its `Contact` must be
+│ +    visible and belong to the same client.
+│ +  - `Comment` -> parent `CallLog` and its `Client` must be visible.
+│ +
+│ +## Retention
+│ +
+│ +`restorableUntil = deletedAt + 30 days`. Restore is allowed while `now <=
+│ +restorableUntil` (inclusive boundary); after that a restore returns `410
+│ +RESTORE_EXPIRED`. Expired entries remain listed with `expired: true`,
+│ +`restorable: false`, `restoreBlockedReason: "EXPIRED"` and a clear warning so
+│ +they can be permanently deleted instead.
+│ +
+│ +Stale versions (`409 STALE_VERSION`) are always rejected against the record's
+│ +current version. Records already deleted reject a second soft delete with
+│ +`409 ALREADY_DELETED`. Records not in Trash reject restore or permanent
+│ +deletion with `409 NOT_DELETED`.
+│ +
+│ +## Lifecycle invariants
+│ +
+│ +Every mutation runs in a single database transaction with its audit entry.
+│ +
+│ +- Soft delete / restore use `expectedVersion` compare-and-swap
+│ +  (`where version = expectedVersion`), increment `version`, and write
+│ +  `ActivityLog` metadata without sensitive payloads (no comment bodies,
+│ +  discussion notes, contact data or passwords).
+│ +- `Client` soft delete and restore preserve lead `nextAction`,
+│ +  `nextActionAt`, code and stage fields; `ClientCodeSequence` is never
+│ +  touched or rewound.
+│ +- Soft-deleting or restoring a primary `Contact` reselects the earliest active
+│ +  contact (by `createdAt`, `id`) when the primary is absent/deleted, or clears
+│ +  `primaryContactId` when no active contact remains. Client version increments
+│ +  and `client.primary_contact_changed` is audited.
+│ +- Soft-deleting or restoring a `CallLog` recalculates
+│ +  `Client.lastContactedAt` as the newest `calledAt` among non-deleted calls for
+│ +  the client. A change updates the client (version increment) and audits
+│ +  `client.last_contacted_changed`. Restoring a client also re-checks primary
+│ +  contact and `lastContactedAt`.
+│ +- Deleting a contact or call while its client is tombstoned is allowed so
+│ +  provenance can be recorded; restore still requires the parent visible.
+│ +
+│ +## Permanent deletion
+│ +
+│ +Only a record that is itself soft-deleted can be permanently deleted. The
+│ +request must include:
+│ +
+│ +- exact confirmation string `entityType:entityId` (for example
+│ +  `Client:clx123`); mismatch -> `400 CONFIRMATION_MISMATCH`;
+│ +- `expectedVersion` matching the current row version;
+│ +- the active administrator's current password.
+│ +
+│ +Fresh password proof checks the actor row is `ACTIVE` and `ADMIN`, verifies
+│ +the PBKDF2 hash with the existing password verifier, and is rate-limited via
+│ +the existing `consumeRateLimit` store under scope `trash.permanent-delete`
+│ +(5 attempts per 15 minutes per actor, hashed bucket keys). Wrong password ->
+│ +`403 INVALID_PASSWORD`; exceeded limit -> `429 RATE_LIMITED`. Passwords are
+│ … omitted 87 diff line(s) across 1 additional file(s)/section(s)
+│ src/app/(workspace)/trash/trash-client.tsx
+│ @@ -97,7 +97,10 @@
+│    }, [page, pageSize, typeFilter]);
+│
+│    useEffect(() => {
+│ -    void load();
+│ +    const handle = window.setTimeout(() => {
+│ +      void load();
+│ +    }, 0);
+│ +    return () => window.clearTimeout(handle);
+│    }, [load]);
+│
+│    const itemKey = (item: { entityType: string; id: string }) => `${item.entityType}:${item.id}`;
+│ src/server/services/trash/index.ts
+│ @@ -1158,10 +1158,6 @@
+│              CLIENT_ATTACHMENT_PERMANENT_DELETE_WARNING,
+│            );
+│          }
+│ -        const contacts = (await tx.contact.findMany({
+│ -          where: { clientId: row.id },
+│ -          select: { id: true },
+│ -        })) as Array<{ id: string }>;
+│          const callLogs = (await tx.callLog.findMany({
+│            where: { clientId: row.id },
+│            select: { id: true },
+│ tests/integration/trash.test.ts
+│ @@ -566,6 +566,15 @@
+│      );
+│      expect(clientAfterCallDelete.version).toBeGreaterThan(clientAfterPrimaryDelete.version);
+│
+│ +    // Restoring a call log requires its contact visible; restore the primary contact first.
+│ +    const primaryDeleted = await prisma.contact.findUniqueOrThrow({ where: { id: primary.id } });
+│ +    await restoreRecord(
+│ +      db(),
+│ +      { userId: actor.id },
+│ +      { entityType: "Contact", entityId: primary.id, expectedVersion: primaryDeleted.version },
+│ +      { now: FIXED_NOW },
+│ +    );
+│ +
+│      // Restore latest call -> lastContactedAt returns to the newest non-deleted call.
+│      const latestFresh = await prisma.callLog.findUniqueOrThrow({ where: { id: latestCall.id } });
+│      await restoreRecord(
+│ tests/integration/trash.test.ts
+│ @@ -619,7 +619,14 @@
+│      const afterSequence = await prisma.clientCodeSequence.findUnique({ where: { id: "client" } });
+│      expect(afterSequence?.lastValue ?? 0).toBe(beforeSequence?.lastValue ?? 0);
+│
+│ -    // Delete the only remaining active contact -> primary cleared; restoring reselects it.
+│ +    // Delete every remaining active contact -> primary cleared; restoring reselects it.
+│ +    const primaryFresh = await prisma.contact.findUniqueOrThrow({ where: { id: primary.id } });
+│ +    await softDeleteRecord(
+│ +      db(),
+│ +      { userId: actor.id },
+│ +      { entityType: "Contact", entityId: primary.id, expectedVersion: primaryFresh.version },
+│ +      { now: FIXED_NOW },
+│ +    );
+│      const secondaryFresh = await prisma.contact.findUniqueOrThrow({ where: { id: secondary.id } });
+│      await softDeleteRecord(
+│        db(),
+│ tests/integration/trash.test.ts
+│ @@ -230,7 +230,7 @@
+│      await prisma.service.deleteMany({ where: { id: { in: [...createdServiceIds] } } });
+│    }
+│    const limitKeys: string[] = [];
+│ -  for (const userId of usedRateLimitUserIds) {
+│ +  for (const userId of new Set([...userIds, ...usedRateLimitUserIds])) {
+│      limitKeys.push(await hashRateLimitKey(PERMANENT_DELETE_RATE_LIMIT_SCOPE, userId));
+│    }
+│    if (limitKeys.length > 0) {
+Implemented core Trash and restoration lifecycle within the scoped files.
+
+Changed files
+- src/lib/validation/trash/constants.ts
+- src/lib/validation/trash/schemas.ts
+- src/lib/validation/trash/index.ts
+- src/server/services/trash/index.ts
+- src/app/api/trash/_http.ts
+- src/app/api/trash/route.ts
+- src/app/api/trash/soft-delete/route.ts
+- src/app/api/trash/restore/route.ts
+- src/app/api/trash/permanent-delete/route.ts
+- src/app/(workspace)/trash/page.tsx
+- src/app/(workspace)/trash/trash-client.tsx
+- tests/unit/trash-validation.test.ts
+- tests/integration/trash.test.ts
+- docs/runbooks/trash.md
+
+No schema edits, no commits/push/deploy, and dream_build.md is unchanged. Other untracked/modified files (clients validation and workspace service) were left untouched.
+
+Behavior implemented
+- Soft-delete/restore for Client, Contact, CallLog, Comment, Attachment metadata using existing deletedAt/deletedById/version.
+- Parent tombstone masking with independent child deletion provenance; parent restore re-exposes only children not independently deleted.
+- Trash list excludes children hidden only by a parent unless independently deleted; paginated and filterable with safe labels, dates, restorableUntil, expiry/parent warnings, and permanent-deletion eligibility.
+- CAS expectedVersion in single transactions with audit entries; no sensitive payload in audit.
+- Primary contact reselect/clear invariant and client.lastContactedAt recalculation from non-deleted calls, with client version increments and audit.
+- Preserves client nextAction/nextActionAt/code; never touches ClientCodeSequence.
+- Restore rejects stale, already/not-deleted, expired (>30 days), and hidden-parent/contact integrity cases.
+- Permanent deletion requires deleted record, exact `entityType:entityId` confirmation, expectedVersion, fresh active-admin password verification via existing PBKDF2 verifier and consumeRateLimit (5/15 min per actor), no password logging.
+- Attachment permanent deletion always blocked; Client with any attachment rows blocked; Contact with dependent calls blocked; Client cascade explicit FK-safe transaction with counts-only audit; CallLog/Comment safe cascade of comments/noteReads/mentions.
+- API mutations same-origin JSON, requireRequestAdmin, all responses no-store.
+- UI at /trash with paginated list, type filter, inline restore confirmation, explicit permanent warning, exact confirmation text, password field, blocked-dependency explanation, and error feedback.
+
+API contract
+- GET /api/trash?type=&page=&pageSize= -> { items, page, pageSize, total, totalPages }
+- POST /api/trash/soft-delete { entityType, entityId, expectedVersion } -> { ok, entityType, entityId, deletedAt, version }
+- POST /api/trash/restore same body -> { ok, entityType, entityId, version }
+- POST /api/trash/permanent-delete { entityType, entityId, expectedVersion, confirmation, password } -> { ok, entityType, entityId, counts }
+
+Verification actually run
+- pnpm exec tsc --noEmit: passed
+- Scoped ESLint on all new trash paths/tests: passed
+- tests/unit/trash-validation.test.ts: 6 passed
+- tests/integration/trash.test.ts against isolated loopback `_test` DB: 9 passed
+- Tests cover provenance/masking, restore parent/children, primary/lastContacted, CAS stale, expiry/expired list, client cascade purge, attachment/client/contact dependency guards, call/comment cascade, password rate limiting, API auth/origin/content-type/no-store/safe shapes, and synthetic exact cleanup.
+
+LANE NOTES
+- Scoped service currently writes trash soft-delete audit/actions directly; clients/calls route owners should call softDeleteRecord/restoreRecord rather than writing deletedAt directly to keep invariants and audit consistent.
+- Assumptions documented in docs/runbooks/trash.md: 30-day restore boundary inclusive; expired restore returns 410 RESTORE_EXPIRED; permanent deletion allowed for any soft-deleted eligible record, not only expired ones; CallLog restore requires its referenced contact visible as contact-note integrity; CallLog permanent deletion safely cascades comments/noteReads/mentions; Client permanent deletion blocked by any attachment row.
+- Concurrent unrelated modifications to src/lib/validation/clients/*.ts and likely src/server/services/workspace were observed during verification and left untouched.
+
+session_id: local-2237cac33a7b62c655d3c4f5c240912cf78b74feaefa228f808ce2a9a938766e
+EXIT=0

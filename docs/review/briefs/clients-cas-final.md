@@ -1,0 +1,4 @@
+FORCE-Task: T-clients
+FORCE-Domain: clients
+# Saved-view concurrency and real CSV E2E
+Repo /Users/rishitsingh/Coding /studiocanelle-crm. Check status and relevant files. Client UI e0bb596 passed independent full suite. Spec 186–188,396,422. Current UI GET-before-PATCH is vulnerable to TOCTOU. Use saved view updatedAt as CAS token server-side on PATCH and DELETE, validated expectedUpdatedAt, actor scope, 409 stale, update UI callers and tests. Replace mocked CSV UI E2E with actual guarded isolated API preview/commit and fixture cleanup of explicit ImportBatch ids (calls lane no longer owns fixture-cli); verify actual imported record. Scope saved-view routes/service/validation, ClientsListClient/SavedViewsBar, tests client and helper fixture-cli only. Do not edit ClientDetailClient (realtime lane owns). No spec/schema/commit/push/deploy or credential logs. Run scoped tests and report LANE NOTES.

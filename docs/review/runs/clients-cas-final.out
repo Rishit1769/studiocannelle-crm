@@ -1,0 +1,633 @@
+FORCE lane clients fresh session (context limit)
+│ src/lib/validation/clients/schemas.ts
+│ @@ -413,6 +413,7 @@
+│
+│  export const updateSavedViewSchema = z
+│    .object({
+│ +    expectedUpdatedAt: isoDateStringSchema,
+│      name: savedViewNameSchema.optional(),
+│      filters: savedViewFiltersSchema.optional(),
+│      columns: savedViewColumnsSchema.optional(),
+│ @@ -425,6 +426,13 @@
+│      }
+│    });
+│  export type UpdateSavedViewInput = z.infer<typeof updateSavedViewSchema>;
+│ +
+│ +export const deleteSavedViewSchema = z
+│ +  .object({
+│ +    expectedUpdatedAt: isoDateStringSchema,
+│ +  })
+│ +  .strict();
+│ +export type DeleteSavedViewInput = z.infer<typeof deleteSavedViewSchema>;
+│
+│  export const exportClientsQuerySchema = z
+│    .object({
+│ src/server/services/clients/saved-views.ts
+│ @@ -1,5 +1,6 @@
+│  import type {
+│    CreateSavedViewInput,
+│ +  DeleteSavedViewInput,
+│    UpdateSavedViewInput,
+│  } from "@/lib/validation/clients";
+│  import { ClientServiceError } from "./errors";
+│ src/server/services/clients/saved-views.ts
+│ @@ -59,6 +59,27 @@
+│      "SAVED_VIEW_NAME_TAKEN",
+│      "A saved view with this name already exists.",
+│      { field: "name" },
+│ +  );
+│ +}
+│ +
+│ +function staleSavedView(): ClientServiceError {
+│ +  return new ClientServiceError(
+│ +    409,
+│ +    "STALE_VERSION",
+│ +    "This saved view was changed elsewhere. Reload and try again.",
+│ +  );
+│ +}
+│ +
+│ +function notFoundSavedView(): ClientServiceError {
+│ +  return new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+│ +}
+│ +
+│ +function isRecordNotFound(error: unknown): boolean {
+│ +  return (
+│ +    typeof error === "object" &&
+│ +    error !== null &&
+│ +    "code" in error &&
+│ +    (error as { code?: string }).code === "P2025"
+│    );
+│  }
+│
+│ src/server/services/clients/saved-views.ts
+│ @@ -132,7 +132,7 @@
+│      where: { id: viewId, userId: actor.userId },
+│    })) as SavedViewRow | null;
+│    if (!current) {
+│ -    throw new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+│ +    throw notFoundSavedView();
+│    }
+│    if (input.name !== undefined && input.name !== current.name) {
+│      const conflict = (await db.savedView.findFirst({
+│ @@ -146,13 +146,33 @@
+│    if (input.filters !== undefined) data.filters = input.filters;
+│    if (input.columns !== undefined) data.columns = input.columns;
+│    if (input.sort !== undefined) data.order = input.sort;
+│ +  // Guarantee the optimistic-concurrency token always advances, even when two
+│ +  // writes land in the same millisecond.
+│ +  data.updatedAt = new Date(Math.max(Date.now(), current.updatedAt.getTime() + 1));
+│    try {
+│ -    const updated = (await db.savedView.update({
+│ -      where: { id: viewId },
+│ +    const result = await db.savedView.updateMany({
+│ +      where: {
+│ +        id: viewId,
+│ +        userId: actor.userId,
+│ +        updatedAt: input.expectedUpdatedAt,
+│ +      },
+│        data,
+│ -    })) as SavedViewRow;
+│ +    });
+│ +    if (Number(result.count) !== 1) {
+│ +      const exists = (await db.savedView.findFirst({
+│ +        where: { id: viewId, userId: actor.userId },
+│ +        select: { id: true },
+│ +      })) as { id: string } | null;
+│ +      if (!exists) throw notFoundSavedView();
+│ +      throw staleSavedView();
+│ +    }
+│ +    const updated = (await db.savedView.findFirst({
+│ +      where: { id: viewId, userId: actor.userId },
+│ +    })) as SavedViewRow | null;
+│ +    if (!updated) throw notFoundSavedView();
+│      return { view: mapSavedView(updated) };
+│    } catch (error) {
+│ +    if (error instanceof ClientServiceError) throw error;
+│      if (isUniqueConflict(error)) throw nameTaken();
+│      throw error;
+│    }
+│ @@ -162,12 +182,24 @@
+│    db: ClientsDb,
+│    actor: ClientActor,
+│    viewId: string,
+│ +  input: DeleteSavedViewInput,
+│  ): Promise<{ ok: true }> {
+│    const result = await db.savedView.deleteMany({
+│ +    where: {
+│ +      id: viewId,
+│ +      userId: actor.userId,
+│ +      updatedAt: input.expectedUpdatedAt,
+│ +    },
+│ +  });
+│ +  if (Number(result.count) === 1) {
+│ +    return { ok: true };
+│ +  }
+│ +  const exists = (await db.savedView.findFirst({
+│      where: { id: viewId, userId: actor.userId },
+│ -  });
+│ -  if (Number(result.count) !== 1) {
+│ -    throw new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+│ -  }
+│ -  return { ok: true };
+│ -}
+│ +    select: { id: true },
+│ +  })) as { id: string } | null;
+│ +  if (!exists) {
+│ +    throw notFoundSavedView();
+│ +  }
+│ +  throw staleSavedView();
+│ +}
+│ src/app/api/clients/saved-views/[id]/route.ts
+│ @@ -1,6 +1,6 @@
+│  import { jsonNoStore, rejectUnsafeMutation } from "@/server/auth/http";
+│  import { requireRequestAdmin } from "@/server/permissions";
+│ -import { updateSavedViewSchema } from "@/lib/validation/clients";
+│ +import { deleteSavedViewSchema, updateSavedViewSchema } from "@/lib/validation/clients";
+│  import {
+│    deleteSavedView,
+│    updateSavedView,
+│ src/app/api/clients/saved-views/[id]/route.ts
+│ @@ -39,7 +39,14 @@
+│      const { session, prisma } = await requireRequestAdmin(request);
+│      const { id } = await context.params;
+│      const viewId = parseRouteId(id);
+│ -    const result = await deleteSavedView(prisma, { userId: session.userId }, viewId);
+│ +    const body = await readJsonBody(request);
+│ +    const input = deleteSavedViewSchema.parse(body);
+│ +    const result = await deleteSavedView(
+│ +      prisma,
+│ +      { userId: session.userId },
+│ +      viewId,
+│ +      input,
+│ +    );
+│      return jsonNoStore(result);
+│    } catch (error) {
+│      return handleClientsError(error);
+│ src/components/clients/ClientsListClient.tsx
+│ @@ -26,9 +26,11 @@
+│    stageLabel,
+│  } from "./format";
+│  import {
+│ +  ClientApiError,
+│    clientGet,
+│    clientSend,
+│    describeClientApiError,
+│ +  isStaleVersionError,
+│  } from "./api";
+│  import { ClientsTable } from "./ClientsTable";
+│  import { SavedViewsBar } from "./SavedViewsBar";
+│ src/components/clients/ClientsListClient.tsx
+│ @@ -321,32 +321,21 @@
+│        setSavedNotice("");
+│        return;
+│      }
+│ +    const applied = savedViews.find((view) => view.id === appliedViewId);
+│ +    if (!applied) {
+│ +      setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+│ +      setSavedNotice("");
+│ +      return;
+│ +    }
+│      setSavedBusy(true);
+│      setSavedError("");
+│      setSavedNotice("");
+│      try {
+│ -      const latest = await clientGet<{ views: SavedViewResponse[] }>(
+│ -        "/api/clients/saved-views",
+│ -      );
+│ -      const latestList = Array.isArray(latest.views) ? latest.views : [];
+│ -      const current = latestList.find((view) => view.id === appliedViewId);
+│ -      const applied = savedViews.find((view) => view.id === appliedViewId);
+│ -      if (!current || !applied) {
+│ -        setSavedViews(latestList);
+│ -        setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+│ -        return;
+│ -      }
+│ -      if (current.updatedAt !== applied.updatedAt) {
+│ -        setSavedViews(latestList);
+│ -        setSavedError(
+│ -          "This saved view was changed elsewhere. The latest saved views are loaded; review and update again.",
+│ -        );
+│ -        return;
+│ -      }
+│        const res = await clientSend<{ view: SavedViewResponse }>(
+│          `/api/clients/saved-views/${encodeURIComponent(appliedViewId)}`,
+│          "PATCH",
+│          {
+│ +          expectedUpdatedAt: applied.updatedAt,
+│            name,
+│            filters: buildViewFilters(),
+│            columns: buildViewColumns(),
+│ @@ -361,7 +350,17 @@
+│        setSavedName(res.view.name);
+│        setSavedNotice(`Saved view "${res.view.name}" updated.`);
+│      } catch (error) {
+│ -      setSavedError(describeClientApiError(error));
+│ +      if (isStaleVersionError(error)) {
+│ +        await loadSavedViews();
+│ +        setSavedError(
+│ +          "This saved view was changed elsewhere. The latest saved views are loaded; review and update again.",
+│ +        );
+│ +      } else if (error instanceof ClientApiError && error.status === 404) {
+│ +        await loadSavedViews();
+│ +        setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+│ +      } else {
+│ +        setSavedError(describeClientApiError(error));
+│ +      }
+│      } finally {
+│        setSavedBusy(false);
+│      }
+│ @@ -369,6 +368,12 @@
+│
+│    async function handleDeleteSavedView() {
+│      if (!appliedViewId) return;
+│ +    const applied = savedViews.find((view) => view.id === appliedViewId);
+│ +    if (!applied) {
+│ +      setSavedError("This saved view no longer exists. Refresh saved views and try again.");
+│ +      setSavedNotice("");
+│ +      return;
+│ +    }
+│      setSavedBusy(true);
+│      setSavedError("");
+│      setSavedNotice("");
+│ @@ -376,13 +381,25 @@
+│        await clientSend<{ ok: true }>(
+│          `/api/clients/saved-views/${encodeURIComponent(appliedViewId)}`,
+│          "DELETE",
+│ +        { expectedUpdatedAt: applied.updatedAt },
+│        );
+│        setSavedViews((list) => list.filter((view) => view.id !== appliedViewId));
+│ … omitted 20 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -152,6 +152,9 @@
+│          const emails = Array.isArray(payload.emails) ? (payload.emails as string[]) : [];
+│          const rateKeys = Array.isArray(payload.rateKeys) ? (payload.rateKeys as string[]) : [];
+│          const clientIds = Array.isArray(payload.clientIds) ? (payload.clientIds as string[]) : [];
+│ +        const importBatchIds = Array.isArray(payload.importBatchIds)
+│ +          ? (payload.importBatchIds as string[])
+│ +          : [];
+│          const explicitCallLogIds = Array.isArray(payload.callLogIds)
+│            ? (payload.callLogIds as string[])
+│            : [];
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -245,7 +245,14 @@
+│          }
+│
+│          const entityIds = [
+│ -          ...new Set([...userIds, ...emails, ...clientIds, ...callLogIds, ...commentIds]),
+│ +          ...new Set([
+│ +            ...userIds,
+│ +            ...emails,
+│ +            ...clientIds,
+│ +            ...importBatchIds,
+│ +            ...callLogIds,
+│ +            ...commentIds,
+│ +          ]),
+│          ];
+│          if (userIds.length || entityIds.length) {
+│            await prisma.activityLog.deleteMany({
+│ tests/e2e/helpers/fixture-cli.ts
+│ @@ -273,6 +273,9 @@
+│          if (rateKeys.length) {
+│            await prisma.authRateLimit.deleteMany({ where: { key: { in: rateKeys } } });
+│          }
+│ +        if (importBatchIds.length) {
+│ +          await prisma.importBatch.deleteMany({ where: { id: { in: importBatchIds } } });
+│ +        }
+│          if (userIds.length) {
+│            await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+│          }
+│ tests/unit/clients-completion.test.ts
+│ @@ -2,6 +2,7 @@
+│  import {
+│    createClientSchema,
+│    createSavedViewSchema,
+│ +  deleteSavedViewSchema,
+│    exportClientsQuerySchema,
+│    importCommitSchema,
+│    importPreviewSchema,
+│ tests/unit/clients-completion.test.ts
+│ @@ -135,7 +135,36 @@
+│        createSavedViewSchema.safeParse({ ...validView, columns: [] }).success,
+│      ).toBe(false);
+│      expect(updateSavedViewSchema.safeParse({}).success).toBe(false);
+│ -    expect(updateSavedViewSchema.safeParse({ columns: validView.columns }).success).toBe(true);
+│ +    expect(
+│ +      updateSavedViewSchema.safeParse({
+│ +        expectedUpdatedAt: "2027-01-01T00:00:00.000Z",
+│ +        columns: validView.columns,
+│ +      }).success,
+│ +    ).toBe(true);
+│ +    expect(
+│ +      updateSavedViewSchema.safeParse({
+│ +        columns: validView.columns,
+│ +      }).success,
+│ +    ).toBe(false);
+│ +    expect(
+│ +      updateSavedViewSchema.safeParse({
+│ +        expectedUpdatedAt: "not-a-date",
+│ +        columns: validView.columns,
+│ +      }).success,
+│ +    ).toBe(false);
+│ +    expect(
+│ +      updateSavedViewSchema.safeParse({
+│ +        expectedUpdatedAt: "2027-01-01T00:00:00.000Z",
+│ +      }).success,
+│ +    ).toBe(false);
+│ +    expect(
+│ +      deleteSavedViewSchema.safeParse({ expectedUpdatedAt: "2027-01-01T00:00:00Z" })
+│ +        .success,
+│ +    ).toBe(true);
+│ +    expect(deleteSavedViewSchema.safeParse({}).success).toBe(false);
+│ +    expect(
+│ +      deleteSavedViewSchema.safeParse({ expectedUpdatedAt: "not-a-date" }).success,
+│ +    ).toBe(false);
+│    });
+│  });
+│
+│ tests/integration/clients-completion.test.ts
+│ @@ -395,7 +395,7 @@
+│        jsonRequest(`/api/clients/saved-views/${viewB.id}`, {
+│          method: "PATCH",
+│          cookie: cookieA,
+│ -        body: { name: "Hijack" },
+│ +        body: { expectedUpdatedAt: viewB.updatedAt, name: "Hijack" },
+│        }),
+│        apiContext({ id: viewB.id }),
+│      );
+│ @@ -405,16 +405,38 @@
+│        jsonRequest(`/api/clients/saved-views/${viewB.id}`, {
+│          method: "DELETE",
+│          cookie: cookieA,
+│ +        body: { expectedUpdatedAt: viewB.updatedAt },
+│        }),
+│        apiContext({ id: viewB.id }),
+│      );
+│      expect(foreignDelete.status).toBe(404);
+│ +
+│ +    const missingToken = await savedViewUpdateRoute(
+│ +      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+│ +        method: "PATCH",
+│ +        cookie: cookieA,
+│ +        body: { name: "Missing token" },
+│ +      }),
+│ +      apiContext({ id: viewA.id }),
+│ +    );
+│ +    expect(missingToken.status).toBe(400);
+│ +
+│ +    const invalidToken = await savedViewUpdateRoute(
+│ +      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+│ +        method: "PATCH",
+│ +        cookie: cookieA,
+│ +        body: { expectedUpdatedAt: "not-a-date", name: "Invalid token" },
+│ +      }),
+│ +      apiContext({ id: viewA.id }),
+│ +    );
+│ +    expect(invalidToken.status).toBe(400);
+│
+│      const updated = await savedViewUpdateRoute(
+│        jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+│          method: "PATCH",
+│          cookie: cookieA,
+│          body: {
+│ +          expectedUpdatedAt: viewA.updatedAt,
+│            columns: [
+│              { key: "brandName", visible: true },
+│              { key: "owner", visible: true },
+│ @@ -429,11 +451,53 @@
+│      const updatedBody = await updated.json();
+│      expect(updatedBody.view.columns).toHaveLength(3);
+│      expect(updatedBody.view.sort).toEqual({ by: "brandName", order: "desc" });
+│ +    expect(updatedBody.view.updatedAt).not.toBe(viewA.updatedAt);
+│ +
+│ +    const staleUpdate = await savedViewUpdateRoute(
+│ +      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+│ +        method: "PATCH",
+│ +        cookie: cookieA,
+│ +        body: { expectedUpdatedAt: viewA.updatedAt, name: "Stale write" },
+│ +      }),
+│ +      apiContext({ id: viewA.id }),
+│ +    );
+│ +    expect(staleUpdate.status).toBe(409);
+│ +    expect((await staleUpdate.json()).code).toBe("STALE_VERSION");
+│ +
+│ +    const afterStale = await savedViewsRoute(
+│ +      jsonRequest("/api/clients/saved-views", { cookie: cookieA }),
+│ +    );
+│ +    const afterStaleView = (await afterStale.json()).views.find(
+│ +      (view: { id: string }) => view.id === viewA.id,
+│ +    );
+│ +    expect(afterStaleView.name).toBe("Today hot leads");
+│ +
+│ +    const missingDeleteToken = await savedViewDeleteRoute(
+│ +      jsonRequest(`/api/clients/saved-views/${viewA.id}`, {
+│ +        method: "DELETE",
+│ +        cookie: cookieA,
+│ +        body: {},
+│ +      }),
+│ … omitted 73 diff line(s) across 1 additional file(s)/section(s)
+│ tests/e2e/clients.spec.ts
+│ @@ -277,6 +277,35 @@
+│        page.getByText(new RegExp(`Saved view "${renamedView}" updated\\.`)),
+│      ).toBeVisible();
+│      await expect(page.getByRole("button", { name: renamedView, exact: true })).toBeVisible();
+│ +
+│ +    // A concurrent external edit advances updatedAt; the stale UI token must be
+│ +    // rejected with 409, reload the latest views, and allow a clean retry.
+│ +    const listForRace = await context.request.get(`${origin}/api/clients/saved-views`);
+│ +    expect(listForRace.ok()).toBe(true);
+│ +    const raceView = (
+│ +      (await listForRace.json()) as {
+│ +        views?: Array<{ id: string; name: string; updatedAt: string }>;
+│ +      }
+│ +    ).views?.find((view) => view.name === renamedView);
+│ +    expect(raceView).toBeTruthy();
+│ +    const externalPatch = await context.request.patch(
+│ +      `${origin}/api/clients/saved-views/${encodeURIComponent(raceView!.id)}`,
+│ +      {
+│ +        headers: { Origin: origin, "Content-Type": "application/json" },
+│ +        data: {
+│ +          expectedUpdatedAt: raceView!.updatedAt,
+│ +          sort: { by: "nextActionAt", order: "asc" },
+│ +        },
+│ +      },
+│ +    );
+│ +    expect(externalPatch.status()).toBe(200);
+│ +    await page.getByLabel("Saved view name").fill(renamedView);
+│ +    await page.getByRole("button", { name: "Update view" }).click();
+│ +    await expect(page.getByText(/changed elsewhere/)).toBeVisible();
+│ +    await page.getByRole("button", { name: "Update view" }).click();
+│ +    await expect(
+│ +      page.getByText(new RegExp(`Saved view "${renamedView}" updated\\.`)),
+│ +    ).toBeVisible();
+│
+│      await page
+│        .getByRole("group", { name: "Default views" })
+│ tests/e2e/clients.spec.ts
+│ @@ -339,14 +339,16 @@
+│        try {
+│          const response = await context.request.get(`${origin}/api/clients/saved-views`);
+│          if (response.ok()) {
+│ -          const data = (await response.json()) as { views?: Array<{ id: string; name: string }> };
+│ +          const data = (await response.json()) as {
+│ +            views?: Array<{ id: string; name: string; updatedAt: string }>;
+│ +          };
+│            for (const view of data.views ?? []) {
+│              if (view.name === viewName || view.name === renamedView) {
+│                await context.request.delete(
+│                  `${origin}/api/clients/saved-views/${encodeURIComponent(view.id)}`,
+│                  {
+│                    headers: { Origin: origin, "Content-Type": "application/json" },
+│ -                  data: {},
+│ +                  data: { expectedUpdatedAt: view.updatedAt },
+│                  },
+│                );
+│              }
+│ tests/e2e/clients.spec.ts
+│ @@ -390,6 +390,11 @@
+│      password,
+│    });
+│    const brandName = `Synthetic Import Brand ${tag}`;
+│ +  const contactName = "Imported Contact";
+│ +  const contactEmail = `imported-contact-${tag}@example.test`;
+│ +  const contactPhone = `+91 9${String(Date.now()).slice(-9)}`;
+│ +  const batchIds: string[] = [];
+│ +  const importedClientIds: string[] = [];
+│    let context: BrowserContext | null = null;
+│    try {
+│      context = await browser.newContext({
+│ @@ -400,105 +405,82 @@
+│      const page = await context.newPage();
+│      await signIn(page, origin, email, password);
+│
+│ -    await page.route("**/api/clients/import/preview", async (route) => {
+│ -      const body = route.request().postDataJSON() as {
+│ -        csv?: string;
+│ -        mapping?: Record<string, string | null>;
+│ -      };
+│ -      const mapped = body.mapping;
+│ -      const mapping = mapped
+│ -        ? {
+│ -            Company: "brandName",
+│ -            Contact: "contactName",
+│ -            Phone: "contactPhone",
+│ -            Owner: "ownerEmail",
+│ -          }
+│ -        : { Phone: "contactPhone", Owner: "ownerEmail" };
+│ -      await route.fulfill({
+│ -        status: 200,
+│ -        contentType: "application/json",
+│ -        body: JSON.stringify({
+│ -          batchId: `batch-mock-${tag}`,
+│ -          sourceName: null,
+│ -          headers: ["Company", "Contact", "Phone", "Owner"],
+│ -          mapping,
+│ -          rowCount: 1,
+│ -          skippedBlankRows: 0,
+│ -          validRowCount: mapped ? 1 : 0,
+│ -          errorRowCount: mapped ? 0 : 1,
+│ -          duplicateRowCount: 0,
+│ -          rows: [
+│ -            {
+│ -              rowNumber: 2,
+│ -              values: {
+│ -                brandName,
+│ -                contactName: "Imported Contact",
+│ -                contactPhone: "+91 90000 55555",
+│ -                ownerEmail: email,
+│ -              },
+│ -              errors: mapped
+│ -                ? []
+│ -                : [
+│ -                    {
+│ -                      rowNumber: 2,
+│ -                      field: "brandName",
+│ -                      code: "BRAND_NAME_REQUIRED",
+│ -                      message: "Brand name is required.",
+│ -                    },
+│ -                  ],
+│ -              duplicateWarnings: [],
+│ -              valid: Boolean(mapped),
+│ -            },
+│ -          ],
+│ -        }),
+│ -      });
+│ -    });
+│ -    await page.route("**/api/clients/import/commit", async (route) => {
+│ -      await route.fulfill({
+│ -        status: 200,
+│ -        contentType: "application/json",
+│ -        body: JSON.stringify({
+│ -          batchId: `batch-mock-${tag}`,
+│ -          state: "COMPLETED",
+│ -          totalRows: 1,
+│ -          processedRows: 1,
+│ -          failedRows: 0,
+│ … omitted 91 diff line(s) across 1 additional file(s)/section(s)
+│ src/server/services/clients/saved-views.ts
+│ @@ -72,15 +72,6 @@
+│
+│  function notFoundSavedView(): ClientServiceError {
+│    return new ClientServiceError(404, "NOT_FOUND", "Saved view not found.");
+│ -}
+│ -
+│ -function isRecordNotFound(error: unknown): boolean {
+│ -  return (
+│ -    typeof error === "object" &&
+│ -    error !== null &&
+│ -    "code" in error &&
+│ -    (error as { code?: string }).code === "P2025"
+│ -  );
+│  }
+│
+│  export async function listSavedViews(
+│ tests/e2e/clients.spec.ts
+│ @@ -409,7 +409,7 @@
+│      await expect(
+│        page.getByRole("heading", { name: "Import clients CSV", level: 1 }),
+│      ).toBeVisible();
+│ -    const csv = `Brand Name,Contact,Contact Phone,Contact Email,Owner\n${brandName},${contactName},${contactPhone},${contactEmail},${email}`;
+│ +    const csv = `Brand Name,Contact,Contact Phone,Contact Email,Owner,Next Action,Next Action At\n${brandName},${contactName},${contactPhone},${contactEmail},${email},Call imported lead,2030-01-01T10:00:00.000Z`;
+│      await page.getByLabel("CSV content").fill(csv);
+│
+│      const firstPreviewPromise = page.waitForResponse(
+Implemented saved-view CAS concurrency and real CSV E2E.
+
+Changed files:
+- src/lib/validation/clients/schemas.ts
+  - PATCH now requires validated expectedUpdatedAt ISO timestamp; added strict deleteSavedViewSchema requiring expectedUpdatedAt.
+- src/server/services/clients/saved-views.ts
+  - PATCH and DELETE use actor-scoped, updatedAt-conditional atomic writes.
+  - Missing/foreign views remain 404; token mismatch returns 409 STALE_VERSION.
+  - PATCH advances updatedAt monotonically so concurrent same-ms writes cannot reuse a token.
+  - Name uniqueness still maps to SAVED_VIEW_NAME_TAKEN.
+- src/app/api/clients/saved-views/[id]/route.ts
+  - PATCH passes expectedUpdatedAt; DELETE parses JSON body through deleteSavedViewSchema.
+- src/components/clients/ClientsListClient.tsx
+  - Removed GET-before-PATCH race; PATCH and DELETE send the locally loaded view.updatedAt.
+  - Handles 409 by reloading saved views with review-and-retry messaging; handles 404 cleanup.
+- tests/e2e/helpers/fixture-cli.ts
+  - Cleanup accepts explicit importBatchIds, removes ImportBatch rows, and includes batch ids in activity-log cleanup.
+- tests/e2e/clients.spec.ts
+  - Saved-view cleanup sends expectedUpdatedAt; added stale-token UI conflict/retry coverage.
+  - Replaced mocked CSV preview/commit with real API calls, verifies batch ids, real imported client id/link, and imported detail record; cleanup passes explicit imported client and ImportBatch ids.
+- tests/integration/clients-completion.test.ts
+  - Added missing/invalid token 400 checks, stale PATCH/DELETE 409 checks, atomic concurrent PATCH race test, and updated all callers.
+- tests/unit/clients-completion.test.ts
+  - Added expectedUpdatedAt and delete schema validation coverage.
+
+Verification actually run:
+- pnpm run typecheck — passed
+- eslint on changed source/test files — passed (no warnings/errors)
+- pnpm exec vitest run --config vitest.config.ts tests/unit/clients-completion.test.ts — 7 passed
+- pnpm exec vitest run --config vitest.integration.config.ts tests/integration/clients-completion.test.ts — 6 passed
+- pnpm exec vitest run --config vitest.integration.config.ts tests/integration/clients.test.ts — 10 passed
+- pnpm exec playwright test tests/e2e/clients.spec.ts — 5 passed (includes real CSV import E2E)
+
+Assumptions / LANE NOTES:
+- DELETE carries expectedUpdatedAt in a JSON body, matching clientSend and existing DELETE mutation conventions.
+- Stale saved-view conflicts use existing code STALE_VERSION (409) for consistency with other optimistic-concurrency APIs.
+- Did not modify ClientDetailClient, spec, schema, dream_build.md, or other lane files; unrelated working-tree changes from other lanes were left untouched.
+- Repo remains uncommitted, unpushed, undeployed.
+
+session_id: local-45f949e92d5a34d343cefc3c36ace20f5526da9047084aaacb946a163bd8f4db
+EXIT=0
