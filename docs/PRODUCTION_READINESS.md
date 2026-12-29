@@ -2,7 +2,7 @@
 
 **NOT READY — deployment gate closed.**
 
-Local code remediation, builds and all applicable automated local gates passed: 122 unit, 122 integration, 30 Chromium, Worker smoke, backup/restore, no schema drift and zero dependency advisories. Required real-world CSV fixtures missing, deployed missing module routes return 404, remote deployment state not authenticated, and existing production account state is unverified. The conflicting provisioning code was repaired locally. No production modifications or push done.
+Local code remediation, builds and all applicable automated local gates passed: 122 unit, 123 integration, 30 Chromium, Worker smoke, backup/restore, no schema drift and zero dependency advisories. Required real-world CSV fixtures missing, deployed missing module routes return 404, remote deployment state not authenticated, and existing production account state is unverified. The conflicting provisioning code was repaired locally. No production modifications or push done.
 
 ## Release checklist (owner approval required before deployment)
 
@@ -22,7 +22,7 @@ Local source commit `550d44f` on `phase-2-4` contains the remediation including 
 
 - Original Malad, Other Mumbai and Call First CSVs absent; actual values, total rows, cross-file duplicates, fixture-specific formats and throughput remain unverified. Source rows with unknown status or priority need correction rather than fabricated mappings. Open leads require real next actions/due dates and active owners.
 - Production route check: `/` and `/clients`, `/clients/import`, `/calls`, `/trash`, `/settings` responded with 307; `/api/health` 200; `/calendar`, `/pipeline`, `/tasks`, `/reports`, `/proposals`, `/projects`, `/notes`, `/follow-ups` responded 404. The local build exposes all listed routes. Exact deployed revision and remote data state unknown.
-- Live Google Calendar, Gmail/email and AI external providers remain unconfigured/unverified as approved optional integrations. GitHub CI has not run remotely. A 5,000-lead local browser profile with populated related data passed at 380–401 ms; deployed performance, live database interruption and non-Chromium/manual accessibility review are not established.
+- Live Google Calendar, Gmail/email and AI external providers remain unconfigured/unverified as approved optional integrations. GitHub CI has not run remotely. A 5,000-lead local browser profile with populated related data passed at 380–401 ms; deployed performance and non-Chromium/manual accessibility review are not established. Actual local database outage and same-batch import retry passed.
 - Standalone calendar events of type FOLLOW_UP remain scheduled events; the completion ledger tracks explicit client next-action completion from client detail.
 - Current automated results are for MySQL 26.7.0 on this host; CI is pinned to MySQL 8.4. Remote production TLS, runtime grant scope, account state and backup configuration require approved access.
 

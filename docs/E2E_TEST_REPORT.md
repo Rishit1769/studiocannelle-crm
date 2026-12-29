@@ -10,12 +10,12 @@
 | `pnpm typecheck` | PASS |
 | `pnpm lint` | PASS, no reported errors or warnings |
 | `pnpm test:unit` | PASS 122/122, 20 files (baseline 119/119) |
-| `pnpm test:integration` | PASS 122/122, 16 files, 22.90 seconds, real MySQL (baseline 120/120) |
+| `pnpm test:integration` | PASS 123/123, 16 files, 22.58 seconds, real MySQL (baseline 120/120) |
 | `pnpm exec prisma migrate status` | PASS, 12 migrations applied, database up to date |
 | `pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code` | PASS, no difference detected |
 | `pnpm build` | PASS, Next.js production build, existing Turbopack broad WASM file-pattern warning |
 | `pnpm cf:build` | PASS, OpenNext Worker generated |
-| `pnpm test:e2e` | PASS 30/30 Chromium, 1.3 minutes, final build on loopback port 3104 |
+| `pnpm test:e2e` | PASS 30/30 Chromium, 1.3 minutes, final build on loopback port 3105 |
 | `pnpm exec tsx scripts/smoke/local-workerd.ts` | PASS local Worker production adapter, guarded migrations, HTTP, auth, transaction, concurrent IDs, R2, Durable Object realtime, cron and revocation |
 | `pnpm exec tsx scripts/backup/local-drill.ts` | PASS encrypted backup/restore (49 tables, 12 migrations, 72 FKs; 42 synthetic rows including new entities) |
 | `pnpm exec tsx tests/e2e/helpers/dashboard-performance.ts` | PASS three 5,000-lead desktop Chromium dashboard interaction trials: 401, 380, 382 ms; detail stage/next action visible after 819 ms |
@@ -32,7 +32,7 @@ Test URL variables were explicitly scoped to `_test` databases for Prisma migrat
 | B — Client lifecycle | Mobile lead creation under one minute; second admin edits, original admin sees edits. Call workflow private draft, unread, refresh and history passed. Imported client notes persisted after refresh, complete-and-schedule follow-up produced history and next action visible through actual calendar API. Activity/audit, status, validation and CAS tested in real DB integration. |
 | C — Shared workspace | Exact four pinned identities activated with unique synthetic credentials and share same client via authenticated APIs. Two-user browser notes, calls, tasks, follow-up and calendar visibility verified; activity attribution and stale-edit conflict tested. Legacy forced-password-change flow verifies blocked workspace, session revocation and new unique password; new members use invitations. |
 | D — Trash | Browser moves imported client to Trash as another admin, restores and confirms related note, next action and completion history persist. General note soft-delete/restore and cascade FKs tested in SQL integration. Existing Trash restrictions, permanent purge and R2 tests pass. |
-| E — Failures | Parser empty, malformed, size and row limits, quoted/multiline, BOM, duplicate headers, missing brand mapping, invalid date/phone; server invalid website/DNC, invalid rows, duplicate override/skip, same batch retry, concurrent imports and stale updates; anonymous, unknown/inactive/expired sessions and cross-origin requests denied; browser offline retry. Worker forced invalid/stale update asserts transaction rollback. Backup drill forced rollback and invalid FK prove persistence constraints. A live database outage during a browser import has not been injected. |
+| E — Failures | Parser empty, malformed, size and row limits, quoted/multiline, BOM, duplicate headers, missing brand mapping, invalid date/phone; server invalid website/DNC, invalid rows, duplicate override/skip, same batch retry, concurrent imports and stale updates; anonymous, unknown/inactive/expired sessions and cross-origin requests denied; browser offline retry. Worker forced invalid/stale update asserts transaction rollback. Backup drill forced rollback and invalid FK prove persistence constraints. Actual disposable MySQL shutdown during browser import returned HTTP 500, left zero partial clients and a pending batch, and same-batch retry after restart returned HTTP 200 with one persisted record. Permanent integration regression validates session-store failure classification. |
 | F — Navigation | Sweep tests 25 screen paths on desktop/light, 375 px mobile/light, desktop/dark. All 75 route screenshots synthetic. Automated WCAG A/AA axe, route loading, horizontal overflow, and console checks passed; sweep excludes known realtime transport warnings. Keyboard-only navigation and quick-add flow pass. Manual review across additional devices/browsers not performed. |
 
 ## Earlier failures and corrections
@@ -44,10 +44,14 @@ Test URL variables were explicitly scoped to `_test` databases for Prisma migrat
 
 ## Evidence
 
-Local ignored evidence directory `test-results/remediation-evidence/` contains final `playwright.log`, `integration.log`, `next-build.log`, `cloudflare-build.log`, `workerd.log`, `backup-restore.log`, `dependency-audit-summary.json`, `dashboard-performance.json` and `screenshots/` (75 screen images plus synthetic follow-up history). No real CSV contact information or production credentials included. Security and source checks are in `SECURITY_AUDIT.md`; all production verification and original file acceptance remain separate blockers.
+Local ignored evidence directory `test-results/remediation-evidence/` contains final `playwright.log`, `integration.log`, `next-build.log`, `cloudflare-build.log`, `workerd.log`, `backup-restore.log`, `dependency-audit-summary.json`, `dashboard-performance.json`, `db-outage.log`, `db-outage-probe.ts.txt` and `screenshots/` (75 screen images plus synthetic follow-up history). No real CSV contact information or production credentials included. Security and source checks are in `SECURITY_AUDIT.md`; all production verification and original file acceptance remain separate blockers.
 
 ## Browser performance profile
 
 The explicit guarded probe seeded 5,000 leads, 1,500 contacts, 1,000 calls, 500 tasks, 250 meetings, 250 notes and 125 completed follow-ups on the final local application. Chromium viewport 1440×900. Three authenticated page navigations timed through successful Quick add menu interaction were 401/380/382 ms, all below 2 seconds. Stage and current next action were visible after 819 ms on client detail (visibility proxy rather than a measured human decision). This is a warm local test profile, not deployed performance. All synthetic rows were removed; read-only final counts for User, Client, ImportBatch, GeneralNote, FollowUpCompletion were zero.
 
-Final source commit: `550d44f` on `phase-2-4`.
+Source commit: `550d44f` on `phase-2-4`; final focused auth-outage correction is documented in the follow-up commit history.
+
+## Actual database interruption
+
+The isolated MySQL server on port 3339 was gracefully shut down after a valid preview. Initial probe correctly denied the commit but returned HTTP 401 because `getSessionFromRequest` caught and converted infrastructure errors to null. Changed session verification to propagate infrastructure errors while preserving 401 for absent/invalid sessions. Final probe: HTTP 500, same-batch Retry button visible, database restarted directly, verified batch PENDING and 0 partial clients; retry HTTP 200, exactly 1 client persisted. A new integration regression simulates unavailable session lookup and verifies no preview batch is created and retry succeeds. Full integration 123/123. Both builds and final built Worker smoke passed again.

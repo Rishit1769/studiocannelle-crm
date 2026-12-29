@@ -99,12 +99,11 @@ export async function getSessionFromRequest(
 ): Promise<AuthSession | null> {
   const token = readSessionCookie(request);
   if (!token) return null;
-  try {
-    const prisma = db ?? (await getPrismaClient());
-    const secret = getAuthSecret();
-    const salt = sessionCookieName(shouldUseSecureCookie());
-    return await verifySession(prisma, { token, secret, salt, ...options });
-  } catch {
-    return null;
-  }
+  // An invalid session resolves to null. Infrastructure failures must reach
+  // the route's server-error handler so a recoverable outage is not reported
+  // as an expired login. Access remains denied until verification succeeds.
+  const prisma = db ?? (await getPrismaClient());
+  const secret = getAuthSecret();
+  const salt = sessionCookieName(shouldUseSecureCookie());
+  return verifySession(prisma, { token, secret, salt, ...options });
 }

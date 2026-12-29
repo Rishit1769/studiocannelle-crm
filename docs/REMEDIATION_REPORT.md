@@ -23,8 +23,12 @@ See the bug, CSV, E2E, security and readiness reports for evidence and open item
 
 ## Final local gates
 
-122 unit, 122 integration, 30 Chromium tests passed; both production builds passed; schema validation and migration status/diff passed; 12 migrations applied with zero drift. Worker smoke and encrypted backup/restore passed (49 tables, 72 FKs, 42 populated synthetic rows). Final audit zero vulnerabilities. Screenshots and logs in ignored `test-results/remediation-evidence`. Original three CSV files missing, and authorized remote assertions and production deployment approval unavailable. See readiness report for remaining items.
+122 unit, 123 integration, 30 Chromium tests passed; both production builds passed; schema validation and migration status/diff passed; 12 migrations applied with zero drift. Worker smoke and encrypted backup/restore passed (49 tables, 72 FKs, 42 populated synthetic rows). Final audit zero vulnerabilities. Screenshots and logs in ignored `test-results/remediation-evidence`. Original three CSV files missing, and authorized remote assertions and production deployment approval unavailable. See readiness report for remaining items.
 
 ## Commit and performance
 
 Source commit `550d44f` on branch `phase-2-4`, 61 files (962 insertions / 139 deletions). Includes the existing legacy forced-change migration and UI, which were relevant to account security; original shared-password default creator was reverted to the approved invitation workflow. Pre-existing `docs/review/` was excluded. No actual CSV/credential/production information staged. Final local browser dashboard 5,000-lead profile included 1,500 contacts, 1,000 calls, 500 tasks, 250 meetings, 250 notes and 125 completions; successful navigation-through-interaction measured 401/380/382 ms. Detail status visible in 819 ms. Final restored counts and synthetic cleanup verified.
+
+## Database outage correction
+
+The additional isolated browser outage probe found the auth session guard reported an infrastructure error as HTTP 401. The route now propagates DB errors to its existing redacted 500 handler, retaining fail-closed access. Final browser probe returned 500 during MySQL shutdown, 0 partial rows and PENDING batch after restart, then 200 and exactly 1 persisted row on same-batch retry. Added permanent session-store-failure regression, final integration suite 123/123. Rebuilt Next and Worker and reran local Worker smoke.

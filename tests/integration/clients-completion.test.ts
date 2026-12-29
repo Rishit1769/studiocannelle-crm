@@ -561,6 +561,25 @@ describe("saved views API", () => {
 });
 
 describe("CSV import preview and commit", () => {
+  it("reports session-store unavailability as a recoverable server error and denies the import", async () => {
+    const actor = await makeUser("import-session-outage");
+    const cookie = await cookieFor(actor.id);
+    const csv = `Business name,Owner,Next Action,Next Action At\nSynthetic outage row,${actor.email},Call,2030-01-01T10:00:00Z`;
+    const holder = globalThis as { __clientsCompletionPrisma?: unknown };
+    holder.__clientsCompletionPrisma = { session: { findUnique: async () => { throw new Error("Synthetic unavailable session store"); } } };
+    try {
+      const failed = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }));
+      expect(failed.status).toBe(500);
+      expect(await failed.json()).toMatchObject({ code: "INTERNAL_ERROR" });
+    } finally {
+      holder.__clientsCompletionPrisma = prisma;
+    }
+    expect(await prisma.importBatch.count({ where: { actorId: actor.id } })).toBe(0);
+    const recovered = await importPreviewRoute(jsonRequest("/api/clients/import/preview", { method: "POST", cookie, body: { csv } }));
+    expect(recovered.status).toBe(200);
+    expect((await recovered.json()).validRowCount).toBe(1);
+  });
+
   function buildCsv(tag: string, actorEmail: string, existingBrand: string) {
     const header = [
       "Brand Name",
