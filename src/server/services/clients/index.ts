@@ -27,7 +27,7 @@ import {
 
 import { ClientServiceError } from "./errors";
 import { onStageChanged } from "@/server/services/work/automation";
-import { notify } from "@/server/services/work/notifications";
+import { notify, notifyEveryone } from "@/server/services/work/notifications";
 export { ClientServiceError } from "./errors";
 
 // Runtime (Cloudflare) and Node runner Prisma clients share the schema but
@@ -873,6 +873,20 @@ export async function createClientWithinTransaction(
         key: `assign:client:${createdId}:0`,
       }, now);
     }
+    await notifyEveryone(tx, {
+      type: "client",
+      title: `New client: ${brandName}`,
+      href: `/clients/${createdId}`,
+      key: `client-created:${createdId}`,
+    }, now);
+    if (nextActionAt && isOpenStage(stage)) {
+      await notifyEveryone(tx, {
+        type: "followup",
+        title: `Follow-up set: ${brandName} — ${nextAction ?? "Follow up"}`,
+        href: `/clients/${createdId}`,
+        key: `followup:${createdId}:${nextActionAt.toISOString()}:${nextAction ?? ""}:0`,
+      }, now);
+    }
 
     await writeAudit(tx, {
       actorId: actor.userId,
@@ -1172,6 +1186,14 @@ export async function updateClient(
         title: `Lead assigned to you: ${brandName}`,
         href: `/clients/${clientId}`,
         key: `assign:client:${clientId}:${current.version + 1}`,
+      }, now);
+    }
+    if (isOpenStage(stage) && nextActionAt && (nextAction !== current.nextAction || nextActionAt.getTime() !== current.nextActionAt?.getTime())) {
+      await notifyEveryone(tx, {
+        type: "followup",
+        title: `Follow-up set: ${brandName} — ${nextAction ?? "Follow up"}`,
+        href: `/clients/${clientId}`,
+        key: `followup:${clientId}:${nextActionAt.toISOString()}:${nextAction ?? ""}:${current.version + 1}`,
       }, now);
     }
 

@@ -1,6 +1,8 @@
 "use client";
 
 import { Input } from "@/components/ui/input";
+import { useState } from "react";
+import { requestPhoneNotifications } from "@/components/pwa-registration";
 import { Button } from "@/components/ui/button";
 import { API, Field, Loading, PageHeader, Status, inputClass, send, useAction, useLive } from "./ui";
 
@@ -13,6 +15,9 @@ type Data = {
 export function NotificationSettings() {
   const data = useLive<Data>(`${API}/preferences`, 60_000);
   const action = useAction(data.refresh);
+  const [phonePermission, setPhonePermission] = useState<string>(() =>
+    typeof window !== "undefined" && "Notification" in window ? Notification.permission : "default",
+  );
   if (!data.data) return <Loading error={data.error} />;
   const { preferences, staleDays, emailConfigured } = data.data;
   return (
@@ -52,6 +57,20 @@ export function NotificationSettings() {
         </Field>
         <Button size="sm" disabled={action.busy}>Save preferences</Button>
       </form>
+      <section className="space-y-2 rounded-lg border border-border bg-card p-4">
+        <h2 className="text-sm font-semibold">Phone notifications</h2>
+        <p className="text-sm text-muted-foreground">
+          Install this CRM from your browser menu (&quot;Add to Home Screen&quot;) for app-like notifications. Permission status: {phonePermission}.
+        </p>
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          onClick={async () => setPhonePermission(await requestPhoneNotifications())}
+        >
+          Enable phone notifications
+        </Button>
+      </section>
       <form
         className="space-y-2"
         onSubmit={(event) => {

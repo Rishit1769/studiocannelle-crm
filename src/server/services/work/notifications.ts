@@ -2,7 +2,7 @@ import { actorTimeZone, type Actor, type WorkDb } from "./common";
 
 export type NotifyInput = {
   recipientIds: string[];
-  type: "mention" | "assignment" | "team-input" | "won" | "reminder" | "enquiry" | "digest";
+  type: "mention" | "assignment" | "team-input" | "won" | "reminder" | "enquiry" | "digest" | "client" | "followup" | "system";
   title: string;
   href: string;
   /** Stable per-event key; the recipient id is appended. */
@@ -16,6 +16,15 @@ export type DeliveryCheck =
   | { eventId: string; startsAt: string }
   | { taskId: string; at: string }
   | { clientId: string; at: string };
+
+export async function notifyEveryone(
+  db: WorkDb,
+  input: Omit<NotifyInput, "recipientIds">,
+  now: Date = new Date(),
+): Promise<number> {
+  const users = await db.user.findMany({ where: { state: "ACTIVE" }, select: { id: true } });
+  return notify(db, { ...input, recipientIds: users.map((user: { id: string }) => user.id) }, now);
+}
 
 /**
  * Idempotent fan-out to the in-app inbox and, when the recipient opted in, to

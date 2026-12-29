@@ -2,6 +2,7 @@ import { audit, WorkError, type Actor, type WorkDb } from "@/server/services/wor
 
 export const PROVIDERS = {
   calendar: { scope: "https://www.googleapis.com/auth/calendar.events", label: "Google Calendar" },
+  tasks: { scope: "https://www.googleapis.com/auth/tasks", label: "Google Tasks" },
   gmail: { scope: "https://www.googleapis.com/auth/gmail.readonly", label: "Gmail logging" },
 } as const;
 export type Provider = keyof typeof PROVIDERS;
@@ -105,6 +106,7 @@ export async function completeConsent(db: WorkDb, config: GoogleConfig, actor: A
 async function forget(db: WorkDb, userId: string, provider: Provider) {
   await db.integrationConnection.deleteMany({ where: { userId, provider } });
   if (provider === "calendar") await db.eventSync.deleteMany({ where: { userId } });
+  if (provider === "tasks") await db.taskSync.deleteMany({ where: { userId } });
 }
 
 /** Returns a fresh access token; a revoked grant removes the connection. */

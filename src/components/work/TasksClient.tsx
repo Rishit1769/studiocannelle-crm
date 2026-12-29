@@ -22,9 +22,9 @@ type TaskDetail = Task & {
 };
 type BoardData = { columns: { id: string; name: string; version: number }[]; tasks: Task[]; timeZone: string };
 const PRIORITY_STYLE: Record<string, { badge: string; border: string }> = {
-  HOT: { badge: "bg-red-500/15 text-red-700 dark:text-red-300", border: "border-l-4 border-l-red-500" },
-  WARM: { badge: "bg-amber-500/15 text-amber-800 dark:text-amber-300", border: "border-l-4 border-l-amber-500" },
-  COLD: { badge: "bg-slate-500/15 text-slate-700 dark:text-slate-300", border: "border-l-4 border-l-slate-400" },
+  HOT: { badge: "bg-red-500/15 text-red-900 dark:text-red-200", border: "border-l-4 border-l-red-500" },
+  WARM: { badge: "bg-amber-500/15 text-amber-900 dark:text-amber-200", border: "border-l-4 border-l-amber-500" },
+  COLD: { badge: "bg-slate-500/15 text-slate-900 dark:text-slate-200", border: "border-l-4 border-l-slate-400" },
 };
 
 export function TasksClient({ initialTaskId, initialNew, initialClientId }: { initialTaskId: string; initialNew: boolean; initialClientId: string }) {

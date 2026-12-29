@@ -140,6 +140,8 @@ model User {
   deletedAttachments     Attachment[]       @relation("AttachmentDeletedBy")
   deletedContacts        Contact[]          @relation("ContactDeletedBy")
   clientTouches          ClientTouch[]      @relation("ClientTouchTickedBy")
+  callAudios             CallAudio[]
+  noteMentions           NoteMention[]
 
   timeEntries TimeEntry[]
 
@@ -279,6 +281,7 @@ model Client {
 
   invoices Invoice[]
   touches  ClientTouch[]
+  callAudios CallAudio[]
 
   tasks     Task[]
   events    Event[]
@@ -382,6 +385,7 @@ model CallLog {
   noteReads NoteRead[]
 
   summaryDraft AiSummaryDraft?
+  callAudios CallAudio[]
 
   @@index([clientId, calledAt])
   @@index([authorId, calledAt])
@@ -620,6 +624,7 @@ model Task {
   checklist ChecklistItem[]
   comments  TaskComment[]
   files     WorkFile[]
+  syncs     TaskSync[]
 
   @@index([columnId, position])
   @@index([dueAt])
@@ -1037,6 +1042,7 @@ model GeneralNote {
   updatedAt DateTime @updatedAt @db.DateTime(3)
   client    Client?  @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
   author    User?    @relation(fields: [authorId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  mentions  NoteMention[]
   @@index([clientId, createdAt])
   @@index([authorId])
   @@index([deletedAt])
@@ -1071,4 +1077,53 @@ model ClientTouch {
 
   @@unique([clientId, kind])
   @@index([kind, ticked])
+}
+
+
+model TaskSync {
+  taskId          String
+  userId          String   @db.VarChar(191)
+  externalId      String   @db.VarChar(191)
+  externalUpdated String   @db.VarChar(40)
+  localVersion    Int
+  conflict        Json?
+  updatedAt       DateTime @updatedAt @db.DateTime(3)
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([taskId, userId])
+  @@unique([userId, externalId])
+}
+
+
+model CallAudio {
+  id              String   @id @default(cuid())
+  clientId        String
+  callLogId       String?
+  recordedById    String?
+  recordedAt      DateTime @default(now()) @db.DateTime(3)
+  storageKey      String   @unique @db.VarChar(512)
+  mimeType        String   @default("audio/mpeg") @db.VarChar(127)
+  sizeBytes       Int
+  durationSeconds Int?
+  createdAt       DateTime @default(now()) @db.DateTime(3)
+
+  client     Client  @relation(fields: [clientId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  callLog    CallLog? @relation(fields: [callLogId], references: [id], onDelete: SetNull, onUpdate: Restrict)
+  recordedBy User?   @relation(fields: [recordedById], references: [id], onDelete: SetNull, onUpdate: Restrict)
+
+  @@index([clientId, recordedAt])
+  @@index([callLogId])
+}
+
+model NoteMention {
+  noteId    String
+  userId    String
+  createdAt DateTime @default(now()) @db.DateTime(3)
+
+  note GeneralNote @relation(fields: [noteId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+  user User        @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@id([noteId, userId])
+  @@index([userId])
 }

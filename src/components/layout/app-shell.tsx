@@ -8,6 +8,7 @@ import { GlobalSearch } from "./global-search";
 import { QuickAdd } from "./quick-add";
 import { studioName } from "@/lib/workspace-general";
 import { NotificationBell } from "@/components/work/NotificationsClient";
+import { ThemeToggle } from "./theme-toggle";
 import { SidebarNav } from "./sidebar-nav";
 import { SignOutButton } from "@/app/(workspace)/sign-out-button";
 
@@ -132,6 +133,7 @@ export function AppShell({
               </div>
 
               <div className="ml-auto flex items-center gap-2 sm:gap-3">
+                <ThemeToggle />
                 <NotificationBell />
                 <QuickAdd />
                 <div className="hidden min-w-0 text-right md:block">

@@ -30,9 +30,9 @@ export function IntegrationSettings() {
           <div className="flex flex-wrap gap-2">
             {p.connectedAt ? (
               <>
-                {p.id === "calendar" ? (
+                {p.id === "calendar" || p.id === "tasks" ? (
                   <Button variant="outline" size="sm" type="button" disabled={action.busy}
-                    onClick={() => void action.run(() => send("integrations/calendar/sync", "POST"), "Synced.")}>
+                    onClick={() => void action.run(() => send(`integrations/${p.id}/sync`, "POST"), "Synced.")}>
                     Sync now
                   </Button>
                 ) : null}

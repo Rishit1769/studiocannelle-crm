@@ -30,12 +30,15 @@ async function deliver(now: Date) {
     const result = await deliverEmails(fx.prisma, async (message) => void sent.push(message), "http://localhost:3000", now);
     if (result.sent + result.skipped + result.failed === 0) break;
   }
-  return sent.filter((message) => message.to === email);
+  return sent.filter((message) => message.to === email && message.subject.endsWith(" reminder"));
 }
 
 const queuedFor = async () =>
   (await fx.prisma.job.findMany({ where: { type: "email" } })).filter(
-    (job: { payload: unknown }) => (job.payload as { userId: string }).userId === userId,
+    (job: { payload: unknown }) => {
+      const payload = job.payload as { userId: string; kind?: string };
+      return payload.userId === userId && payload.kind === "reminder";
+    },
   );
 
 async function queueWithoutSending(now: Date) {

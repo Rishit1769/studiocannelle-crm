@@ -3,6 +3,8 @@
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { useEffect, useRef } from "react";
+import { showPhoneNotification } from "@/components/pwa-registration";
 import { API, Empty, Loading, PageHeader, Status, buttonClass, formatWhen, send, useAction, useLive } from "./ui";
 
 type Inbox = {
@@ -14,6 +16,15 @@ type Inbox = {
 export function NotificationBell() {
   const inbox = useLive<Inbox>(`${API}/notifications`, 30_000);
   const unread = inbox.data?.unread ?? 0;
+  const previous = useRef<number | null>(null);
+  useEffect(() => {
+    if (!inbox.data) return;
+    if (previous.current !== null && unread > previous.current) {
+      const latest = inbox.data.items[0];
+      if (latest) void showPhoneNotification(latest.title, "New activity in Studio CRM", latest.href);
+    }
+    previous.current = unread;
+  }, [inbox.data, unread]);
   return (
     <Link href="/notifications" className={buttonClass}>
       Inbox

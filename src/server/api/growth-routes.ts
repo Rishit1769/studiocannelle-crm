@@ -1,6 +1,7 @@
 import { z } from "zod";
 import * as v from "@/lib/validation/work";
 import { listSyncConflicts, resolveSyncConflict, syncCalendar } from "@/server/services/integrations/calendar";
+import { syncTasks } from "@/server/services/integrations/google-tasks";
 import { disconnect, googleConfig, PROVIDERS, requireGoogle } from "@/server/services/integrations/oauth";
 import { exportCsv } from "@/server/services/work/exports";
 import * as proposals from "@/server/services/work/proposals";
@@ -53,8 +54,9 @@ export const growthRoutes: Routes = {
     };
   },
   "DELETE integrations/:": ({ db, actor, params }) =>
-    disconnect(db, googleConfig(), actor, z.enum(["calendar", "gmail"]).parse(params[0])),
+    disconnect(db, googleConfig(), actor, z.enum(["calendar", "tasks", "gmail"]).parse(params[0])),
   "POST integrations/calendar/sync": ({ db, actor }) => syncCalendar(db, requireGoogle(googleConfig()), actor),
+  "POST integrations/tasks/sync": ({ db, actor }) => syncTasks(db, requireGoogle(googleConfig()), actor),
   "POST integrations/calendar/conflicts/:": ({ db, actor, params, body }) =>
     resolveSyncConflict(db, requireGoogle(googleConfig()), actor, params[0]!, z.strictObject({ keep: z.enum(["crm", "google"]) }).parse(body).keep),
 };

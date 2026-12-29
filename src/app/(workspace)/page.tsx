@@ -187,6 +187,10 @@ export default async function WorkspaceHomePage({
             {overview.timeZone}.
           </p>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+        <Link href="/onboarding" className="rounded-md border border-border bg-card px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-muted">
+          Onboarding · 6 steps
+        </Link>
         <nav
           aria-label="Home assignment scope"
           className="inline-flex rounded-md border border-border bg-card p-0.5"
@@ -214,6 +218,7 @@ export default async function WorkspaceHomePage({
             Assigned to me
           </Link>
         </nav>
+        </div>
       </div>
 
       <section aria-label="Key counts">

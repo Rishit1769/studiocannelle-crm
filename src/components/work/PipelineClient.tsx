@@ -34,16 +34,16 @@ const SORTS: Array<[string, string]> = [
   ["az", "A–Z"],
 ];
 const STAGE_STYLES: Record<string, { column: string; badge: string }> = {
-  NEW: { column: "border-t-4 border-t-slate-400", badge: "bg-slate-500/15 text-slate-700 dark:text-slate-300" },
-  CONTACTED: { column: "border-t-4 border-t-sky-500", badge: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
-  ACTIVE: { column: "border-t-4 border-t-teal-500", badge: "bg-teal-500/15 text-teal-700 dark:text-teal-300" },
-  INTERESTED: { column: "border-t-4 border-t-orange-500", badge: "bg-orange-500/15 text-orange-700 dark:text-orange-300" },
-  DISCOVERY_SCHEDULED: { column: "border-t-4 border-t-yellow-500", badge: "bg-yellow-500/15 text-yellow-800 dark:text-yellow-300" },
-  PROPOSAL_SENT: { column: "border-t-4 border-t-violet-500", badge: "bg-violet-500/15 text-violet-700 dark:text-violet-300" },
-  NEGOTIATION: { column: "border-t-4 border-t-amber-500", badge: "bg-amber-500/15 text-amber-800 dark:text-amber-300" },
-  NURTURE: { column: "border-t-4 border-t-yellow-400", badge: "bg-yellow-500/10 text-yellow-800 dark:text-yellow-200" },
-  WON: { column: "border-t-4 border-t-green-500", badge: "bg-green-500/15 text-green-700 dark:text-green-300" },
-  LOST: { column: "border-t-4 border-t-red-500", badge: "bg-red-500/15 text-red-700 dark:text-red-300" },
+  NEW: { column: "border-t-4 border-t-slate-400", badge: "bg-slate-500/15 text-slate-900 dark:text-slate-200" },
+  CONTACTED: { column: "border-t-4 border-t-sky-500", badge: "bg-sky-500/15 text-sky-900 dark:text-sky-200" },
+  ACTIVE: { column: "border-t-4 border-t-teal-500", badge: "bg-teal-500/15 text-teal-900 dark:text-teal-200" },
+  INTERESTED: { column: "border-t-4 border-t-orange-500", badge: "bg-orange-500/15 text-orange-900 dark:text-orange-200" },
+  DISCOVERY_SCHEDULED: { column: "border-t-4 border-t-yellow-500", badge: "bg-yellow-500/15 text-yellow-900 dark:text-yellow-200" },
+  PROPOSAL_SENT: { column: "border-t-4 border-t-violet-500", badge: "bg-violet-500/15 text-violet-900 dark:text-violet-200" },
+  NEGOTIATION: { column: "border-t-4 border-t-amber-500", badge: "bg-amber-500/15 text-amber-900 dark:text-amber-200" },
+  NURTURE: { column: "border-t-4 border-t-yellow-400", badge: "bg-yellow-500/10 text-yellow-900 dark:text-yellow-200" },
+  WON: { column: "border-t-4 border-t-green-500", badge: "bg-green-500/15 text-green-900 dark:text-green-200" },
+  LOST: { column: "border-t-4 border-t-red-500", badge: "bg-red-500/15 text-red-900 dark:text-red-200" },
 };
 const stageStyle = (stage: string) => STAGE_STYLES[stage] ?? STAGE_STYLES.NEW!;
 

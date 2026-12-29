@@ -1,7 +1,7 @@
 import { getGeneral } from "@/server/services/workspace/general";
 import { getCalendarDayBounds, resolveTimeZone } from "@/lib/validation/clients";
 import { visibleClient, type WorkDb } from "./common";
-import { notify, type DeliveryCheck } from "./notifications";
+import { notify, notifyEveryone, type DeliveryCheck } from "./notifications";
 
 const HOUR = 3_600_000;
 export const REMINDER_OFFSETS = [
@@ -133,6 +133,21 @@ async function queueDigests(db: WorkDb, now: Date): Promise<number> {
   return created;
 }
 
+
+async function queueLeadReminder(db: WorkDb, now: Date): Promise<number> {
+  const period = Math.floor(now.getTime() / (7 * 24 * HOUR));
+  return notifyEveryone(
+    db,
+    {
+      type: "system",
+      title: "Add new leads: keep the pipeline fresh",
+      href: "/clients/new",
+      key: `lead-reminder:${period}`,
+    },
+    now,
+  );
+}
+
 /**
  * Re-reads the record behind a queued reminder. Anything cancelled, finished,
  * rescheduled, reassigned or blocked since queueing is no longer worth sending.
@@ -224,10 +239,11 @@ export async function runScheduler(
   const now = options.now ?? new Date();
   const reminders = await queueReminders(db, now);
   const digests = await queueDigests(db, now);
+  const leadReminders = await queueLeadReminder(db, now);
   await db.proposal.updateMany({
     where: { status: "SENT", validUntil: { lt: now }, deletedAt: null },
     data: { status: "EXPIRED", version: { increment: 1 } },
   });
   const email = await deliverEmails(db, options.transport ?? null, options.appUrl ?? "http://localhost:3000", now);
-  return { reminders, digests, email };
+  return { reminders, digests, leadReminders, email };
 }

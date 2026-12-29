@@ -56,6 +56,7 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
   const [range, setRange] = useState<{ from: string; to: string } | null>(null);
   const [filters, setFilters] = useState({ memberId: "", clientId: "", type: "" });
   const [tab, setTab] = useState<"calendar" | "timeline">("calendar");
+  const [showYear, setShowYear] = useState(false);
   const [editing, setEditing] = useState<string>(initialEventId);
   const [creating, setCreating] = useState<Prefill | null>(prefill);
   const [error, setError] = useState<string | null>(null);
@@ -100,15 +101,21 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
   return (
     <div className="space-y-4">
       <PageHeader title="Calendar" hint={`Meetings, follow-ups and deadlines in ${zone}.`}>
-        <div role="group" aria-label="View" className="flex gap-1">
+        <div role="group" aria-label="View" className="flex flex-wrap gap-1">
           {(["calendar", "timeline"] as const).map((value) => (
-            <Button variant="unstyled" size="none" key={value} type="button" aria-pressed={tab === value} onClick={() => setTab(value)} className={tab === value ? primaryClass : buttonClass}>
+            <Button variant="unstyled" size="none" key={value} type="button" aria-pressed={tab === value && !showYear} onClick={() => { setTab(value); setShowYear(false); }} className={tab === value && !showYear ? primaryClass : buttonClass}>
               {humanize(value.toUpperCase())}
             </Button>
           ))}
+          <Button variant="unstyled" size="none" type="button" aria-pressed={showYear} onClick={() => setShowYear(true)} className={showYear ? primaryClass : buttonClass}>Year</Button>
         </div>
         <Button size="sm" type="button" onClick={() => setCreating({})}>New event</Button>
       </PageHeader>
+      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground" aria-label="Event type colours">
+        {([["MEETING", "Meeting", "bg-blue-600"], ["FOLLOW_UP", "Follow-up", "bg-amber-700"], ["DEADLINE", "Deadline", "bg-red-700"], ["INTERNAL", "Internal", "bg-gray-600"]] as const).map(([type, label, color]) => (
+          <span key={type} className="inline-flex items-center gap-1.5"><span className={`h-2.5 w-2.5 rounded-full ${color}`} aria-hidden="true" />{label}</span>
+        ))}
+      </div>
       <div className="flex flex-wrap gap-2" role="group" aria-label="Calendar filters">
         <NativeSelect aria-label="Member" className={`${inputClass} !w-auto`} value={filters.memberId} onChange={(e) => setFilters((f) => ({ ...f, memberId: e.target.value }))}>
           <option value="">All members</option>
@@ -125,8 +132,10 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
       </div>
       <Status error={error ?? feed.error} />
 
-      {tab === "calendar" ? (
-        <div className="overflow-x-auto rounded-lg border border-border bg-card p-2 text-sm">
+      {showYear ? (
+        <YearView items={items} zone={zone} onOpen={openItem} />
+      ) : tab === "calendar" ? (
+        <div className="overflow-x-auto rounded-xl border border-border bg-card p-3 text-sm shadow-xs">
           <FullCalendar
             key={zone}
             plugins={[dayGridPlugin, timeGridPlugin, listPlugin, interactionPlugin, luxonPlugin]}
@@ -176,6 +185,58 @@ export function CalendarClient({ prefill, initialEventId }: { prefill: Prefill |
         <EditEvent id={editing} options={options} zone={zone} onClose={() => setEditing("")} onChange={feed.refresh} />
       ) : null}
     </div>
+  );
+}
+
+function YearView({ items, zone, onOpen }: { items: Item[]; zone: string; onOpen: (item: Item) => void }) {
+  const [year, setYear] = useState(() => DateTime.now().setZone(zone).year);
+  const months = Array.from({ length: 12 }, (_, index) => index + 1);
+  const monthName = (month: number) => DateTime.fromObject({ year, month, day: 1 }, { zone }).toFormat("LLLL");
+  const byMonth = new Map<number, Item[]>();
+  for (const item of items) {
+    const date = DateTime.fromISO(item.startsAt, { zone });
+    if (date.year !== year) continue;
+    const list = byMonth.get(date.month) ?? [];
+    list.push(item);
+    byMonth.set(date.month, list);
+  }
+  for (const list of byMonth.values()) list.sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
+  return (
+    <section aria-label={`Year view ${year}`} className="space-y-3 rounded-xl border border-border bg-card p-4">
+      <div className="flex items-center justify-between gap-3">
+        <h2 className="text-lg font-semibold">{year}</h2>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" type="button" onClick={() => setYear((value) => value - 1)}>Previous year</Button>
+          <Button variant="outline" size="sm" type="button" onClick={() => setYear((value) => value + 1)}>Next year</Button>
+        </div>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {months.map((month) => {
+          const rows = byMonth.get(month) ?? [];
+          return (
+            <article key={month} className="rounded-lg border border-border bg-background p-3">
+              <h3 className="text-sm font-semibold">{monthName(month)} <span className="font-normal text-muted-foreground">({rows.length})</span></h3>
+              {rows.length === 0 ? (
+                <p className="mt-2 text-xs text-muted-foreground">No items</p>
+              ) : (
+                <ul className="mt-2 space-y-1.5">
+                  {rows.slice(0, 8).map((row) => (
+                    <li key={row.key} className="flex items-start gap-2 text-xs">
+                      <span className={`mt-1 h-2 w-2 shrink-0 rounded-full ${COLORS[row.type] ? "" : ""}`} style={{ backgroundColor: COLORS[row.type] ?? "#4b5563" }} aria-hidden="true" />
+                      <Button variant="unstyled" size="none" type="button" className="min-w-0 flex-1 text-left underline-offset-2 hover:underline" onClick={() => onOpen(row)}>
+                        {row.title}
+                      </Button>
+                      <span className="shrink-0 text-muted-foreground">{DateTime.fromISO(row.startsAt, { zone }).toFormat("d MMM")}</span>
+                    </li>
+                  ))}
+                  {rows.length > 8 ? <li className="text-xs text-muted-foreground">+{rows.length - 8} more</li> : null}
+                </ul>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

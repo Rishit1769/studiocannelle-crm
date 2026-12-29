@@ -14,6 +14,7 @@ import {
 import type { RealtimeEnv } from "./src/server/realtime/types";
 import { resendTransport, runScheduler } from "./src/server/services/work/scheduler";
 import { syncAllCalendars } from "./src/server/services/integrations/calendar";
+import { syncAllTasks } from "./src/server/services/integrations/google-tasks";
 import { googleConfig } from "./src/server/services/integrations/oauth";
 
 export { CallRealtimeHub } from "./src/server/realtime/durable-object";
@@ -96,7 +97,10 @@ const worker = {
       const result = await runScheduler(prisma, { transport: resendTransport(settings), appUrl: settings.APP_BASE_URL });
       console.log(JSON.stringify({ level: "info", at: "scheduler", ...result }));
       const google = googleConfig(env as unknown as Record<string, string | undefined>);
-      if (google) console.log(JSON.stringify({ level: "info", at: "calendar-sync", ...(await syncAllCalendars(prisma, google)) }));
+      if (google) {
+        console.log(JSON.stringify({ level: "info", at: "calendar-sync", ...(await syncAllCalendars(prisma, google)) }));
+        console.log(JSON.stringify({ level: "info", at: "tasks-sync", ...(await syncAllTasks(prisma, google)) }));
+      }
     } finally {
       await prisma.$disconnect().catch(() => undefined);
     }

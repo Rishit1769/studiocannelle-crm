@@ -102,7 +102,7 @@ export function FollowUpsClient({ ownerId }: { ownerId?: string }) {
                       <Link href={`/clients/${item.id}`} className="font-medium text-accent underline">{item.brandName}</Link>
                       <span className="rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground">{item.clientCode}</span>
                       <span className="rounded-full border border-border px-2 py-0.5 text-xs">{stageName(item.stage)}</span>
-                      <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${item.priority === "HOT" ? "bg-orange-500/15 text-orange-700 dark:text-orange-300" : item.priority === "WARM" ? "bg-amber-500/15 text-amber-700 dark:text-amber-300" : "bg-muted text-muted-foreground"}`}>
+                      <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${item.priority === "HOT" ? "bg-orange-500/15 text-orange-900 dark:text-orange-200" : item.priority === "WARM" ? "bg-amber-500/15 text-amber-900 dark:text-amber-200" : "bg-muted text-muted-foreground"}`}>
                         {humanize(item.priority)}
                       </span>
                       {item.doNotContact ? <span className="text-xs font-medium text-destructive">Do not contact</span> : null}

@@ -46,3 +46,11 @@ export const portalLinkSchema = z.strictObject({
   label: z.string().trim().min(1).max(120),
   days: z.number().int().min(1).max(180).default(30),
 });
+
+
+export const invoiceEmailSchema = z.strictObject({
+  to: z.string().trim().email("Enter a valid recipient email.").max(320),
+  subject: z.string().trim().min(1).max(200),
+  message: z.string().trim().min(1).max(5000),
+  confirm: z.literal(true),
+});

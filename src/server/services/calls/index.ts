@@ -20,7 +20,7 @@ import {
   type UpsertCallDraftInput,
 } from "@/lib/validation/calls";
 
-import { notify } from "@/server/services/work/notifications";
+import { notify, notifyEveryone } from "@/server/services/work/notifications";
 export type CallsDb = AuthDb;
 
 export type CallActor = { userId: string };
@@ -805,6 +805,12 @@ export async function publishCallNote(
         key: `team-input:${created.id}`,
       }, now);
     }
+    await notifyEveryone(tx, {
+      type: "system",
+      title: `New call log recorded: ${client.brandName}`,
+      href: `/calls/${created.id}`,
+      key: `calllog-created:${created.id}`,
+    }, now);
 
     const newVersion = client.version + 1;
     const storedClient = {

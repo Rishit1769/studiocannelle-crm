@@ -3,6 +3,7 @@ import { ZodError } from "zod";
 import { jsonNoStore } from "@/server/auth/http";
 import { PermissionError } from "@/server/permissions";
 import { CallServiceError } from "@/server/services/calls";
+import { CallAudioError } from "@/server/services/call-audio";
 
 export function handleCallsError(error: unknown): NextResponse {
   if (error instanceof PermissionError) {
@@ -14,12 +15,12 @@ export function handleCallsError(error: unknown): NextResponse {
       { status: error.status },
     );
   }
-  if (error instanceof CallServiceError) {
+  if (error instanceof CallServiceError || error instanceof CallAudioError) {
     return jsonNoStore(
       {
         error: error.message,
         code: error.code,
-        ...(error.details ?? {}),
+        ...((error instanceof CallServiceError ? error.details : undefined) ?? {}),
       },
       { status: error.status },
     );
