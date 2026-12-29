@@ -31,3 +31,26 @@
 - 2026-12-28 — Owner asked for all of `dream_build.md` to be implemented without approval stops. Phases 2–4 built on branch `phase-2-4` and checked locally; evidence, unverified items and limitations in `docs/phases/phase-2-4-report.md`. Nothing pushed or deployed.
 
 - 2026-12-28 — Audited `dream_build.md` v1.3 against the code, fixed the gaps found and reran all local checks on MySQL 8.4 and the Worker runtime. Details: `docs/phases/phase-2-4-report.md`. Nothing pushed or deployed.
+
+## Remediation continuation — 2026-12-29
+
+| Workstream | Status | Evidence / next gate |
+|---|---|---|
+| Repository audit and bug reproduction | COMPLETED | Dream Build v1.3, phase reports, schema, migrations, routes, services, tests and CI reviewed. Missing brand alias and preview-first mapping gate reproduced from source and tests. |
+| Isolated MySQL | COMPLETED | Existing Homebrew service stopped; sandboxed initialization segfaulted. Approved fresh MySQL 26.7 instance on loopback port 3339 with temporary datadir and guarded database `studio_remediation_test`; original database untouched. |
+| CSV parser/mapping and synthetic persistence | COMPLETED | Unit 122/122, integration 122/122, Chromium 30/30 including duplicate skipping, concurrent commits, manual mapping, invalid rows and offline retry; migration status/diff pass. |
+| Real-world CSV fixtures | BLOCKED | All three named files absent in repository and adjacent directory search. Owner must supply private fixtures. |
+| Navigation, general notes, attendance, follow-ups | COMPLETED | Local 30/30 Chromium, general note and follow-up integration, client restore, responsive/axe sweep. Production missing routes return 404. |
+| Production deployment | BLOCKED | Owner approval required; deployed version and authorized authenticated access unavailable. |
+
+Pre-existing workspace changes to authentication, members, tests and migration 000008 have been preserved. The pre-existing default-password provisioning conflicted with the approved invite-only/no-preset-password requirement; corrected locally while retaining flagged-account forced-change handling. Production flagged accounts require owner-authorized review. No production connection, data, deployment or remote push used.
+
+- 2026-12-29 — First browser pass completed 22/30. Diagnosed fixed-origin test assumption (two), test alert locator ambiguity, invalid definition-list child (three accessibility checks), changed Trash heading, and pre-existing default-password member provisioning conflicting with the approved invitation flow. Corrected each issue; restored pending invitation bootstrap/add-member while retaining tested legacy forced-password change for already flagged accounts. No production account changes. Dependency audit found effect/mysql2 high and terser moderate; patched versions pinned and installed, final `pnpm audit --json` found zero advisories. A fresh isolated database was used after the failed admin browser test left synthetic data affecting last-admin count. New full integration run **122/122 passed**. Next build passed. Encrypted backup/restore drill passed with 49 tables, 12 migrations, 72 FKs and 40 synthetic rows. Full corrected browser run in progress.
+
+- 2026-12-29 — Full final acceptance suite passed **30/30 Chromium** (1.3 min) after cleanup tracking correction. Synthetic import, offline retry, duplicate skip, colleague visibility, calendar feed and client Trash/restore retaining note and follow-up history all passed. Static checks, 122/122 unit and 122/122 integration (including concurrent import, invalid date/phone and note restore), Next and OpenNext builds passed. Prisma 12 migrations current, diff returned no difference. Worker smoke passed all checks. Final backup/restore drill with new populated tables: 49 tables, 72 FKs, 42 synthetic rows, no orphans, cleanup successful. Audit reports 0 vulnerabilities. Screenshots/logs stored in ignored `test-results/remediation-evidence/`. Public GETs confirm production core routes redirect (307), health 200, and Calendar/Pipeline/Tasks/Reports/Proposals/Projects/Notes/Follow-ups 404. Production not changed.
+
+BLOCKED: Real Malad, Other Mumbai and Call First CSV acceptance — original private files missing, requested in ignored `test-data/`.
+
+BLOCKED: Authenticated production state, remote provider/account/TLS verification and production deployment — owner authorization and configuration required; no production changes or remote push.
+
+- Final code commit `550d44f` on `phase-2-4`. Final Home fixes ensure “View all clients” leads to all scoped client records and shared activity includes work entities. Reran full unit 122/122, integration 122/122 (22.90s), Chromium 30/30 (1.3m), Next/OpenNext build, schema/type/lint and diff checks. Reproducible 5,000-lead browser performance probe populated 1,500 contacts, 1,000 calls, 500 tasks, 250 meetings, 250 notes, 125 completions; successful navigation-to-Quick-add interaction 401/380/382 ms; client status/next action visible 819 ms. Both targets passed. Final acceptance test DB counts for synthetic User, Client, ImportBatch, GeneralNote, FollowUpCompletion all zero. Reports and local ignored evidence complete. No remote push or deployment.
